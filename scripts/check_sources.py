@@ -9,6 +9,7 @@ from urllib.parse import unquote
 
 ROOT=Path(__file__).resolve().parents[1]
 IGNORED={'outputs','.git','__pycache__','.venv','node_modules','.zig-cache','zig-cache'}
+BINARY_ASSETS={'.jpg','.jpeg','.png'}
 
 def files(root):
     return {p.relative_to(root).as_posix():p for p in root.rglob('*')
@@ -26,6 +27,7 @@ def check(root):
         data=path.read_bytes()
         if name in manifest and hashlib.sha256(data).hexdigest()!=manifest[name]:errors.append('content differs: '+name)
         if path.is_symlink():errors.append('symbolic link: '+name)
+        if path.suffix.lower() in BINARY_ASSETS:continue
         try:text=data.decode('utf-8-sig')
         except UnicodeDecodeError:errors.append('not UTF-8 source: '+name);continue
         if '\0' in text:errors.append('NUL in source: '+name)

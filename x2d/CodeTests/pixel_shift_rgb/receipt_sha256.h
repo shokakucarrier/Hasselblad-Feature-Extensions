@@ -35,8 +35,11 @@ static void rsha_block(ReceiptSha *s,const unsigned char *p){
   w[i]=w[i-16]+(rsha_rotr(a,7)^rsha_rotr(a,18)^(a>>3))+w[i-7]+(rsha_rotr(b,17)^rsha_rotr(b,19)^(b>>10));
  }
 #ifdef __aarch64__
- /* Linux HWCAP_SHA2；当前硬件也已只读确认支持，仍保留运行时回退。 */
- if(getauxval(16)&(1UL<<6)){rsha_rounds_hw(s->h,w,k);return;}
+ /* Linux HWCAP_SHA2；缓存探测结果，避免每个 64 字节块重复调用 getauxval(16)。 */
+ static int hw_sha2=-1;
+ int use_hw=__atomic_load_n(&hw_sha2,__ATOMIC_RELAXED);
+ if(use_hw<0){use_hw=(getauxval(16)&(1UL<<6))!=0;__atomic_store_n(&hw_sha2,use_hw,__ATOMIC_RELAXED);}
+ if(use_hw){rsha_rounds_hw(s->h,w,k);return;}
 #endif
  uint32_t a=s->h[0],b=s->h[1],c=s->h[2],d=s->h[3],e=s->h[4],f=s->h[5],g=s->h[6],h=s->h[7];
  for(unsigned i=0;i<64;i++){

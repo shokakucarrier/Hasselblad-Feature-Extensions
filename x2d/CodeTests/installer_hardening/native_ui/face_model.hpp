@@ -66,7 +66,7 @@ struct FacePointState {
 };
 class FacePointModel {
  FaceSnapshot s_;FacePointState p_;uint64_t now_=0,targetDeadline_=0,pointDeadline_=0,noFaceDeadline_=0,nextProbe_=0,probeId_=0;
- uint64_t nextId_=1;bool attached_=false,dragging_=false;
+ uint64_t nextId_=1;bool attached_=false,dragging_=false;double pointBeforeX_=.5,pointBeforeY_=.5;
  bool target_submit_allowed()const noexcept;void refresh_frame();void ordinary(FaceActions&);void evaluate(FaceActions&);void sync_point(FaceActions&);
  void focus(FaceActions&);void face_tapped(FaceActions&,double,double);void update_position(FaceActions&);
 public:
@@ -78,7 +78,7 @@ public:
  bool actual_face_valid()const noexcept;bool selector_only()const noexcept;
  bool can_drag()const noexcept;bool owns_evf_touchpad()const noexcept;
  bool lock_nearest(FaceActions&);bool lock_at(double x,double y,FaceActions&);bool unlock(FaceActions&);
- bool move(double x,double y,bool commit,FaceActions&);
+ bool move(double x,double y,bool commit,FaceActions&);bool reset_focus_point(FaceActions&);
  void set_dragging(bool active,FaceActions&);
 };
 struct EyeInput {
@@ -98,6 +98,7 @@ class EyeModel {
 public:
  void update(EyeInput,uint64_t now);
  void tick(uint64_t now);
+ void reset()noexcept{in_=EyeInput{};s_=EyeState{};}
  void select_at(int id,double x,double y,uint64_t now);
  bool target_matches()const noexcept;bool valid_eye(int)const noexcept;bool visible_eye()const noexcept;
  const EyeState& state()const noexcept{return s_;}const EyeInput& input()const noexcept{return in_;}

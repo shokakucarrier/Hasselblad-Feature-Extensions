@@ -14,7 +14,7 @@ bool face_frame(const FacePointModel&m,const EyeModel&main,const EyeModel&fallba
  if(!s.present||!s.faceMode){out.valid=true;return true;}
  const char16_t*label=p.ordinaryFallback?u"普通点对焦":p.personLocked?(p.lockedRegion.width>0?u"人脸已锁定":u"等待锁定目标"):u"自动选人";size_t len=0;while(label[len])++len;
  if(!add(out,{FaceDrawKind::Text,0,16,s.width,24,0,0,p.personLocked?0xe6a02bff:white,0,label,len,20}))return false;
- if(m.selector_only()||p.pointPending){double w=s.focusRegion.width*s.width,h=s.focusRegion.height*s.height;if(!rectangle(out,p.pointX*s.width-w/2,p.pointY*s.height-h/2,w,h,0,white,2))return false;}
+ if(m.selector_only()&&s.focusRegion.present&&finite(s.focusRegion.width)&&finite(s.focusRegion.height)&&s.focusRegion.width>0&&s.focusRegion.height>0){double w=s.focusRegion.width*s.width,h=s.focusRegion.height*s.height;if(!rectangle(out,p.pointX*s.width-w/2,p.pointY*s.height-h/2,w,h,0,white,2))return false;}
  if(s.canShowAF&&!s.paused)for(size_t i=0;i<s.count;i++){auto&c=s.candidates[i];if(m.actual_face_valid()&&c.id==s.detectedId)continue;auto&r=c.region;if(!corners(out,r.x/10000*s.width,r.y/10000*s.height,r.width/10000*s.width,r.height/10000*s.height,2,gray))return false;}
  auto&r=p.lockedRegion;bool visible=m.actual_face_valid()&&r.width>0&&r.height>0&&s.canShowAF;
  if(visible){double x=r.x*s.width,y=r.y*s.height,w=r.width*s.width,h=r.height*s.height;uint32_t c=s.roi==FaceRoi::Face&&s.foundFocus?green:p.personLocked&&s.detectedId==p.selectedId?yellow:white;

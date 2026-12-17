@@ -1,0 +1,800 @@
+/* X2D 4.2.0: Nikon 3D-Tracking style real-time visual object tracker.
+ * Pure C11, zero heap allocation, bounded compute (< 2 ms/frame on Cortex-A55).
+ *
+ * Fuses:
+ *   1. Raised-cosine weighted multi-channel structural ZNCC (Luma + Sobel Gradient)
+ *      with 30% initial anchor template + 70% conservative adaptive template
+ *      to resist lighting/pose change without slow background drift.
+ *   2. 3D YCbCr 8x8x8 foreground-vs-background posterior color histogram
+ *      (Staple / DAT style) with O(1) integral-image scoring and automatic
+ *      foreground-background color distinctiveness weighting.
+ *   3. Constant-velocity alpha-beta motion predictor + adaptive One-Euro output
+ *      smoothing + PSR confidence gating with coasting & wide re-acquisition.
+ */
+#ifndef X2D_AFC_TRACKER_CORE_H
+#define X2D_AFC_TRACKER_CORE_H
+
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+
+#define X2D_TRK_W 160
+#define X2D_TRK_H 120
+#define X2D_TRK_PIX (X2D_TRK_W * X2D_TRK_H)
+#define X2D_TRK_MAX_TW 28
+#define X2D_TRK_MAX_TH 24
+#define X2D_TRK_MAX_PATCH (X2D_TRK_MAX_TW * X2D_TRK_MAX_TH)
+#define X2D_TRK_BINS 256 /* 4 Y * 8 Cb * 8 Cr color bins */
+
+enum X2dTrackState {
+    X2D_TRK_IDLE     = 0,
+    X2D_TRK_LOCKED   = 1,
+    X2D_TRK_COASTING = 2,
+    X2D_TRK_LOST     = 3
+};
+
+struct X2dTrackFrame {
+    uint8_t y[X2D_TRK_PIX];
+    uint8_t cb[X2D_TRK_PIX];
+    uint8_t cr[X2D_TRK_PIX];
+    uint64_t timestamp_us;
+    int32_t src_w;
+    int32_t src_h;
+};
+
+struct X2dTrackResult {
+    int state;         /* enum X2dTrackState */
+    int moved;         /* 1 if filtered output moved past deadband */
+    int32_t norm_x;    /* 0..10000 */
+    int32_t norm_y;    /* 0..10000 */
+    float score;       /* Peak fused score ~0..1 */
+    float psr;         /* Peak-to-sidelobe ratio */
+    float color_alpha; /* Adaptive color weight */
+    float raw_x;       /* Working 160x120 coordinates */
+    float raw_y;
+};
+
+struct X2dTracker {
+    int state;
+    int tw, th;        /* Even template dimensions: [14..28] x [12..24] */
+    int half_w, half_h;
+
+    /* Kinematic state in 160x120 pixel space */
+    float cx, cy;
+    float vx, vy;
+    float filt_x, filt_y;
+    int32_t last_out_nx, last_out_ny;
+
+    /* Initial anchor & adaptive structural templates (zero-mean unit-norm) */
+    float win[X2D_TRK_MAX_PATCH];
+    float anchor_y[X2D_TRK_MAX_PATCH];
+    float anchor_g[X2D_TRK_MAX_PATCH];
+    float adapt_y[X2D_TRK_MAX_PATCH];
+    float adapt_g[X2D_TRK_MAX_PATCH];
+    float blend_y[X2D_TRK_MAX_PATCH];
+    float blend_g[X2D_TRK_MAX_PATCH];
+    float grad_weight;
+
+    /* 3D YCbCr foreground/background color histograms (4 Y x 8 Cb x 8 Cr = 256 bins) */
+    float hist_fg[X2D_TRK_BINS];
+    float hist_bg[X2D_TRK_BINS];
+    float anchor_prob[X2D_TRK_BINS];
+    float color_prob[X2D_TRK_BINS];
+    float color_alpha;
+
+    /* Tracking health & timing */
+    uint64_t last_ts_us;
+    unsigned coast_frames;
+    unsigned locked_frames;
+    unsigned total_frames;
+    float last_score;
+    float last_psr;
+
+    /* Scratch buffers (no malloc, bounded static memory ~140 KB) */
+    uint8_t grad[X2D_TRK_PIX];
+    float pmap[(X2D_TRK_W + 1) * (X2D_TRK_H + 1)]; /* Integral color probability */
+};
+
+static inline int x2d_trk_clampi(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline float x2d_trk_clampf(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/* Exposure-resilient YCbCr quantization: 4 coarse Y bins x 8 stretched Cb x 8 stretched Cr = 256 bins */
+static inline unsigned x2d_trk_color_bin(uint8_t y, uint8_t cb, uint8_t cr) {
+    unsigned by = (unsigned)(y >> 6); /* 0..3: coarse luma resists exposure shifts */
+    int scb = ((int)cb - 128) * 2 + 128;
+    int scr = ((int)cr - 128) * 2 + 128;
+    if (scb < 0) scb = 0; else if (scb > 255) scb = 255;
+    if (scr < 0) scr = 0; else if (scr > 255) scr = 255;
+    unsigned bcb = (unsigned)(scb >> 5);
+    unsigned bcr = (unsigned)(scr >> 5);
+    return (by << 6) | (bcb << 3) | bcr;
+}
+
+/* Downsample arbitrary NV12 (Y plane + interleaved CbCr plane) to 160x120 Y,Cb,Cr
+ * using 2x2 averaged sampling to prevent high-frequency aliasing. */
+static inline int afc_downsample_nv12(const uint8_t *y_plane, int y_stride,
+                                      const uint8_t *uv_plane, int uv_stride,
+                                      int src_w, int src_h,
+                                      struct X2dTrackFrame *dst) {
+    if (!y_plane || !uv_plane || !dst) return 0;
+    if (src_w < 64 || src_h < 48 || y_stride < src_w || uv_stride < src_w) return 0;
+    dst->src_w = src_w;
+    dst->src_h = src_h;
+
+    const uint32_t step_x = ((uint32_t)src_w << 16) / (uint32_t)X2D_TRK_W;
+    const uint32_t step_y = ((uint32_t)src_h << 16) / (uint32_t)X2D_TRK_H;
+    const int max_x = src_w - 2;
+    const int max_y = src_h - 2;
+    const int max_uv_x = (src_w & ~1) - 2;
+    const int max_uv_y = (src_h / 2) - 1;
+
+    uint32_t fy = step_y >> 1;
+    for (int dy = 0; dy < X2D_TRK_H; ++dy, fy += step_y) {
+        int sy = (int)(fy >> 16);
+        if (sy > max_y) sy = max_y;
+        const uint8_t *ry0 = y_plane + (size_t)sy * (size_t)y_stride;
+        const uint8_t *ry1 = ry0 + (size_t)y_stride;
+        int uvy = sy >> 1;
+        if (uvy > max_uv_y) uvy = max_uv_y;
+        const uint8_t *ruv = uv_plane + (size_t)uvy * (size_t)uv_stride;
+
+        uint8_t *out_y  = dst->y  + (size_t)dy * X2D_TRK_W;
+        uint8_t *out_cb = dst->cb + (size_t)dy * X2D_TRK_W;
+        uint8_t *out_cr = dst->cr + (size_t)dy * X2D_TRK_W;
+
+        uint32_t fx = step_x >> 1;
+        for (int dx = 0; dx < X2D_TRK_W; ++dx, fx += step_x) {
+            int sx = (int)(fx >> 16);
+            if (sx > max_x) sx = max_x;
+            unsigned ysum = (unsigned)ry0[sx] + (unsigned)ry0[sx + 1] +
+                            (unsigned)ry1[sx] + (unsigned)ry1[sx + 1] + 2u;
+            out_y[dx] = (uint8_t)(ysum >> 2);
+
+            int uvx = sx & ~1;
+            if (uvx > max_uv_x) uvx = max_uv_x;
+            out_cb[dx] = ruv[uvx];
+            out_cr[dx] = ruv[uvx + 1];
+        }
+    }
+    return 1;
+}
+
+/* Compute fast L1 gradient magnitude inside [x0..x1] x [y0..y1] */
+static inline void x2d_trk_compute_grad_roi(const uint8_t *y, uint8_t *grad,
+                                            int x0, int y0, int x1, int y1) {
+    x0 = x2d_trk_clampi(x0, 1, X2D_TRK_W - 2);
+    x1 = x2d_trk_clampi(x1, 1, X2D_TRK_W - 2);
+    y0 = x2d_trk_clampi(y0, 1, X2D_TRK_H - 2);
+    y1 = x2d_trk_clampi(y1, 1, X2D_TRK_H - 2);
+    for (int py = y0; py <= y1; ++py) {
+        const uint8_t *row_u = y + (py - 1) * X2D_TRK_W;
+        const uint8_t *row_c = y + py * X2D_TRK_W;
+        const uint8_t *row_d = y + (py + 1) * X2D_TRK_W;
+        uint8_t *dst = grad + py * X2D_TRK_W;
+        for (int px = x0; px <= x1; ++px) {
+            int gx = (int)row_c[px + 1] - (int)row_c[px - 1];
+            int gy = (int)row_d[px] - (int)row_u[px];
+            if (gx < 0) gx = -gx;
+            if (gy < 0) gy = -gy;
+            int g = (gx + gy) >> 1;
+            dst[px] = (uint8_t)(g > 255 ? 255 : g);
+        }
+    }
+}
+
+/* Extract zero-mean, window-weighted, unit-L2-norm patch centered at (cx, cy).
+ * Returns raw standard deviation (energy) of the weighted patch. */
+static inline float x2d_trk_extract_patch(const uint8_t *img, int cx, int cy,
+                                          int tw, int th, const float *win,
+                                          float *out) {
+    const int hw = tw >> 1;
+    const int hh = th >> 1;
+    const int n = tw * th;
+    float wsum = 0.0f, mean = 0.0f;
+
+    int idx = 0;
+    for (int dy = -hh; dy < hh; ++dy) {
+        int py = x2d_trk_clampi(cy + dy, 0, X2D_TRK_H - 1);
+        const uint8_t *row = img + py * X2D_TRK_W;
+        for (int dx = -hw; dx < hw; ++dx, ++idx) {
+            int px = x2d_trk_clampi(cx + dx, 0, X2D_TRK_W - 1);
+            float v = (float)row[px];
+            float w = win[idx];
+            out[idx] = v;
+            mean += v * w;
+            wsum += w;
+        }
+    }
+    if (wsum > 1e-6f) mean /= wsum;
+
+    float norm2 = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        float d = (out[i] - mean) * win[i];
+        out[i] = d;
+        norm2 += d * d;
+    }
+    float energy = sqrtf(norm2);
+    if (energy > 1e-3f) {
+        float inv = 1.0f / energy;
+        for (int i = 0; i < n; ++i) out[i] *= inv;
+    } else {
+        for (int i = 0; i < n; ++i) out[i] = 0.0f;
+    }
+    return energy / sqrtf((float)n);
+}
+
+static inline void x2d_trk_rebuild_blend(struct X2dTracker *t) {
+    const int n = t->tw * t->th;
+    float ny = 0.0f, ng = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        float by = 0.30f * t->anchor_y[i] + 0.70f * t->adapt_y[i];
+        float bg = 0.30f * t->anchor_g[i] + 0.70f * t->adapt_g[i];
+        t->blend_y[i] = by;
+        t->blend_g[i] = bg;
+        ny += by * by;
+        ng += bg * bg;
+    }
+    if (ny > 1e-6f) {
+        float inv = 1.0f / sqrtf(ny);
+        for (int i = 0; i < n; ++i) t->blend_y[i] *= inv;
+    }
+    if (ng > 1e-6f) {
+        float inv = 1.0f / sqrtf(ng);
+        for (int i = 0; i < n; ++i) t->blend_g[i] *= inv;
+    }
+}
+
+static inline void x2d_trk_update_color_model(struct X2dTracker *t,
+                                              const struct X2dTrackFrame *f,
+                                              int cx, int cy, float lr, int is_init) {
+    float fg_cur[X2D_TRK_BINS];
+    float bg_cur[X2D_TRK_BINS];
+    memset(fg_cur, 0, sizeof(fg_cur));
+    memset(bg_cur, 0, sizeof(bg_cur));
+
+    /* Inner foreground box (80% of target) and surrounding background ring */
+    int fg_hw = x2d_trk_clampi((t->half_w * 4) / 5, 4, 14);
+    int fg_hh = x2d_trk_clampi((t->half_h * 4) / 5, 4, 12);
+    int bg_in_w = t->half_w + 3;
+    int bg_in_h = t->half_h + 3;
+    int bg_out_w = t->half_w * 2 + 8;
+    int bg_out_h = t->half_h * 2 + 8;
+
+    int x0 = x2d_trk_clampi(cx - bg_out_w, 0, X2D_TRK_W - 1);
+    int x1 = x2d_trk_clampi(cx + bg_out_w, 0, X2D_TRK_W - 1);
+    int y0 = x2d_trk_clampi(cy - bg_out_h, 0, X2D_TRK_H - 1);
+    int y1 = x2d_trk_clampi(cy + bg_out_h, 0, X2D_TRK_H - 1);
+
+    float fg_cnt = 0.0f, bg_cnt = 0.0f;
+    for (int py = y0; py <= y1; ++py) {
+        int dy = py - cy;
+        if (dy < 0) dy = -dy;
+        int row = py * X2D_TRK_W;
+        for (int px = x0; px <= x1; ++px) {
+            int dx = px - cx;
+            if (dx < 0) dx = -dx;
+            unsigned b = x2d_trk_color_bin(f->y[row + px], f->cb[row + px], f->cr[row + px]);
+            if (dx <= fg_hw && dy <= fg_hh) {
+                fg_cur[b] += 1.0f;
+                fg_cnt += 1.0f;
+            } else if (dx >= bg_in_w || dy >= bg_in_h) {
+                bg_cur[b] += 1.0f;
+                bg_cnt += 1.0f;
+            }
+        }
+    }
+    if (fg_cnt < 10.0f || bg_cnt < 10.0f) return;
+
+    float inv_fg = 1.0f / fg_cnt;
+    float inv_bg = 1.0f / bg_cnt;
+    for (int b = 0; b < X2D_TRK_BINS; ++b) {
+        float fn = fg_cur[b] * inv_fg;
+        float bn = bg_cur[b] * inv_bg;
+        if (is_init) {
+            t->hist_fg[b] = fn;
+            t->hist_bg[b] = bn;
+        } else {
+            t->hist_fg[b] = (1.0f - lr) * t->hist_fg[b] + lr * fn;
+            t->hist_bg[b] = (1.0f - lr) * t->hist_bg[b] + lr * bn;
+        }
+    }
+
+    const float laplace = 0.002f;
+    float fg_c[64], bg_c[64];
+    memset(fg_c, 0, sizeof(fg_c));
+    memset(bg_c, 0, sizeof(bg_c));
+    for (int b = 0; b < X2D_TRK_BINS; ++b) {
+        float p = (t->hist_fg[b] + laplace) / (t->hist_fg[b] + t->hist_bg[b] + 2.0f * laplace);
+        if (is_init) {
+            t->anchor_prob[b] = p;
+            t->color_prob[b] = p;
+        } else {
+            t->color_prob[b] = 0.30f * t->anchor_prob[b] + 0.70f * p;
+        }
+        fg_c[b & 63] += t->hist_fg[b];
+        bg_c[b & 63] += t->hist_bg[b];
+    }
+
+    /* Compute color distinctiveness from CHROMA (Cb, Cr) separation so exposure/luma jumps
+     * on monochrome targets never fool the tracker into over-weighting luma histograms! */
+    float c_fg_prob = 0.0f, c_bg_prob = 0.0f;
+    for (int c = 0; c < 64; ++c) {
+        float cp = (fg_c[c] + 0.004f) / (fg_c[c] + bg_c[c] + 0.008f);
+        c_fg_prob += fg_c[c] * cp;
+        c_bg_prob += bg_c[c] * cp;
+    }
+    float sep = c_fg_prob - c_bg_prob;
+    t->color_alpha = x2d_trk_clampf(sep * 0.78f, 0.05f, 0.48f);
+}
+
+/* Build 2D integral image of color foreground probability inside [rx0..rx1] x [ry0..ry1] */
+static inline void x2d_trk_build_color_integral(struct X2dTracker *t,
+                                                const struct X2dTrackFrame *f,
+                                                int rx0, int ry0, int rx1, int ry1) {
+    const int stride = X2D_TRK_W + 1;
+    rx0 = x2d_trk_clampi(rx0, 0, X2D_TRK_W - 1);
+    rx1 = x2d_trk_clampi(rx1, 0, X2D_TRK_W - 1);
+    ry0 = x2d_trk_clampi(ry0, 0, X2D_TRK_H - 1);
+    ry1 = x2d_trk_clampi(ry1, 0, X2D_TRK_H - 1);
+
+    /* Clear top border row */
+    for (int x = rx0; x <= rx1 + 1; ++x) t->pmap[ry0 * stride + x] = 0.0f;
+
+    for (int py = ry0; py <= ry1; ++py) {
+        float row_acc = 0.0f;
+        int frow = py * X2D_TRK_W;
+        float *prev = t->pmap + py * stride;
+        float *cur  = t->pmap + (py + 1) * stride;
+        cur[rx0] = 0.0f;
+        for (int px = rx0; px <= rx1; ++px) {
+            unsigned b = x2d_trk_color_bin(f->y[frow + px], f->cb[frow + px], f->cr[frow + px]);
+            row_acc += t->color_prob[b];
+            cur[px + 1] = prev[px + 1] + row_acc;
+        }
+    }
+}
+
+static inline float x2d_trk_eval_color_box(const struct X2dTracker *t,
+                                           int cx, int cy, int hw, int hh) {
+    const int stride = X2D_TRK_W + 1;
+    int x0 = x2d_trk_clampi(cx - hw, 0, X2D_TRK_W - 1);
+    int x1 = x2d_trk_clampi(cx + hw, 1, X2D_TRK_W);
+    int y0 = x2d_trk_clampi(cy - hh, 0, X2D_TRK_H - 1);
+    int y1 = x2d_trk_clampi(cy + hh, 1, X2D_TRK_H);
+    int area = (x1 - x0) * (y1 - y0);
+    if (area <= 0) return 0.5f;
+    float s = t->pmap[y1 * stride + x1] - t->pmap[y0 * stride + x1] -
+              t->pmap[y1 * stride + x0] + t->pmap[y0 * stride + x0];
+    return s / (float)area;
+}
+
+/* Structural ZNCC score at candidate center (cx, cy).
+ * stride_step = 2 for ultra-fast coarse search, 1 for exact fine refinement. */
+static inline float x2d_trk_eval_struct(const struct X2dTracker *t,
+                                        const struct X2dTrackFrame *f,
+                                        int cx, int cy, int stride_step) {
+    const int tw = t->tw;
+    const int hw = t->half_w;
+    const int hh = t->half_h;
+
+    float sum_y = 0.0f, sum_y2 = 0.0f, sum_w2y = 0.0f, dot_y = 0.0f, tpl_y2 = 0.0f;
+    float sum_g = 0.0f, sum_g2 = 0.0f, sum_w2g = 0.0f, dot_g = 0.0f, tpl_g2 = 0.0f;
+    float wsum = 0.0f, w2sum = 0.0f;
+    float sum_bw_y = 0.0f, sum_bw_g = 0.0f;
+
+    for (int dy = -hh; dy < hh; dy += stride_step) {
+        int py = x2d_trk_clampi(cy + dy, 0, X2D_TRK_H - 1);
+        const uint8_t *ry = f->y + py * X2D_TRK_W;
+        const uint8_t *rg = t->grad + py * X2D_TRK_W;
+        int row_off = (dy + hh) * tw;
+        for (int dx = -hw; dx < hw; dx += stride_step) {
+            int px = x2d_trk_clampi(cx + dx, 0, X2D_TRK_W - 1);
+            int idx = row_off + (dx + hw);
+            float w = t->win[idx];
+            float w2 = w * w;
+            float iy = (float)ry[px];
+            float ig = (float)rg[px];
+            float ty = t->blend_y[idx];
+            float tg = t->blend_g[idx];
+            float wy = w * iy;
+            float wg = w * ig;
+
+            wsum += w;
+            w2sum += w2;
+            sum_y += wy;
+            sum_y2 += wy * wy;
+            sum_w2y += w2 * iy;
+            dot_y += ty * wy;
+            tpl_y2 += ty * ty;
+            sum_bw_y += ty * w;
+
+            sum_g += wg;
+            sum_g2 += wg * wg;
+            sum_w2g += w2 * ig;
+            dot_g += tg * wg;
+            tpl_g2 += tg * tg;
+            sum_bw_g += tg * w;
+        }
+    }
+
+    if (wsum < 1e-4f) return 0.0f;
+    float inv_w = 1.0f / wsum;
+    float mu_y = sum_y * inv_w;
+    float mu_g = sum_g * inv_w;
+
+    /* Exact single-pass identity: sum(w^2*(I - mu)^2) = sum(w^2*I^2) - 2*mu*sum(w^2*I) + mu^2*sum(w^2) */
+    float var_y = sum_y2 - 2.0f * mu_y * sum_w2y + mu_y * mu_y * w2sum;
+    float var_g = sum_g2 - 2.0f * mu_g * sum_w2g + mu_g * mu_g * w2sum;
+    dot_y -= mu_y * sum_bw_y;
+    dot_g -= mu_g * sum_bw_g;
+
+    float ny = 0.0f;
+    if (var_y > 4.0f && tpl_y2 > 1e-4f) {
+        ny = dot_y / sqrtf(var_y * tpl_y2);
+    }
+    float ng = 0.0f;
+    if (var_g > 4.0f && tpl_g2 > 1e-4f) {
+        ng = dot_g / sqrtf(var_g * tpl_g2);
+    }
+
+    /* Map ZNCC [-1, 1] -> [0, 1] with negative correlation clamped to 0 */
+    if (ny < 0.0f) ny = 0.0f;
+    if (ny > 1.0f) ny = 1.0f;
+    if (ng < 0.0f) ng = 0.0f;
+    if (ng > 1.0f) ng = 1.0f;
+    return (1.0f - t->grad_weight) * ny + t->grad_weight * ng;
+}
+
+static inline void afc_tracker_reset(struct X2dTracker *t) {
+    if (!t) return;
+    memset(t, 0, sizeof(*t));
+    t->state = X2D_TRK_IDLE;
+}
+
+/* Initialize tracker on first frame of AF-C session at normalized box (nx, ny, nw, nh) in 0..10000 */
+static inline int afc_tracker_init(struct X2dTracker *t, const struct X2dTrackFrame *f,
+                                   int32_t norm_x, int32_t norm_y,
+                                   int32_t norm_w, int32_t norm_h) {
+    if (!t || !f) return 0;
+    afc_tracker_reset(t);
+
+    norm_x = x2d_trk_clampi(norm_x, 0, 10000);
+    norm_y = x2d_trk_clampi(norm_y, 0, 10000);
+    if (norm_w <= 0) norm_w = 1000;
+    if (norm_h <= 0) norm_h = 1000;
+
+    float fcx = (float)norm_x * ((float)X2D_TRK_W / 10000.0f);
+    float fcy = (float)norm_y * ((float)X2D_TRK_H / 10000.0f);
+    int tw = (int)((float)norm_w * ((float)X2D_TRK_W / 10000.0f) + 0.5f);
+    int th = (int)((float)norm_h * ((float)X2D_TRK_H / 10000.0f) + 0.5f);
+    tw = x2d_trk_clampi(tw, 16, X2D_TRK_MAX_TW) & ~1;
+    th = x2d_trk_clampi(th, 14, X2D_TRK_MAX_TH) & ~1;
+
+    t->tw = tw;
+    t->th = th;
+    t->half_w = tw >> 1;
+    t->half_h = th >> 1;
+    t->cx = x2d_trk_clampf(fcx, (float)t->half_w, (float)(X2D_TRK_W - t->half_w));
+    t->cy = x2d_trk_clampf(fcy, (float)t->half_h, (float)(X2D_TRK_H - t->half_h));
+    t->filt_x = t->cx;
+    t->filt_y = t->cy;
+    t->vx = 0.0f;
+    t->vy = 0.0f;
+    t->last_out_nx = norm_x;
+    t->last_out_ny = norm_y;
+    t->last_ts_us = f->timestamp_us;
+
+    /* Raised-cosine center weight (0.25 at corners -> 1.0 at center) */
+    const float pi = 3.14159265f;
+    int idx = 0;
+    for (int y = 0; y < th; ++y) {
+        float wy = 0.5f - 0.5f * cosf(2.0f * pi * ((float)y + 0.5f) / (float)th);
+        for (int x = 0; x < tw; ++x, ++idx) {
+            float wx = 0.5f - 0.5f * cosf(2.0f * pi * ((float)x + 0.5f) / (float)tw);
+            t->win[idx] = 0.25f + 0.75f * (wx * wy);
+        }
+    }
+
+    int icx = (int)(t->cx + 0.5f);
+    int icy = (int)(t->cy + 0.5f);
+    x2d_trk_compute_grad_roi(f->y, t->grad,
+                             icx - t->half_w - 2, icy - t->half_h - 2,
+                             icx + t->half_w + 2, icy + t->half_h + 2);
+
+    float ey = x2d_trk_extract_patch(f->y, icx, icy, tw, th, t->win, t->anchor_y);
+    float eg = x2d_trk_extract_patch(t->grad, icx, icy, tw, th, t->win, t->anchor_g);
+    memcpy(t->adapt_y, t->anchor_y, (size_t)(tw * th) * sizeof(float));
+    memcpy(t->adapt_g, t->anchor_g, (size_t)(tw * th) * sizeof(float));
+    /* Weight gradient cue according to whether target actually has crisp edges */
+    t->grad_weight = (eg > 3.5f && ey > 2.0f) ? 0.35f : 0.15f;
+    x2d_trk_rebuild_blend(t);
+
+    x2d_trk_update_color_model(t, f, icx, icy, 1.0f, 1);
+
+    t->state = X2D_TRK_LOCKED;
+    t->locked_frames = 1;
+    t->total_frames = 1;
+    t->coast_frames = 0;
+    t->last_score = 1.0f;
+    t->last_psr = 10.0f;
+    return 1;
+}
+
+/* Process next 160x120 YCbCr frame and produce tracked AF point */
+static inline struct X2dTrackResult afc_tracker_update(struct X2dTracker *t,
+                                                       const struct X2dTrackFrame *f) {
+    struct X2dTrackResult res;
+    memset(&res, 0, sizeof(res));
+    if (!t || !f || t->state == X2D_TRK_IDLE) {
+        res.state = X2D_TRK_IDLE;
+        return res;
+    }
+
+    ++t->total_frames;
+
+    /* Compute dt in frames (~30fps baseline = 33.3ms) */
+    float dt_frames = 1.0f;
+    if (f->timestamp_us > t->last_ts_us && t->last_ts_us != 0) {
+        float dt_ms = (float)(f->timestamp_us - t->last_ts_us) * 0.001f;
+        dt_frames = x2d_trk_clampf(dt_ms / 33.333f, 0.25f, 3.0f);
+    }
+    t->last_ts_us = f->timestamp_us;
+
+    /* Constant-velocity prediction */
+    float pred_x = t->cx + t->vx * dt_frames;
+    float pred_y = t->cy + t->vy * dt_frames;
+    pred_x = x2d_trk_clampf(pred_x, (float)t->half_w, (float)(X2D_TRK_W - t->half_w));
+    pred_y = x2d_trk_clampf(pred_y, (float)t->half_h, (float)(X2D_TRK_H - t->half_h));
+
+    int pcx = (int)(pred_x + 0.5f);
+    int pcy = (int)(pred_y + 0.5f);
+
+    /* Expand search radius when coasting or lost for robust re-acquisition */
+    int radius = (t->state == X2D_TRK_LOCKED) ? 24 :
+                 (t->state == X2D_TRK_COASTING) ? 30 : 38;
+    int sx0 = x2d_trk_clampi(pcx - radius, t->half_w, X2D_TRK_W - t->half_w - 1);
+    int sx1 = x2d_trk_clampi(pcx + radius, t->half_w, X2D_TRK_W - t->half_w - 1);
+    int sy0 = x2d_trk_clampi(pcy - radius, t->half_h, X2D_TRK_H - t->half_h - 1);
+    int sy1 = x2d_trk_clampi(pcy + radius, t->half_h, X2D_TRK_H - t->half_h - 1);
+
+    /* Compute gradient & color integral strictly over needed search bounding box */
+    x2d_trk_compute_grad_roi(f->y, t->grad,
+                             sx0 - t->half_w - 1, sy0 - t->half_h - 1,
+                             sx1 + t->half_w + 1, sy1 + t->half_h + 1);
+    x2d_trk_build_color_integral(t, f,
+                                 sx0 - t->half_w, sy0 - t->half_h,
+                                 sx1 + t->half_w, sy1 + t->half_h);
+
+    const float alpha_c = t->color_alpha;
+    const float alpha_s = 1.0f - alpha_c;
+    const float inv_r2 = 1.0f / (float)(radius * radius + 1);
+    const float motion_beta = (t->state == X2D_TRK_LOST) ? 0.03f : 0.08f;
+    const int c_hw = x2d_trk_clampi((t->half_w * 4) / 5, 4, 14);
+    const int c_hh = x2d_trk_clampi((t->half_h * 4) / 5, 4, 12);
+
+    /* Stage 1: Coarse stride-2 search — keep top-3 distinct peaks + sidelobe stats */
+    struct Peak { int x, y; float score; };
+    struct Peak top[3] = {{pcx, pcy, -1e9f}, {pcx, pcy, -1e9f}, {pcx, pcy, -1e9f}};
+
+    float coarse_scores[42 * 42];
+    int coarse_x[42 * 42];
+    int coarse_y[42 * 42];
+    int coarse_n = 0;
+
+    for (int cy = sy0; cy <= sy1; cy += 2) {
+        for (int cx = sx0; cx <= sx1; cx += 2) {
+            float sc = x2d_trk_eval_color_box(t, cx, cy, c_hw, c_hh);
+            float ss = x2d_trk_eval_struct(t, f, cx, cy, 2);
+            float ddx = (float)(cx - pcx);
+            float ddy = (float)(cy - pcy);
+            float prior = motion_beta * (ddx * ddx + ddy * ddy) * inv_r2;
+            float fused = alpha_s * ss + alpha_c * sc - prior;
+
+            if (coarse_n < 42 * 42) {
+                coarse_scores[coarse_n] = fused;
+                coarse_x[coarse_n] = cx;
+                coarse_y[coarse_n] = cy;
+                ++coarse_n;
+            }
+            if (fused > top[2].score) {
+                /* Avoid stacking two top peaks within 3 px of each other */
+                int merged = 0;
+                for (int k = 0; k < 3; ++k) {
+                    int ax = cx - top[k].x; if (ax < 0) ax = -ax;
+                    int ay = cy - top[k].y; if (ay < 0) ay = -ay;
+                    if (ax <= 3 && ay <= 3) {
+                        if (fused > top[k].score) {
+                            top[k].x = cx; top[k].y = cy; top[k].score = fused;
+                        }
+                        merged = 1;
+                        break;
+                    }
+                }
+                if (!merged) {
+                    top[2].x = cx; top[2].y = cy; top[2].score = fused;
+                }
+                /* Keep top[0..2] sorted descending */
+                for (int a = 0; a < 2; ++a) {
+                    for (int b = a + 1; b < 3; ++b) {
+                        if (top[b].score > top[a].score) {
+                            struct Peak tmp = top[a]; top[a] = top[b]; top[b] = tmp;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Stage 2: Exact stride-1 refinement around top-3 coarse peaks */
+    int best_x = top[0].x, best_y = top[0].y;
+    float best_score = -1e9f;
+    float best_raw_score = 0.0f;
+
+    for (int k = 0; k < 3; ++k) {
+        if (top[k].score < -1e8f) continue;
+        int fx0 = x2d_trk_clampi(top[k].x - 2, sx0, sx1);
+        int fx1 = x2d_trk_clampi(top[k].x + 2, sx0, sx1);
+        int fy0 = x2d_trk_clampi(top[k].y - 2, sy0, sy1);
+        int fy1 = x2d_trk_clampi(top[k].y + 2, sy0, sy1);
+        for (int cy = fy0; cy <= fy1; ++cy) {
+            for (int cx = fx0; cx <= fx1; ++cx) {
+                float sc = x2d_trk_eval_color_box(t, cx, cy, c_hw, c_hh);
+                float ss = x2d_trk_eval_struct(t, f, cx, cy, 1);
+                float raw = alpha_s * ss + alpha_c * sc;
+                float ddx = (float)(cx - pcx);
+                float ddy = (float)(cy - pcy);
+                float fused = raw - motion_beta * (ddx * ddx + ddy * ddy) * inv_r2;
+                if (fused > best_score) {
+                    best_score = fused;
+                    best_raw_score = raw;
+                    best_x = cx;
+                    best_y = cy;
+                }
+            }
+        }
+    }
+
+    /* Sub-pixel parabolic refinement around (best_x, best_y) */
+    float sub_x = (float)best_x;
+    float sub_y = (float)best_y;
+    if (best_x > sx0 && best_x < sx1) {
+        float sl = alpha_s * x2d_trk_eval_struct(t, f, best_x - 1, best_y, 1) +
+                   alpha_c * x2d_trk_eval_color_box(t, best_x - 1, best_y, c_hw, c_hh);
+        float sr = alpha_s * x2d_trk_eval_struct(t, f, best_x + 1, best_y, 1) +
+                   alpha_c * x2d_trk_eval_color_box(t, best_x + 1, best_y, c_hw, c_hh);
+        float denom = 2.0f * (sl - 2.0f * best_raw_score + sr);
+        if (fabsf(denom) > 1e-4f) {
+            float off = x2d_trk_clampf((sl - sr) / denom, -0.5f, 0.5f);
+            sub_x += off;
+        }
+    }
+    if (best_y > sy0 && best_y < sy1) {
+        float su = alpha_s * x2d_trk_eval_struct(t, f, best_x, best_y - 1, 1) +
+                   alpha_c * x2d_trk_eval_color_box(t, best_x, best_y - 1, c_hw, c_hh);
+        float sd = alpha_s * x2d_trk_eval_struct(t, f, best_x, best_y + 1, 1) +
+                   alpha_c * x2d_trk_eval_color_box(t, best_x, best_y + 1, c_hw, c_hh);
+        float denom = 2.0f * (su - 2.0f * best_raw_score + sd);
+        if (fabsf(denom) > 1e-4f) {
+            float off = x2d_trk_clampf((su - sd) / denom, -0.5f, 0.5f);
+            sub_y += off;
+        }
+    }
+
+    /* Peak-to-Sidelobe Ratio (PSR) excluding an 8x8 pixel exclusion zone around peak */
+    float s_mean = 0.0f, s_sq = 0.0f;
+    int s_cnt = 0;
+    for (int i = 0; i < coarse_n; ++i) {
+        int ax = coarse_x[i] - best_x; if (ax < 0) ax = -ax;
+        int ay = coarse_y[i] - best_y; if (ay < 0) ay = -ay;
+        if (ax > 6 || ay > 6) {
+            float v = coarse_scores[i];
+            s_mean += v;
+            s_sq += v * v;
+            ++s_cnt;
+        }
+    }
+    float psr = 0.0f;
+    if (s_cnt >= 8) {
+        s_mean /= (float)s_cnt;
+        float var = (s_sq / (float)s_cnt) - s_mean * s_mean;
+        float sd = var > 1e-6f ? sqrtf(var) : 0.001f;
+        psr = (best_raw_score - s_mean) / (sd + 0.025f);
+    }
+
+    t->last_score = best_raw_score;
+    t->last_psr = psr;
+
+    /* Confidence state transitions & model updates */
+    int high_conf = (t->state == X2D_TRK_LOST)
+        ? (best_raw_score >= 0.58f && psr >= 3.8f)
+        : (best_raw_score >= 0.50f && psr >= 3.2f);
+    int med_conf = (t->state != X2D_TRK_LOST) &&
+                   (best_raw_score >= 0.36f && psr >= 2.0f);
+
+    if (high_conf || med_conf) {
+        float meas_vx = (sub_x - t->cx) / dt_frames;
+        float meas_vy = (sub_y - t->cy) / dt_frames;
+        /* Alpha-beta velocity filter */
+        float vel_alpha = high_conf ? 0.42f : 0.22f;
+        t->vx = x2d_trk_clampf((1.0f - vel_alpha) * t->vx + vel_alpha * meas_vx, -20.0f, 20.0f);
+        t->vy = x2d_trk_clampf((1.0f - vel_alpha) * t->vy + vel_alpha * meas_vy, -16.0f, 16.0f);
+        t->cx = x2d_trk_clampf(sub_x, (float)t->half_w, (float)(X2D_TRK_W - t->half_w));
+        t->cy = x2d_trk_clampf(sub_y, (float)t->half_h, (float)(X2D_TRK_H - t->half_h));
+
+        /* Adaptive One-Euro style output smoothing: rock-solid when still, snappy when moving */
+        float speed = hypotf(t->cx - t->filt_x, t->cy - t->filt_y);
+        float smooth = x2d_trk_clampf(0.28f + speed * 0.14f, 0.28f, high_conf ? 0.88f : 0.55f);
+        t->filt_x += smooth * (t->cx - t->filt_x);
+        t->filt_y += smooth * (t->cy - t->filt_y);
+
+        t->state = X2D_TRK_LOCKED;
+        t->coast_frames = 0;
+        ++t->locked_frames;
+
+        /* Conservative appearance adaptation ONLY on high confidence */
+        if (high_conf && best_raw_score >= 0.56f && psr >= 3.8f) {
+            float cur_y[X2D_TRK_MAX_PATCH];
+            float cur_g[X2D_TRK_MAX_PATCH];
+            int n = t->tw * t->th;
+            x2d_trk_extract_patch(f->y, best_x, best_y, t->tw, t->th, t->win, cur_y);
+            x2d_trk_extract_patch(t->grad, best_x, best_y, t->tw, t->th, t->win, cur_g);
+            const float lr_s = 0.055f;
+            for (int i = 0; i < n; ++i) {
+                t->adapt_y[i] = (1.0f - lr_s) * t->adapt_y[i] + lr_s * cur_y[i];
+                t->adapt_g[i] = (1.0f - lr_s) * t->adapt_g[i] + lr_s * cur_g[i];
+            }
+            x2d_trk_rebuild_blend(t);
+            x2d_trk_update_color_model(t, f, best_x, best_y, 0.07f, 0);
+        }
+    } else {
+        /* Occluded or lost: coast gently for up to 8 frames, then hold steady */
+        ++t->coast_frames;
+        if (t->coast_frames <= 8 && t->state != X2D_TRK_LOST) {
+            t->state = X2D_TRK_COASTING;
+            t->vx *= 0.78f;
+            t->vy *= 0.78f;
+            t->cx = x2d_trk_clampf(t->cx + t->vx * dt_frames * 0.5f,
+                                   (float)t->half_w, (float)(X2D_TRK_W - t->half_w));
+            t->cy = x2d_trk_clampf(t->cy + t->vy * dt_frames * 0.5f,
+                                   (float)t->half_h, (float)(X2D_TRK_H - t->half_h));
+            t->filt_x += 0.25f * (t->cx - t->filt_x);
+            t->filt_y += 0.25f * (t->cy - t->filt_y);
+        } else {
+            t->state = X2D_TRK_LOST;
+            t->vx = 0.0f;
+            t->vy = 0.0f;
+            /* Hold last valid filt_x/filt_y steady — never jump to random background */
+        }
+    }
+
+    int32_t out_nx = x2d_trk_clampi((int32_t)(t->filt_x * (10000.0f / (float)X2D_TRK_W) + 0.5f), 0, 10000);
+    int32_t out_ny = x2d_trk_clampi((int32_t)(t->filt_y * (10000.0f / (float)X2D_TRK_H) + 0.5f), 0, 10000);
+
+    /* Anti-jitter deadband: ignore < 0.32% micro-drift so PDAF & UI box stay rock-steady */
+    int32_t dnx = out_nx - t->last_out_nx; if (dnx < 0) dnx = -dnx;
+    int32_t dny = out_ny - t->last_out_ny; if (dny < 0) dny = -dny;
+    int moved = (t->state == X2D_TRK_LOCKED || t->state == X2D_TRK_COASTING) &&
+                (dnx >= 32 || dny >= 32);
+    if (moved) {
+        t->last_out_nx = out_nx;
+        t->last_out_ny = out_ny;
+    }
+
+    res.state = t->state;
+    res.moved = moved;
+    res.norm_x = t->last_out_nx;
+    res.norm_y = t->last_out_ny;
+    res.score = best_raw_score;
+    res.psr = psr;
+    res.color_alpha = t->color_alpha;
+    res.raw_x = t->filt_x;
+    res.raw_y = t->filt_y;
+    return res;
+}
+
+#endif

@@ -55,17 +55,7 @@ static void receipt(const std::string&s,const std::string&name,const std::string
 static void remove_if(const std::string&p){if(exists(p))remove_regular(p);}
 static void local_cancel(){if(stopping())throw Error("cancelled",71);}
 static void delay(unsigned ms){try{sleep_ms(ms);}catch(const Error&e){if(e.rc==143)throw Error("cancelled",71);throw;}}
-static void readonly(bool change){
-    unsigned count=0;unsigned long flags=MS_REMOUNT|MS_RDONLY;bool ro=false;
-    std::istringstream rows(read("/proc/self/mounts",1024*1024));std::string line;
-    while(std::getline(rows,line)){std::istringstream row(line);std::string src,path,type,opts;require(bool(row>>src>>path>>type>>opts),"stack-mount-record",90);if(path!="/system")continue;count++;
-        std::istringstream items(opts);std::string item;while(std::getline(items,item,',')){
-            if(item=="ro")ro=true;else if(item=="nosuid")flags|=MS_NOSUID;else if(item=="nodev")flags|=MS_NODEV;else if(item=="noexec")flags|=MS_NOEXEC;else if(item=="sync")flags|=MS_SYNCHRONOUS;else if(item=="dirsync")flags|=MS_DIRSYNC;else if(item=="noatime")flags|=MS_NOATIME;else if(item=="nodiratime")flags|=MS_NODIRATIME;else if(item=="relatime")flags|=MS_RELATIME;else if(item=="strictatime")flags|=MS_STRICTATIME;
-        }
-    }
-    require(count==1,"stack-system-mount-ambiguous",90);
-    if(change){if(mount(nullptr,"/system",nullptr,flags,nullptr))throw Error("stack-system-readonly",90,true,errno);readonly(false);}else require(ro,"stack-system-not-readonly",90);
-}
+static void readonly(bool change){ensure_system_readonly(change);}
 static void live(bool on){auto p=command({"/bin/dbus-send","--system","--print-reply","--reply-timeout=5000","--dest=com.hasselblad.camera","/camera","com.hasselblad.camera.set_live_view",on?"boolean:true":"boolean:false"});require(!p.rc,"stack-live",p.rc);}
 static void put(const std::string&name,const std::string&expected){
     require(name=="drive_mode"||name=="multishot_control_mode"||name=="exposures_in_multishot_session"||name=="image_format","stack-setting-name",2);
@@ -301,6 +291,7 @@ static int restore(const std::string&s){
   // 此阶段恢复存储但不恢复 live；raw-stack render 仍需暂停取景，最终 cleanup 恢复两个原始状态。
   readonly(true);sync();receipt(s,"restore.phase","COMPLETE");receipt(s,"restore.rc","0");write_new(s+"/restored","RESTORED_STACK_V1\n");marker=true;require(!lstat((s+"/restored").c_str(),&marker_id),"stack-restored-identity",90);sync();
  }catch(const Error&e){rc=e.rc;fprintf(stderr,"STACK_RESTORE_PRIMARY step=%s primary_rc=%d errno=%d\n",e.what(),e.rc,e.system_errno);}catch(const std::exception&e){rc=90;fprintf(stderr,"STACK_RESTORE_PRIMARY detail=%s\n",e.what());}
+ if(rc)restore_camera_settings_best_effort(s,"STACK");
  try{readonly(true);}catch(const Error&e){rc=90;fprintf(stderr,"STACK_RESTORE_FINAL_READONLY step=%s errno=%d\n",e.what(),e.system_errno);}catch(const std::exception&e){rc=90;fprintf(stderr,"STACK_RESTORE_FINAL_READONLY detail=%s\n",e.what());}
  try{lock.release();}catch(const Error&e){rc=90;fprintf(stderr,"STACK_RESTORE_UNLOCK step=%s errno=%d\n",e.what(),e.system_errno);}catch(const std::exception&e){rc=90;fprintf(stderr,"STACK_RESTORE_UNLOCK detail=%s\n",e.what());}
  if(rc&&marker){try{struct stat current;require(marker_id.st_ino&&!lstat((s+"/restored").c_str(),&current)&&current.st_dev==marker_id.st_dev&&current.st_ino==marker_id.st_ino,"stack-restored-replaced",90);remove_regular(s+"/restored");}catch(const std::exception&){rc=90;}}

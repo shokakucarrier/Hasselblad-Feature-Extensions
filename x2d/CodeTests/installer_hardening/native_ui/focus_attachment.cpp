@@ -14,10 +14,10 @@ void FocusAttachment::model_died(void*p){auto&s=*static_cast<FocusAttachment*>(p
 void FocusAttachment::loader_died(void*p){auto&s=*static_cast<FocusAttachment*>(p);s.loader_=nullptr;s.dirty_=true;}
 void FocusAttachment::original_died(void*p){static_cast<FocusAttachment*>(p)->original_=nullptr;}
 void FocusAttachment::key_died(void*p){static_cast<FocusAttachment*>(p)->keyItem_=nullptr;}
-void FocusAttachment::popup_loaded(void*p){auto&s=*static_cast<FocusAttachment*>(p);if(!s.closed_&&!s.running_&&s.root_&&s.control_&&s.model_&&s.loader_)s.tick(s.root_,s.now_,s.width_,s.height_,s.touch_,s.extension_);}
+void FocusAttachment::popup_loaded(void*p){auto&s=*static_cast<FocusAttachment*>(p);if(!s.closed_&&!s.runningDepth_&&s.root_&&s.control_&&s.model_&&s.loader_)s.tick(s.root_,s.now_,s.width_,s.height_,s.touch_,s.extension_);}
 bool FocusAttachment::named(void*o,const char16_t*n)const{return equals(menu_,o,"objectName",n);}
 bool FocusAttachment::state_is_focus()const{return equals(menu_,model_,"mainState",u"focus_mode");}
-bool FocusAttachment::configure_keys(ScreenKeyProfile k,KeyMapProfile m){if(closed_||running_||receiver_||!m.instance||!m.meta||!m.cast||!m.is_fn||!m.unblockable||!k.window||!k.active||!k.attached_object||!k.keys_call||!k.key.attached||!k.key.complete||!k.key.event||!k.key.cast||!k.key.meta_event)return false;keys_=k;map_=m;return keyLease_.configure(k,signals_);}
+bool FocusAttachment::configure_keys(ScreenKeyProfile k,KeyMapProfile m){if(closed_||runningDepth_||receiver_||!m.instance||!m.meta||!m.cast||!m.is_fn||!m.unblockable||!k.window||!k.active||!k.attached_object||!k.keys_call||!k.key.attached||!k.key.complete||!k.key.event||!k.key.cast||!k.key.meta_event)return false;keys_=k;map_=m;return keyLease_.configure(k,signals_);}
 void FocusAttachment::clear_keys(){keyLease_.close();signal_unwatch(keyDeath_);keyDeath_=nullptr;if(receiver_){receiver_->close();receiver_=nullptr;}if(keyItem_){auto*item=keyItem_;keyItem_=nullptr;api_.destroy(api_.context,item);}}
 bool FocusAttachment::update_keys(){if(!keys_.window)return true;if(!view_||!original_||!root_){clear_keys();return true;}if(!keyItem_){clear_keys();keyItem_=api_.create(api_.context,Kind::Item,view_->item());if(!keyItem_)return false;keyDeath_=signal_watch(signals_,keyItem_,keyItem_,"destroyed(QObject*)",key_died,this,release);receiver_=ScreenKeyReceiver::create(keys_,signals_,keyItem_,physical,this);if(!keyDeath_||!receiver_){clear_keys();return false;}}
  auto*w=keys_.window(root_);auto*f=w?keys_.active(w):nullptr;return !f||f==keyItem_?keyLease_.close():keyLease_.attach(f,keyItem_);
@@ -38,17 +38,17 @@ bool FocusAttachment::locate(){
  // Walk only original visual objects. Duplicate routes and cycles are rejected.
  ++scans_;for(auto&b:buckets_)b=nullptr;freeWatch_=nullptr;for(unsigned i=0;i<watchesCount_;++i){auto&w=watches_[i];w.seen=false;if(w.object){auto k=(reinterpret_cast<uintptr_t>(w.object)>>4)%1024;w.hashNext=buckets_[k];buckets_[k]=&w;}else{w.freeNext=freeWatch_;freeWatch_=&w;}}
  struct Entry{void*p;unsigned depth;};Entry queue[4096];unsigned count=1,visited=0,controls=0,loaders=0;void*c=nullptr,*l=nullptr,*af=nullptr,*drive=nullptr;unsigned afCount=0,driveCount=0;queue[0]={root_,0};
- while(count){auto e=queue[--count];if(!e.p||e.depth>64||visited++==4096)return false;if(view_&&e.p==view_->item())continue;
+ while(count){auto e=queue[--count];if(!e.p||e.depth>64||visited++==4096){finish_watches();dirty_=true;return false;}if(view_&&e.p==view_->item())continue;
   // One direct objectName read per node, rather than two QVariant property
   // lookups. Native overlay subtrees cannot contain an original control route.
   auto name=menu_.name(e.p);const auto*text=static_cast<const char16_t*>(name.data);
   bool own=text&&name.size>=9&&!std::memcmp(text,u"X2dNative",18);
   bool control=text&&name.size==24&&!std::memcmp(text,u"ControlScreen_focusScope",48);
   bool loader=text&&name.size==25&&!std::memcmp(text,u"ControlScreen_popupLoader",50);
-  if(own){release_array(menu_,name,2);continue;}if(!watch(e.p)){release_array(menu_,name,2);return false;}
+  if(own){release_array(menu_,name,2);continue;}if(!watch(e.p)){release_array(menu_,name,2);finish_watches();dirty_=true;return false;}
   if(text&&name.size==23&&!std::memcmp(text,u"ControlScreen_afControl",46)){af=e.p;++afCount;}
   if(text&&name.size==26&&!std::memcmp(text,u"ControlScreen_driveControl",52)){drive=e.p;++driveCount;}
-  release_array(menu_,name,2);if(control){c=e.p;++controls;}if(loader){l=e.p;++loaders;}auto a=menu_.children(e.p);bool ok=a.size>=0&&a.size<=std::ptrdiff_t(4096-count)&&(a.data||!a.size);if(ok)for(std::ptrdiff_t i=0;i<a.size;i++)queue[count++]={static_cast<void**>(a.data)[i],e.depth+1};release_array(menu_,a,8);if(!ok)return false;
+  release_array(menu_,name,2);if(control){c=e.p;++controls;}if(loader){l=e.p;++loaders;}auto a=menu_.children(e.p);bool ok=a.size>=0&&a.size<=std::ptrdiff_t(4096-count)&&(a.data||!a.size);if(ok)for(std::ptrdiff_t i=0;i<a.size;i++)queue[count++]={static_cast<void**>(a.data)[i],e.depth+1};release_array(menu_,a,8);if(!ok){finish_watches();dirty_=true;return false;}
  }
  finish_watches();if(controls>1||loaders>1||afCount>1||driveCount>1){dashboard_.close();return false;}if(!c||!l){dashboard_.close();detach(false);signal_unwatch(controlDeath_);signal_unwatch(modelDeath_);signal_unwatch(loaderDeath_);signal_unwatch(loaderLoaded_);loaderLoaded_=nullptr;controlDeath_=modelDeath_=loaderDeath_=nullptr;control_=model_=loader_=nullptr;return true;}if(!menu_contains(menu_,c,l)||(af&&!menu_contains(menu_,c,af))||(drive&&!menu_contains(menu_,c,drive))){dashboard_.close();return false;}dashboard_.targets(af,drive);auto*m=stock_get_object(stock_,c,"viewModel");if(!m)return false;
  if(c==control_&&l==loader_&&m==model_)return !original_||menu_contains(menu_,c,original_);
@@ -67,12 +67,12 @@ bool FocusAttachment::refresh(){if(closed_||!view_||!view_->item()||!original_||
  if(!focus_factory_snapshot(factory_,stock_,menu_,original_,model_,snapshot_,heading_,256))return false;mode_.observe(snapshot_,now_);FocusPopupState s;s.source=snapshot_;s.selected=mode_.selected();s.pending=mode_.pending();s.failed=mode_.failed();s.closed=mode_.closed();style_.heading=heading_;return view_->update(s,style_,width_,height_,touch_);
 }
 void FocusAttachment::detach(bool notify){auto*old=original_;bool canNotify=notify&&old&&loader_&&model_&&stock_get_object(stock_,loader_,"item")==old&&state_is_focus();clear_keys();if(view_){view_->close();view_=nullptr;}
- bool va=visible_.alive(),ea=enabled_.alive();bool v=visible_.close(),e=enabled_.close();if((va&&!v)||(ea&&!e)){++failures_;blocked_=old;}
+ bool va=visible_.alive(),ea=enabled_.alive();bool v=visible_.close(),e=enabled_.close();if((va&&!v)||(ea&&!e)){++failures_;if(++leaseFailures_>=5)blocked_=old;}
  signal_unwatch(originalDeath_);originalDeath_=nullptr;original_=nullptr;mode_=FocusModel{};
  if(canNotify&&model_&&loader_&&stock_get_object(stock_,loader_,"item")==old&&state_is_focus()){blocked_=old;if(!stock_set_text(stock_,model_,"mainState",u""))++failures_;}
 }
 bool FocusAttachment::choose(void*p,int n){return static_cast<FocusAttachment*>(p)->choose(n);}
-bool FocusAttachment::choose(int n){if(closed_||running_||!view_||!original_)return false;running_=true;bool accepted=false;
+bool FocusAttachment::choose(int n){if(closed_||!view_||!original_)return false;++runningDepth_;bool accepted=false;
  auto*expected=original_;
  // Structural events reconcile the cache; every explicit write intent validates
  // the current unique route again; a removed/replaced route cannot use cache.
@@ -80,18 +80,20 @@ bool FocusAttachment::choose(int n){if(closed_||running_||!view_||!original_)ret
  finish_dispatch();return accepted;
 }
 void FocusAttachment::abort(void*p){auto&s=*static_cast<FocusAttachment*>(p);if(!s.closed_)s.mode_.abort();}
-bool FocusAttachment::key(FocusKey k){if(closed_||running_||!view_)return false;bool result=view_->key(k);if(!closed_&&!running_&&view_&&!update_keys())++failures_;return result;}
-void FocusAttachment::finish_dispatch(){running_=false;if(deferred_)shutdown();}
-int FocusAttachment::tick(void*root,uint64_t now,double w,double h,bool touch,int extension){if(closed_||running_)return 1;if(!root||now<now_||!std::isfinite(w)||!std::isfinite(h)||w<=0||h<=0||w>16384||h>16384)return 2;
- running_=true;extension_=extension;now_=now;width_=w;height_=h;touch_=touch;int rc=0;
+bool FocusAttachment::key(FocusKey k){if(closed_||runningDepth_||!view_)return false;++runningDepth_;bool result=view_->key(k);if(!closed_&&view_&&!update_keys())++failures_;finish_dispatch();return result;}
+void FocusAttachment::finish_dispatch(){if(runningDepth_)--runningDepth_;if(!runningDepth_&&deferred_)shutdown();}
+int FocusAttachment::tick(void*root,uint64_t now,double w,double h,bool touch,int extension){if(closed_||runningDepth_)return 1;if(!root||now<now_||!std::isfinite(w)||!std::isfinite(h)||w<=0||h<=0||w>16384||h>16384)return 2;
+ ++runningDepth_;extension_=extension;now_=now;width_=w;height_=h;touch_=touch;int rc=0;
  if(root_!=root){dashboard_.close();detach(false);clear_watches();signal_unwatch(controlDeath_);signal_unwatch(modelDeath_);signal_unwatch(loaderDeath_);signal_unwatch(loaderLoaded_);loaderLoaded_=nullptr;signal_unwatch(rootDeath_);controlDeath_=modelDeath_=loaderDeath_=rootDeath_=nullptr;control_=model_=loader_=nullptr;blocked_=nullptr;dirty_=true;root_=root;rootDeath_=signal_watch(signals_,root,root,"destroyed(QObject*)",root_died,this,release);if(!rootDeath_)rc=3;}
  if(!rc&&(dirty_||(control_&&stock_get_object(stock_,control_,"viewModel")!=model_))){dirty_=false;if(!locate())rc=4;}
  if(!rc&&model_&&!dashboard_.update(model_,extension_)){++failures_;lastRc_=9;}
  auto*item=loader_?stock_get_object(stock_,loader_,"item"):nullptr;if(!item)blocked_=nullptr;
  if(!rc&&item!=original_){detach(false);if(item!=blocked_)blocked_=nullptr;if(item&&item!=blocked_&&state_is_focus()&&named(item,u"PopoverFocusMode_root")&&!attach(item))rc=5;}
- if(!rc&&view_){if(!state_is_focus())detach(false);else if(!visible_.number(0)||!enabled_.number(0)){blocked_=original_;detach(false);rc=6;}else if(mode_.closed()||view_->finished())detach(true);else if(!refresh()){detach(false);rc=7;}else if(mode_.closed()||view_->finished())detach(true);}
- if(!closed_&&!rc&&!update_keys())rc=8;if(rc){++failures_;lastRc_=rc;blocked_=item;detach(false);}finish_dispatch();return rc;
+ if(!rc&&view_){if(!state_is_focus())detach(false);else if(!visible_.number(0)||!enabled_.number(0)){if(++leaseFailures_>=5)blocked_=original_;detach(false);rc=6;}else if(mode_.closed()||view_->finished())detach(true);else if(!refresh()){detach(false);rc=7;}else if(mode_.closed()||view_->finished())detach(true);}
+ if(!closed_&&!rc&&!update_keys())rc=8;
+ if(rc){++failures_;lastRc_=rc;if(++leaseFailures_>=5)blocked_=item;detach(false);}else if(view_)leaseFailures_=0;
+ finish_dispatch();return rc;
 }
 void FocusAttachment::shutdown(){dashboard_.close();deferred_=false;detach(false);clear_watches();signal_unwatch(loaderLoaded_);loaderLoaded_=nullptr;signal_unwatch(rootDeath_);signal_unwatch(controlDeath_);signal_unwatch(modelDeath_);signal_unwatch(loaderDeath_);rootDeath_=controlDeath_=modelDeath_=loaderDeath_=nullptr;root_=control_=model_=loader_=blocked_=nullptr;}
-void FocusAttachment::close(){if(closed_)return;closed_=true;deferred_=true;if(!running_)shutdown();}
+void FocusAttachment::close(){if(closed_)return;closed_=true;deferred_=true;if(!runningDepth_)shutdown();}
 }

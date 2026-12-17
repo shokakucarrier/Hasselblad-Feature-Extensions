@@ -5,6 +5,7 @@
 /* basic_string_view 按 AArch64 ABI 分成地址和长度；其余参数原样转发。 */
 typedef void (*PoRenderPost)(void*,void*,const char*,U,int);
 static PoRenderPost route_original;
+static uint64_t route_temp_seq;
 static int route_read_lease(PoRenderLease *lease){
  char data[sizeof *lease+1],proc[64],stat[2048],exe[128];
  int n=read_regular(CHANNEL "render-lease",data,sizeof data);if(n!=(int)sizeof *lease)return 0;
@@ -15,25 +16,33 @@ static int route_read_lease(PoRenderLease *lease){
  if(!po_render_executable_allowed(exe))return 0;
  snprintf(proc,sizeof proc,"/proc/%u/stat",lease->pid);
  /* procfs 的大小为零，不能用要求 size==read 的普通文件读取器。 */
- int fd=open(proc,0xA0000);if(fd<0)return 0;
+ int fd=open(proc,PO_O_RDONLY_NOFOLLOW);if(fd<0)return 0;
  z=read(fd,stat,sizeof stat-1);close(fd);if(z<=0||z==(long)sizeof stat-1)return 0;
  uint64_t ticks=0;if(!po_render_start_ticks(stat,(U)z,&ticks))return 0;
  return po_render_lease_valid(lease,sizeof *lease,now(),1,ticks);
 }
 static int route_ack(const PoRenderLease *lease){
- const char *temp=CHANNEL "render-accepted.tmp";
- int fd=open(temp,0xA00C1,0600);if(fd<0)return 0;
+ char temp[96];
+ uint64_t seq=__atomic_add_fetch(&route_temp_seq,1,__ATOMIC_RELAXED);
+ snprintf(temp,sizeof temp,CHANNEL "render-accepted.%llu.tmp",(unsigned long long)seq);
+ int fd=open(temp,PO_O_WRONLY_EXCL,0600);if(fd<0)return 0;
  int ok=write(fd,lease,sizeof *lease)==sizeof *lease;
  if(close(fd))ok=0;
  if(ok&&!rename(temp,CHANNEL "render-accepted"))return 1;
  (void)syscall(35,-100,temp,0);return 0;
+}
+static void route_status(const char *msg){
+ char temp[96];
+ uint64_t seq=__atomic_add_fetch(&route_temp_seq,1,__ATOMIC_RELAXED);
+ snprintf(temp,sizeof temp,CHANNEL "render-dispatch.%llu.tmp",(unsigned long long)seq);
+ if(!put(temp,CHANNEL "render-dispatch.status",msg))(void)syscall(35,-100,temp,0);
 }
 static void route_post(void *self,void *event,const char *source,U length,int line){
  PoRenderLease lease;
  /* 仅在原厂构造完成、尚未投递的 RawPbReprocessEvent 上调整分支字节。 */
  if(event&&*(U*)event==base+0x7a5ab0&&*(uint32_t*)((char*)event+0x68)==15&&
     *((unsigned char*)event+0x6c)==12&&route_read_lease(&lease)){
-  put(CHANNEL "render-dispatch.tmp",CHANNEL "render-dispatch.status","PRIVATE_RAWPB_EVENT_SEEN\n");
+  route_status("PRIVATE_RAWPB_EVENT_SEEN\n");
   void *in=*(void**)((char*)event+0x70),*out=*(void**)((char*)event+0x80);
   if(in&&out&&*(U*)in==base+0x7a8b40&&*(U*)out==base+0x7a8b40){
    /* rawPhys 使用已有 DussMemShare 的正常 HAL 查询，不再次导出句柄。
@@ -43,10 +52,10 @@ static void route_post(void *self,void *event,const char *source,U length,int li
      po_render_group(&lease,12,identity(in),identity(out));
    if(chosen==11&&route_ack(&lease)){
     *((unsigned char*)event+0x6c)=11;
-    put(CHANNEL "render-dispatch.tmp",CHANNEL "render-dispatch.status","PRIVATE_RAWPB_GROUP_11_ACCEPTED\n");
-   }else put(CHANNEL "render-dispatch.tmp",CHANNEL "render-dispatch.status",
+    route_status("PRIVATE_RAWPB_GROUP_11_ACCEPTED\n");
+   }else route_status(
        chosen==11?"PRIVATE_RAWPB_ACK_WRITE_REJECTED\n":"PRIVATE_RAWPB_BUFFER_IDENTITY_REJECTED\n");
-  }else put(CHANNEL "render-dispatch.tmp",CHANNEL "render-dispatch.status","PRIVATE_RAWPB_BUFFER_LAYOUT_REJECTED\n");
+  }else route_status("PRIVATE_RAWPB_BUFFER_LAYOUT_REJECTED\n");
  }
  route_original(self,event,source,length,line);
 }

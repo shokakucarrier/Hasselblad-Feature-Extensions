@@ -13,15 +13,26 @@
 #include <unistd.h>
 
 /* 只访问固定 /tmp 通道。相机版本：第一代 X2D 4.2.0；不创建业务父目录。 */
-static const char* names[]={"status.json","shutter-status.json","x2d-quarter-native.status","arm.txt","quarter.txt","finish.txt","x2d-liveview-timeout.txt"};
+static const char* names[]={"status.json","shutter-status.json","x2d-quarter-native.status","arm.txt","quarter.txt","finish.txt","x2d-liveview-timeout.txt","x2d-afc-response.txt","x2d-afc-tracking.txt"};
+static int is_blackbox(int ep){return ep==X2D_LIVEVIEW_PREFERENCES||ep==X2D_AFC_RESPONSE||ep==X2D_AFC_TRACKING;}
 static _Atomic unsigned long long nonce;
 static int valid(const X2dPixelIoRequest*q){
- if(!q||!q->id||q->endpoint<0||q->endpoint>X2D_LIVEVIEW_PREFERENCES||(q->write!=0&&q->write!=1))return 0;
+ if(!q||!q->id||q->endpoint<0||q->endpoint>X2D_AFC_TRACKING||(q->write!=0&&q->write!=1))return 0;
  if(!q->write)return q->length==0;
  if(q->endpoint<3||!q->length||q->length>sizeof(q->body)||q->body[q->length-1]!='\n')return 0;
  for(size_t i=0;i+1<q->length;i++)if(q->body[i]<' '||q->body[i]>'~')return 0;
  if(q->endpoint==X2D_LIVEVIEW_PREFERENCES){
   static const char* values[]={"X2DLV1 0\n","X2DLV1 10\n","X2DLV1 20\n","X2DLV1 30\n","X2DLV1 60\n","X2DLV1 120\n","X2DLV1 300\n"};
+  for(unsigned i=0;i<sizeof(values)/sizeof(values[0]);++i)if(q->length==strlen(values[i])&&!memcmp(q->body,values[i],q->length))return 1;
+  return 0;
+ }
+ if(q->endpoint==X2D_AFC_RESPONSE){
+  static const char* values[]={"X2DAFC1 0\n","X2DAFC1 1\n","X2DAFC1 2\n"};
+  for(unsigned i=0;i<sizeof(values)/sizeof(values[0]);++i)if(q->length==strlen(values[i])&&!memcmp(q->body,values[i],q->length))return 1;
+  return 0;
+ }
+ if(q->endpoint==X2D_AFC_TRACKING){
+  static const char* values[]={"X2DTRK1 0\n","X2DTRK1 1\n"};
   for(unsigned i=0;i<sizeof(values)/sizeof(values[0]);++i)if(q->length==strlen(values[i])&&!memcmp(q->body,values[i],q->length))return 1;
   return 0;
  }
@@ -42,12 +53,12 @@ static void execute(const X2dPixelIoRequest*q,X2dPixelIoReply*r,const _Atomic in
  memset(r,0,sizeof(*r));r->id=q?q->id:0;r->status=400;
  if(!valid(q)||stale(q,r,cancel))return;
  int root=-1,dir=-1,fd=-1,created=0,saved=0;char temp[96]={0};struct stat before,after;
- root=open(q->endpoint==X2D_LIVEVIEW_PREFERENCES?"/blackbox":"/tmp",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(root<0)goto failure;
+ root=open(is_blackbox(q->endpoint)?"/blackbox":"/tmp",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(root<0)goto failure;
  if(fstat(root,&before)<0)goto failure;
  if(!S_ISDIR(before.st_mode)||(before.st_uid!=0&&before.st_uid!=geteuid())||((before.st_mode&0022)&&!(before.st_mode&S_ISVTX))){errno=EPERM;goto failure;}
- dir=openat(root,(q->endpoint==X2D_PIXEL_QUARTER_STATUS||q->endpoint==X2D_LIVEVIEW_PREFERENCES)?".":"x2d-pixel-overclock",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+ dir=openat(root,(q->endpoint==X2D_PIXEL_QUARTER_STATUS||is_blackbox(q->endpoint))?".":"x2d-pixel-overclock",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
  if(dir<0)goto failure;
- if(q->endpoint!=X2D_PIXEL_QUARTER_STATUS&&q->endpoint!=X2D_LIVEVIEW_PREFERENCES){
+ if(q->endpoint!=X2D_PIXEL_QUARTER_STATUS&&!is_blackbox(q->endpoint)){
   if(fstat(dir,&before)<0)goto failure;
   if(!S_ISDIR(before.st_mode)||before.st_uid!=geteuid()||(before.st_mode&0022)){errno=EPERM;goto failure;}
  }
@@ -56,7 +67,7 @@ static void execute(const X2dPixelIoRequest*q,X2dPixelIoReply*r,const _Atomic in
   if(fstat(fd,&before)<0)goto failure;
   if(!regular(&before)){errno=EINVAL;goto failure;}
   if(before.st_size<0||before.st_size>(off_t)sizeof(r->body)){r->status=413;goto done;}
-  for(unsigned operations=0;operations<32;operations++){
+  for(unsigned operations=0;operations<32;){
    char extra;size_t available=sizeof(r->body)-r->length;
    ssize_t n=read(fd,available?r->body+r->length:&extra,available?available:1);
    if(n<0){if(errno==EINTR)continue;goto failure;}
@@ -65,24 +76,24 @@ static void execute(const X2dPixelIoRequest*q,X2dPixelIoReply*r,const _Atomic in
     if(!regular(&after)||!identity(&before,&after)||r->length!=(size_t)before.st_size){errno=EAGAIN;goto failure;}
     r->status=200;goto done;
    }
-   if(!available){r->status=413;goto done;}r->length+=(size_t)n;
+   if(!available){r->status=413;goto done;}r->length+=(size_t)n;++operations;
   }
   errno=EAGAIN;goto failure;
  }
  /* 旧文件必须是独立常规文件；rename 不会跟随并发替换的最终符号链接。 */
  if(fstatat(dir,names[q->endpoint],&before,AT_SYMLINK_NOFOLLOW)==0){if(!regular(&before)){errno=EINVAL;goto failure;}}
  else if(errno!=ENOENT)goto failure;
- snprintf(temp,sizeof(temp),q->endpoint==X2D_LIVEVIEW_PREFERENCES?"x2d-liveview-timeout-%ld-%llu.next":".x2d-ui-%ld-%llu",(long)getpid(),atomic_fetch_add(&nonce,1));
+ snprintf(temp,sizeof(temp),q->endpoint==X2D_LIVEVIEW_PREFERENCES?"x2d-liveview-timeout-%ld-%llu.next":q->endpoint==X2D_AFC_RESPONSE?"x2d-afc-response-%ld-%llu.next":q->endpoint==X2D_AFC_TRACKING?"x2d-afc-tracking-%ld-%llu.next":".x2d-ui-%ld-%llu",(long)getpid(),atomic_fetch_add(&nonce,1));
  fd=openat(dir,temp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0644);if(fd<0)goto failure;created=1;
- {size_t at=0;for(unsigned operations=0;at<q->length&&operations<32;operations++){
-   ssize_t n=write(fd,q->body+at,q->length-at);if(n<0){if(errno==EINTR)continue;goto failure;}if(!n){errno=EIO;goto failure;}at+=(size_t)n;
+ {size_t at=0;for(unsigned operations=0;at<q->length&&operations<32;){
+   ssize_t n=write(fd,q->body+at,q->length-at);if(n<0){if(errno==EINTR)continue;goto failure;}if(!n){errno=EIO;goto failure;}at+=(size_t)n;++operations;
   }if(at!=q->length){errno=EAGAIN;goto failure;}}
  if(fsync(fd)<0)goto failure;
  if(fstat(fd,&before)<0||fstatat(dir,temp,&after,AT_SYMLINK_NOFOLLOW)<0)goto failure;
  if(!regular(&before)||!regular(&after)||!identity(&before,&after)){errno=ESTALE;goto failure;}
  if(stale(q,r,cancel))goto done;
  if(renameat(dir,temp,dir,names[q->endpoint])<0)goto failure;created=0;
- if(q->endpoint==X2D_LIVEVIEW_PREFERENCES&&fsync(dir)<0)goto failure;
+ if(is_blackbox(q->endpoint)&&fsync(dir)<0)goto failure;
  /* 通道在 tmpfs，不承诺跨断电持久化；成功仅表示原子发布，后端接受另行读回。 */
  r->status=200;goto done;
 failure:
@@ -105,7 +116,7 @@ struct X2dPixelIo {
 static void* worker(void*arg){
  X2dPixelIo*s=arg;unsigned next=0;
  while(!atomic_load_explicit(&s->stopping,memory_order_acquire)){
-  while(sem_wait(&s->wake)<0&&errno==EINTR){}
+  while(sem_wait(&s->wake)<0){if(errno==EINTR)continue;struct timespec ts={0,5000000};nanosleep(&ts,NULL);break;}
   if(atomic_load_explicit(&s->stopping,memory_order_acquire))break;
   if(next==atomic_load_explicit(&s->submitted,memory_order_acquire))continue;
   execute(&s->requests[next%8],&s->replies[next%8],&s->canceled[next%8]);++next;
@@ -126,7 +137,8 @@ int x2d_pixel_io_submit(X2dPixelIo*s,const X2dPixelIoRequest*q){
  if(!s||!valid(q)||atomic_load_explicit(&s->stopping,memory_order_acquire))return 0;
  unsigned at=atomic_load_explicit(&s->submitted,memory_order_relaxed),done=atomic_load_explicit(&s->collected,memory_order_relaxed);
  if(at-done>=8)return 0;
- s->requests[at%8]=*q;if(!s->requests[at%8].deadline_ms){uint64_t now=x2d_pixel_io_now_ms();if(!now)return 0;s->requests[at%8].deadline_ms=now+5000;}
+ for(unsigned i=done;i!=at;++i)if(s->requests[i%8].id==q->id)return 0;
+ s->requests[at%8]=*q;if(!s->requests[at%8].deadline_ms){uint64_t now=x2d_pixel_io_now_ms();if(!now)return 0;s->requests[at%8].deadline_ms=now>UINT64_MAX-5000?UINT64_MAX:now+5000;}
  atomic_store_explicit(&s->canceled[at%8],0,memory_order_relaxed);atomic_store_explicit(&s->submitted,at+1,memory_order_release);sem_post(&s->wake);return 1;
 }
 int x2d_pixel_io_poll(X2dPixelIo*s,X2dPixelIoReply*r){

@@ -59,14 +59,18 @@ static inline int public_code_digest(const void *address,unsigned size,const cha
 #include "face_lock_policy.h"
 typedef __UINTPTR_TYPE__ U;
 typedef __INT64_TYPE__ I64;
-extern int open(const char*,int,...),close(int),mprotect(void*,U,int),getpid(void);
+extern int open(const char*,int,...),close(int),rename(const char*,const char*),unlink(const char*),mprotect(void*,U,int),getpid(void);
 extern long readlink(const char*,char*,U),write(int,const void*,U);
 extern char *getenv(const char*);
 extern int snprintf(char*,U,const char*,...);
 struct DlInfo { U addr; const char *name; const void *phdr; unsigned short phnum; };
 extern int dl_iterate_phdr(int(*)(struct DlInfo*,U,void*),void*);
 static FaceLock held={0,-1};
+static unsigned char held_gate;
 static U base;
+static inline void held_lock(void) { while(__atomic_test_and_set(&held_gate,__ATOMIC_ACQUIRE)){} }
+static inline void held_unlock(void) { __atomic_clear(&held_gate,__ATOMIC_RELEASE); }
+static inline FaceLock held_snapshot(void) { held_lock();FaceLock s=held;held_unlock();return s; }
 static void (*original_set)(void*,int);
 static void (*original_clear)(void*);
 static int (*original_best)(void*);
@@ -84,8 +88,8 @@ static void status(int);
 #ifndef FACE_BACKEND_TEST
 static int main_base(struct DlInfo*d,U n,void*x) { (void)n;(void)x;if(!d->name||!d->name[0]||equal(d->name,"/system/bin/camera-service")){base=d->addr;return 1;}return 0; }
 #endif
-static int target_present(void *self) {
-    if(!face_locked(&held,self))return 0;
+static int target_present_for(void *self,const FaceLock *snap) {
+    if(!face_locked(snap,self))return 0;
     /* 原厂 bestFaceTrackingId 的同一 getter 与 QList<FaceInfo> 布局。 */
     U *table=*(U**)self;
     const unsigned char *list=((const unsigned char*(*)(void*))table[0x98/8])(self);
@@ -93,7 +97,7 @@ static int target_present(void *self) {
     I64 count=*(const I64*)(list+16);
     const unsigned char *data=*(const unsigned char*const*)(list+8);
     if(count<0||count>4096||(!data&&count))return 0;
-    for(I64 i=0;i<count;i++)if(*(const int*)(data+i*0x118)==held.id)return 1;
+    for(I64 i=0;i<count;i++)if(*(const int*)(data+i*0x118)==snap->id)return 1;
     return 0;
 }
 static void set_target(void*self,int command) {
@@ -101,31 +105,45 @@ static void set_target(void*self,int command) {
     if(eye_command(command))return;
 #endif
     int target;
+    held_lock();
     int action=face_command(&held,self,command,&target);
+    held_unlock();
     if(action==2) { original_clear(self);return; }
     if(action==3)return; /* 已锁时忽略普通自动选人，不改变用户身份。 */
     original_set(self,target);
 }
-static void clear_target(void*self) { if(!face_locked(&held,self))original_clear(self); }
+static void clear_target(void*self) {
+    FaceLock snap=held_snapshot();
+    if(!face_locked(&snap,self))original_clear(self);
+}
 static int best_target(void*self) {
-    if(target_present(self))return held.id;
+    FaceLock snap=held_snapshot();
+    if(target_present_for(self,&snap))return snap.id;
     return original_best(self); /* 暂失时可白框临时选人，但不抹去 held。 */
 }
 static int intersect_target(void*self,const void*rect) {
-    if(target_present(self))return held.id;
+    FaceLock snap=held_snapshot();
+    if(target_present_for(self,&snap))return snap.id;
     return original_intersect(self,rect);
 }
 static void tracking_target(void*self,int id) {
-    original_tracking(self,target_present(self)?held.id:id);
+    FaceLock snap=held_snapshot();
+    original_tracking(self,target_present_for(self,&snap)?snap.id:id);
 }
 #ifndef FACE_BACKEND_TEST
+static unsigned long long status_seq;
 static void status(int ready) {
     char text[144];int n=snprintf(text,sizeof(text),"{\"protocol\":1,\"ready\":%s,\"pid\":%d}\n",ready?"true":"false",getpid());
 #ifdef FACE_EYE_BACKEND
     n=snprintf(text,sizeof(text),"{\"protocol\":1,\"eyeProtocol\":2,\"ageFrames\":%d,\"ageError\":%d,\"ready\":%s,\"pid\":%d}\n",eye_age_frames,eye_age_error,ready?"true":"false",getpid());
 #endif
-    int f=open("/tmp/x2d-face-lock-backend.json",0xA0241,0644);
-    if(f>=0){write(f,text,(U)n);close(f);}
+    if(n<1||(U)n>=sizeof(text))return;
+    char tmp[80];
+    unsigned long long seq=__atomic_add_fetch(&status_seq,1,__ATOMIC_RELAXED);
+    snprintf(tmp,sizeof(tmp),"/tmp/x2d-face-lock-backend.%d.%llu.tmp",getpid(),seq);
+    /* AArch64 O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW = 0x880C1 */
+    int f=open(tmp,0x880C1,0644);
+    if(f>=0){long w=write(f,text,(U)n);close(f);if(w!=n||rename(tmp,"/tmp/x2d-face-lock-backend.json")!=0)unlink(tmp);}
 }
 __attribute__((constructor))static void install(void) {
     char path[128];char*enabled=getenv("X2D_FACE_LOCK_BACKEND");

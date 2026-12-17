@@ -7,7 +7,7 @@ extern "C" {
 #endif
 /* 与 PixelEndpoint 顺序保持一致；无任意路径、URL 或捕获 request 入口。 */
 enum X2dPixelEndpoint { X2D_PIXEL_STATUS, X2D_PIXEL_SHUTTER, X2D_PIXEL_QUARTER_STATUS,
- X2D_PIXEL_ARM, X2D_PIXEL_QUARTER, X2D_PIXEL_FINISH, X2D_LIVEVIEW_PREFERENCES };
+ X2D_PIXEL_ARM, X2D_PIXEL_QUARTER, X2D_PIXEL_FINISH, X2D_LIVEVIEW_PREFERENCES, X2D_AFC_RESPONSE, X2D_AFC_TRACKING };
 typedef struct { uint64_t id,deadline_ms; int endpoint,write; size_t length; char body[512]; } X2dPixelIoRequest;
 typedef struct { uint64_t id; int status,error; size_t length; char body[16384]; } X2dPixelIoReply;
 typedef struct X2dPixelIo X2dPixelIo;

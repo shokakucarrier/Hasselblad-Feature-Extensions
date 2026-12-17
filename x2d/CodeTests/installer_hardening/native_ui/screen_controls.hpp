@@ -1,12 +1,12 @@
 #pragma once
 #include "screen_policy.hpp"
 namespace x2dui {
-enum class ScreenControlKind {Display,Timeout,AdaptiveFps,LiveviewTimeout};
-enum class ScreenWriteKind {EvfOnly,ScreensAllowed,DisplayStock,TimeoutZero,TimeoutStock,AdaptiveFps,LiveviewTimeout};
+enum class ScreenControlKind {Display,Timeout,AdaptiveFps,LiveviewTimeout,AfResultSound,AfcResponse,AfcTracking};
+enum class ScreenWriteKind {EvfOnly,ScreensAllowed,DisplayStock,TimeoutZero,TimeoutStock,AdaptiveFps,LiveviewTimeout,AfResultSoundStock,AfcResponse,AfcTracking};
 struct ScreenWrite {ScreenWriteKind kind;int value=0,sourceIndex=-1;const char16_t*label=nullptr;};
 struct ScreenControlApi {void*context=nullptr;bool(*apply)(void*,const ScreenWrite&)=nullptr;};
 struct ScreenControlSnapshot {
- bool enabled=false,evfOnly=false,timeoutZero=false,fps=false,liveviewConfirmed=false;int screensAllowed=0,backBit=0,evfBit=0,liveviewSeconds=0;
+ bool enabled=false,evfOnly=false,timeoutZero=false,fps=false,liveviewConfirmed=false,afcConfirmed=false,afcTrackConfirmed=false;int screensAllowed=0,backBit=0,evfBit=0,liveviewSeconds=0,afcMode=1,afcTrackEnabled=0;
  const char16_t*const*labels=nullptr;size_t count=0;const char16_t*current=nullptr;const char16_t*zero=nullptr;
 };
 class ScreenControl {

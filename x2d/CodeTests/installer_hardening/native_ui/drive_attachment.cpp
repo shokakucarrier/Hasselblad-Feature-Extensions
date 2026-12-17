@@ -50,7 +50,7 @@ bool DriveSettingsAttachment::locate(void*root){
 }
 bool DriveSettingsAttachment::attach(void*root){
  if(!locate(root))return false;void*watched[]={control,model,factoryPopup,grid,swipe};for(unsigned i=0;i<5;i++){deaths[i]=signal_watch(signals,watched[i],watched[i],"destroyed(QObject*)",died,this,release);if(!deaths[i]){detach();return false;}}
- if(focus.window&&focus.active){auto*w=focus.window(root);auto*old=w?focus.active(w):nullptr;if(old&&menu_contains(menu,root,old)){returnFocus=old;returnWatch=signal_watch(signals,old,control,"destroyed(QObject*)",focusDied,this,release);if(!returnWatch){detach();return false;}}}
+ if(focus.window&&focus.active){auto*w=focus.window(root);auto*old=w?focus.active(w):nullptr;if(old&&menu_contains(menu,root,old)){returnFocus=old;returnWatch=signal_watch(signals,old,old,"destroyed(QObject*)",focusDied,this,release);if(!returnWatch){detach();return false;}}}
  if(!visibility.acquire(stock,binding,signals,factoryPopup,u"visible")||!enabled.acquire(stock,binding,signals,factoryPopup,u"enabled")){detach();return false;}
  popup=DrivePopupView::create(api,stock,signals,control,control,dispatch,summary,this);if(!popup){detach();return false;}
  api.name(api.context,popup->item(),"X2dNativeDriveMode");unsigned count=0,nodes=0;if(!findSummary(factoryPopup,summaryList,count,nodes)||count!=1){detach();return false;}
@@ -81,7 +81,7 @@ bool DriveSettingsAttachment::summary(void*p,DriveChoice choice,DriveSummary&out
  if(choice==DriveChoice::Single)out.caption=u"单张拍摄";else if(choice==DriveChoice::Continuous)out.caption=u"连续拍摄";if(v.error()[0])out.caption=v.error();return out.caption.valid();
 }
 bool DriveSettingsAttachment::callStockSettings(DriveChoice choice){if(!grid||!swipe||!original.method_index||!original.metacall)return false;const char*name=DrivePopup::settings(choice);if(!name[0])return false;
- const void*table=*static_cast<const void**>(grid);if(!table)return false;const void*fn=*static_cast<const void*const*>(table);if(signals.valid_vtable&&!signals.valid_vtable(signals.validation_context,table,fn))return false;const void*meta=reinterpret_cast<const void*(*)(const void*)>(reinterpret_cast<std::uintptr_t>(fn))(grid);int index=original.method_index(meta,"openDialog(QString)");if(index<0)return false;
+ const void*table=*static_cast<const void**>(grid);if(!table)return false;const void*fn=*static_cast<const void*const*>(table);if(signals.valid_vtable&&!signals.valid_vtable(signals.validation_context,table,fn))return false;const void*meta=reinterpret_cast<const void*(*)(const void*)>(reinterpret_cast<std::uintptr_t>(fn))(grid);if(!meta)return false;int index=original.method_index(meta,"openDialog(QString)");if(index<0)return false;
  UiText value;for(const char*c=name;*c;c++)value+=char16_t(*c);if(!value.valid())return false;auto string=abi_owned_string(stock,value.data(),value.size());void*args[]={nullptr,&string};original.metacall(grid,0,index,args);abi_release_string(stock,string);if(lost)return false;double showing=0;if(!number(menu,swipe,"show",showing)||showing!=1)return false;
  if(key){key->close();key=nullptr;}visibility.close();enabled.close();stockPage=true;if(popup&&popup->item())api.visible(api.context,popup->item(),false);return true;
 }
@@ -91,7 +91,7 @@ bool DriveSettingsAttachment::take_intent(DriveSessionIntent&out,uint64_t at){if
 bool DriveSettingsAttachment::showSettings(){
  if(settings)return true;settings=MultishotSettingsView::create(api,stock,signals,abi,control,control,changed,left,this);if(!settings)return false;api.name(api.context,settings->item(),"X2dNativeMultishotSettings");if(key){key->close();key=nullptr;}dynamicInteger(stock,settings->item(),"keyOverride",original.halfOverride);double mode=0;if(!number(menu,settings->item(),"keyOverride",mode)||mode!=original.halfOverride){settings->close();settings=nullptr;return false;}key=NativeKeyFilter::create(keys,signals,settings->item(),pressed,this);if(!key){settings->close();settings=nullptr;return false;}if(focus.focus)focus.focus(settings->item(),0);return true;
 }
-bool DriveSettingsAttachment::pressed(void*p,const KeyInput&input){auto&v=*static_cast<DriveSettingsAttachment*>(p);if(v.lost||input.repeat||key_unblockable(v.keymap,input))return false;const auto*object=key_instance(v.keymap);if(!object)return false;auto match=[&](int fn){return fn>=0&&v.keymap.is_fn(object,input.key,unsigned(input.modifiers),fn);};auto pair=[&](const int*f){return match(f[0])||match(f[1]);};
+bool DriveSettingsAttachment::pressed(void*p,const KeyInput&input){auto&v=*static_cast<DriveSettingsAttachment*>(p);if(v.lost||v.inTick||input.repeat||key_unblockable(v.keymap,input))return false;const auto*object=key_instance(v.keymap);if(!object)return false;auto match=[&](int fn){return fn>=0&&v.keymap.is_fn(object,input.key,unsigned(input.modifiers),fn);};auto pair=[&](const int*f){return match(f[0])||match(f[1]);};
  bool back=key_matches(v.keymap,input,KeyFunction::Abort)||key_matches(v.keymap,input,KeyFunction::JstkEscape)||key_matches(v.keymap,input,KeyFunction::Escape);
  // The stock two-column grid uses wheel Up/Down as horizontal navigation.
  // Settings and its numeric selectors are vertical, so both wheel directions

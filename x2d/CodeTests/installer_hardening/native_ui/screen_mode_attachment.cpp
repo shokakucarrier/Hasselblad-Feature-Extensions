@@ -13,12 +13,22 @@ bool ScreenModeAttachment::ancestor(void*o,int&value){value=0;void*seen[64]{};un
 bool ScreenModeAttachment::forward(void*p,int value){auto*s=static_cast<ScreenModeAttachment*>(p);return factory_write(s->factory_.proxy,FactoryField::ForwardInput,value);}
 bool ScreenModeAttachment::keys(void*p,void*owner,bool attach){auto*s=static_cast<ScreenModeAttachment*>(p);return attach?s->root_&&s->lease_.attach(owner,s->root_):s->lease_.close();}
 bool ScreenModeAttachment::liveview(void*p){auto*s=static_cast<ScreenModeAttachment*>(p);if(s->closed_||!s->state_||!s->live_.index||!s->live_.metacall||!s->stateDeath_)return false;
- const void*table=*static_cast<const void**>(s->state_);if(!table)return false;const void*fn=*static_cast<const void*const*>(table);if(s->stock_.valid_vtable&&!s->stock_.valid_vtable(s->stock_.validation_context,table,fn))return false;const void*meta=reinterpret_cast<const void*(*)(const void*)>(reinterpret_cast<uintptr_t>(fn))(s->state_);int index=s->live_.index(meta,"setLiveView(bool)");if(index<0)return false;bool enabled=true;void*args[]={nullptr,&enabled};return s->live_.metacall(s->state_,0,index,args)<0;
+ const void*table=*static_cast<const void**>(s->state_);if(!table)return false;const void*fn=*static_cast<const void*const*>(table);if(s->stock_.valid_vtable&&!s->stock_.valid_vtable(s->stock_.validation_context,table,fn))return false;const void*meta=reinterpret_cast<const void*(*)(const void*)>(reinterpret_cast<uintptr_t>(fn))(s->state_);if(!meta)return false;int index=s->live_.index(meta,"setLiveView(bool)");if(index<0)return false;bool enabled=true;void*args[]={nullptr,&enabled};return s->live_.metacall(s->state_,0,index,args)<0;
 }
 bool ScreenModeAttachment::physical(void*p,const KeyInput&k,bool released){auto*s=static_cast<ScreenModeAttachment*>(p);if(s->closed_||s->running_)return false;bool half=key_matches(s->keyMap_,k,KeyFunction::HalfPress);return released?s->session_.release(half):s->session_.press(half,k.repeat,s->now_);}
 void ScreenModeAttachment::scene_died(void*p){auto*s=static_cast<ScreenModeAttachment*>(p);s->scene_=nullptr;s->close();}
 void ScreenModeAttachment::root_died(void*p){static_cast<ScreenModeAttachment*>(p)->root_=nullptr;}
-void ScreenModeAttachment::state_died(void*p){auto*s=static_cast<ScreenModeAttachment*>(p);s->state_=s->watchedState_=nullptr;s->activity_=true;}
+void ScreenModeAttachment::state_died(void*p){auto*s=static_cast<ScreenModeAttachment*>(p);s->state_=s->watchedState_=nullptr;s->attempts_=0;s->nextSearch_=0;s->activity_=true;}
+void ScreenModeAttachment::timeout_drawer_died(void*p){auto*s=static_cast<ScreenModeAttachment*>(p);s->timeoutDrawer_=nullptr;s->timeoutDrawerDeath_=nullptr;}
+void ScreenModeAttachment::configure_timeout(int seconds,void*drawer,bool backendIdle){
+ timeoutSeconds_=seconds;timeoutIdle_=backendIdle;
+ if(timeoutDrawer_==drawer)return;
+ signal_unwatch(timeoutDrawerDeath_);timeoutDrawerDeath_=nullptr;timeoutDrawer_=nullptr;
+ if(drawer){
+  timeoutDrawerDeath_=signal_watch(signals_,drawer,drawer,"destroyed(QObject*)",timeout_drawer_died,this,release);
+  if(timeoutDrawerDeath_)timeoutDrawer_=drawer;
+ }
+}
 void ScreenModeAttachment::activity(void*p){static_cast<ScreenModeAttachment*>(p)->activity_=true;}
 void ScreenModeAttachment::point_died(void*p){static_cast<ScreenModeAttachment*>(p)->point_=nullptr;}
 bool ScreenModeAttachment::timeout_hooks(){
@@ -48,6 +58,7 @@ bool ScreenModeAttachment::control_screen(){
  const void*table=*static_cast<const void**>(state_);if(!table)return false;const void*fn=*static_cast<const void*const*>(table);
  if(stock_.valid_vtable&&!stock_.valid_vtable(stock_.validation_context,table,fn))return false;
  const void*meta=reinterpret_cast<const void*(*)(const void*)>(reinterpret_cast<uintptr_t>(fn))(state_);
+ if(!meta)return false;
  int index=live_.index(meta,"toggle_screen(QString,QVariant)");if(index<0)return false;
  auto text=abi_owned_string(stock_,u"control_screen",14);void*emptyMap=nullptr;alignas(8)unsigned char argument[32];
  stock_.variant_typed(argument,{live_.map_type},&emptyMap);void*args[]={nullptr,&text,argument};
@@ -69,15 +80,43 @@ void ScreenModeAttachment::timeout_tick(){
  bool expired=timeout_.update(now_,timeoutSeconds_,eligible,touching,activity_);activity_=false;
  if(expired&&control_screen())++timeoutRequests_;
 }
-bool ScreenModeAttachment::find_state(){if(state_)return true;if(now_<nextSearch_||attempts_>=80)return true;++attempts_;nextSearch_=now_>UINT64_MAX-250?UINT64_MAX:now_+250;void*pending[512],*seen[512];unsigned n=1,count=0,hits=0;pending[0]=scene_;void*found=nullptr;while(n){void*o=pending[--n];if(!o||count==512)return false;for(unsigned i=0;i<count;i++)if(seen[i]==o)return false;seen[count++]=o;if(o==root_)continue;if(named(menu_,o,u"StateMachineViewModel_root")){found=o;++hits;}auto a=menu_.children(o);bool valid=a.size>=0&&a.size<=512-n&&(a.data||!a.size);if(valid){auto**items=static_cast<void**>(a.data);for(std::ptrdiff_t i=0;i<a.size;i++)pending[n++]=items[i];}releaseArray(menu_,a,8);if(!valid)return false;}if(hits>1)return false;if(found){signal_unwatch(stateDeath_);stateDeath_=signal_watch(signals_,found,found,"destroyed(QObject*)",state_died,this,release);if(!stateDeath_)return false;state_=found;}return true;}
-bool ScreenModeAttachment::prepare(void*scene){if(scene_)return scene_==scene&&root_&&receiver_&&notice_;if(!noticeText_.valid()||noticeText_.size()>511||!keys_.window||!keys_.active||!keys_.parent_item)return false;scene_=scene;sceneDeath_=signal_watch(signals_,scene,scene,"destroyed(QObject*)",scene_died,this,release);if(!sceneDeath_)return false;root_=api_.create(api_.context,Kind::Item,scene);if(!root_)return false;api_.name(api_.context,root_,"X2dNativeScreenMode");api_.layer(api_.context,root_,2000,false);rootDeath_=signal_watch(signals_,root_,root_,"destroyed(QObject*)",root_died,this,release);receiver_=ScreenKeyReceiver::create(keys_,signals_,root_,physical,this);notice_=ScreenNoticeView::create(api_,stock_,scene,root_);return rootDeath_&&receiver_&&notice_;}
+bool ScreenModeAttachment::find_state(){
+ if(state_)return true;
+ if(now_<nextSearch_)return true;
+ if(attempts_<80)++attempts_;
+ const uint64_t delay=attempts_<80?250:1000;
+ nextSearch_=now_>UINT64_MAX-delay?UINT64_MAX:now_+delay;
+ static constexpr unsigned MaxNodes=4096;
+ void*pending[MaxNodes],*seen[MaxNodes];
+ unsigned n=1,count=0,hits=0;pending[0]=scene_;void*found=nullptr;
+ while(n){
+  void*o=pending[--n];
+  if(!o||count==MaxNodes)return false;
+  for(unsigned i=0;i<count;i++)if(seen[i]==o)return false;
+  seen[count++]=o;
+  if(o==root_)continue;
+  auto nm=menu_.name(o);const auto*tx=static_cast<const char16_t*>(nm.data);
+  bool own=tx&&nm.size>=9&&!memcmp(tx,u"X2dNative",18);
+  bool hit=!own&&tx&&nm.size==26&&!memcmp(tx,u"StateMachineViewModel_root",52);
+  releaseArray(menu_,nm,2);
+  if(own)continue;
+  if(hit){found=o;++hits;}
+  auto a=menu_.children(o);bool valid=a.size>=0&&a.size<=std::ptrdiff_t(MaxNodes-n)&&(a.data||!a.size);
+  if(valid){auto**items=static_cast<void**>(a.data);for(std::ptrdiff_t i=0;i<a.size;i++)pending[n++]=items[i];}
+  releaseArray(menu_,a,8);if(!valid)return false;
+ }
+ if(hits>1)return false;
+ if(found){signal_unwatch(stateDeath_);stateDeath_=signal_watch(signals_,found,found,"destroyed(QObject*)",state_died,this,release);if(!stateDeath_)return false;state_=found;}
+ return true;
+}
+bool ScreenModeAttachment::prepare(void*scene){if(scene_){if(scene_==scene&&root_&&receiver_&&notice_)return true;clear();}if(!noticeText_.valid()||noticeText_.size()>511||!keys_.window||!keys_.active||!keys_.parent_item)return false;scene_=scene;sceneDeath_=signal_watch(signals_,scene,scene,"destroyed(QObject*)",scene_died,this,release);if(!sceneDeath_)return false;root_=api_.create(api_.context,Kind::Item,scene);if(!root_)return false;api_.name(api_.context,root_,"X2dNativeScreenMode");api_.layer(api_.context,root_,2000,false);rootDeath_=signal_watch(signals_,root_,root_,"destroyed(QObject*)",root_died,this,release);receiver_=ScreenKeyReceiver::create(keys_,signals_,root_,physical,this);notice_=ScreenNoticeView::create(api_,stock_,scene,root_);return rootDeath_&&receiver_&&notice_;}
 int ScreenModeAttachment::tick(void*scene,uint64_t now,double w,double h){if(closed_||running_)return 1;if(!scene||now<now_||!std::isfinite(w)||!std::isfinite(h)||w<=0||h<=0||w>16384||h>16384)return 2;running_=true;now_=now;error_=0;if(!prepare(scene)||!find_state())error_=3;
  ScreenModeSnapshot s;int64_t evf=0,allowed=0,active=0,forward=0;if(!error_&&(!factory_read(factory_.proxy,FactoryField::EvfOnly,evf)||!factory_read(factory_.proxy,FactoryField::ScreensAllowed,allowed)||!factory_read(factory_.proxy,FactoryField::ScreensActive,active)||!factory_read(factory_.proxy,FactoryField::ForwardInput,forward)||forward<0||forward>255))error_=4;
  if(!error_){s.mode.evfOnly=evf!=0;s.mode.backAllowed=(allowed&factory_.backBit)!=0;s.mode.evfAllowed=(allowed&factory_.evfBit)!=0;s.mode.backActive=(active&factory_.backBit)!=0;s.mode.evfActive=(active&factory_.evfBit)!=0;s.mode.modelPresent=state_!=nullptr;if(state_&&(!read_bool(state_,"screenEVF",s.mode.modelEvf)||!read_bool(state_,"isShutdown",s.mode.shutdown)||!read_bool(state_,"isMaintenanceUpgrade",s.mode.upgrade)||!read_bool(state_,"isMaintenanceManual",s.mode.maintenance)||!read_bool(state_,"exposing",s.mode.exposing)))error_=5;s.focusOwner=focus();if(!ancestor(s.focusOwner,s.ancestorOverride))error_=6;s.forward=int(forward);s.halfOverrideBit=factory_.halfBit;}
- if(!error_){if(session_.intercepting()&&!lease_.valid())session_.invalidate_keys();session_.update(s);if(!closed_&&root_&&notice_){api_.rect(api_.context,root_,0,0,w,h);if(!notice_->update(session_.notice(now_),w,h,noticeText_.data()))error_=7;}}else{ScreenModeSnapshot inactive;s.focusOwner=focus();ancestor(s.focusOwner,inactive.ancestorOverride);session_.update(inactive);if(notice_)notice_->update(false,w,h,noticeText_.data());if(error_==3)closed_=closePending_=true;}
+ if(!error_){if(session_.intercepting()&&!lease_.valid())session_.invalidate_keys();session_.update(s);if(!closed_&&root_&&notice_){api_.rect(api_.context,root_,0,0,w,h);if(!notice_->update(session_.notice(now_),w,h,noticeText_.data()))error_=7;}}else{ScreenModeSnapshot inactive;s.focusOwner=focus();ancestor(s.focusOwner,inactive.ancestorOverride);session_.update(inactive);if(notice_)notice_->update(false,w,h,noticeText_.data());}
  if(!error_&&!closed_)timeout_tick();else timeout_.update(now_,0,false,false,false);
  running_=false;if(closePending_)clear();return error_;
 }
-void ScreenModeAttachment::clear(){closePending_=false;for(auto*&w:activityWatches_){signal_unwatch(w);w=nullptr;}signal_unwatch(pointDeath_);pointDeath_=nullptr;watchedState_=nullptr;if(point_){auto*p=point_;point_=nullptr;stock_.object_destroy(p);}session_.close();lease_.close();signal_unwatch(stateDeath_);signal_unwatch(sceneDeath_);signal_unwatch(rootDeath_);stateDeath_=sceneDeath_=rootDeath_=nullptr;state_=scene_=nullptr;if(receiver_){receiver_->close();receiver_=nullptr;}if(notice_){notice_->close();notice_=nullptr;}if(root_){auto*p=root_;root_=nullptr;api_.destroy(api_.context,p);}}
+void ScreenModeAttachment::clear(){closePending_=false;for(auto*&w:activityWatches_){signal_unwatch(w);w=nullptr;}signal_unwatch(pointDeath_);pointDeath_=nullptr;signal_unwatch(timeoutDrawerDeath_);timeoutDrawerDeath_=nullptr;timeoutDrawer_=nullptr;watchedState_=nullptr;if(point_){auto*p=point_;point_=nullptr;stock_.object_destroy(p);}session_.close();lease_.close();signal_unwatch(stateDeath_);signal_unwatch(sceneDeath_);signal_unwatch(rootDeath_);stateDeath_=sceneDeath_=rootDeath_=nullptr;state_=scene_=nullptr;attempts_=0;nextSearch_=0;if(receiver_){receiver_->close();receiver_=nullptr;}if(notice_){notice_->close();notice_=nullptr;}if(root_){auto*p=root_;root_=nullptr;api_.destroy(api_.context,p);}}
 void ScreenModeAttachment::close(){if(closed_)return;closed_=closePending_=true;int value=0;if(scene_&&ancestor(focus(),value))session_.close_with_override(value);else session_.close();if(!dispatching())clear();}
 }

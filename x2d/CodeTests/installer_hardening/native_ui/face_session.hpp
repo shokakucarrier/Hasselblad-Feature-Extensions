@@ -16,7 +16,7 @@ public:
  bool update(const FaceSnapshot&,FaceModeSnapshot,uint64_t now);
  void tick(uint64_t now);
  bool choose_mode(int mode,bool allowed);
- bool lock_nearest();bool lock_at(double x,double y);bool unlock();bool move(double x,double y,bool commit);void dragging(bool);
+ bool lock_nearest();bool lock_at(double x,double y);bool unlock();bool move(double x,double y,bool commit);bool reset_focus_point();void dragging(bool);
  void detach();
  const FacePointModel&point()const noexcept{return point_;}const EyeModel&main_eye()const noexcept{return main_;}const EyeModel&fallback_eye()const noexcept{return fallback_;}
  const FaceModeModel&mode()const noexcept{return mode_;}const EyeAfModel&eye_af()const noexcept{return eyeAf_;}

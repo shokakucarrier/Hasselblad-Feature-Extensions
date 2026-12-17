@@ -21,4 +21,47 @@ UiText factory_screen_notice(const TranslationProfile&p){
  if(a.owner){auto*r=static_cast<int*>(a.owner);if(__atomic_load_n(r,__ATOMIC_RELAXED)>=0&&__atomic_sub_fetch(r,1,__ATOMIC_ACQ_REL)==0)p.deallocate(a.owner,2,8);}
  return result;
 }
+UiText factory_afc_title(unsigned language){
+ // HblmTypes::E_Language，与 factory_liveview_title 一致。
+ static const char16_t*titles[]={u"AF-C Response",u"Respuesta AF-C",u"Réponse AF-C",u"AF-C-Reaktion",u"Risposta AF-C",u"AF-C-respons",u"Отклик AF-C",u"AF-C応答",u"连续对焦响应",u"連續對焦響應",u"연속 AF 반응"};
+ return UiText(titles[language<11?language:0]);
+}
+UiText factory_afc_choice(unsigned language,unsigned index){
+ static const char16_t*choices[11][3]={
+  {u"Fast",u"Medium",u"Steady"},
+  {u"Rápida",u"Media",u"Estable"},
+  {u"Rapide",u"Moyenne",u"Stable"},
+  {u"Schnell",u"Mittel",u"Stabil"},
+  {u"Rapida",u"Media",u"Stabile"},
+  {u"Snabb",u"Medel",u"Stabil"},
+  {u"Быстрый",u"Средний",u"Стабильный"},
+  {u"高速",u"標準",u"安定"},
+  {u"快速",u"中等",u"稳健"},
+  {u"快速",u"中等",u"穩健"},
+  {u"빠르게",u"보통",u"안정적"}
+ };
+ if(index>=3){UiText r;r.invalidate();return r;}
+ return UiText(choices[language<11?language:0][index]);
+}
+UiText factory_afc_tracking_title(unsigned language){
+ static const char16_t*titles[]={u"3D Tracking AF",u"Seguimiento 3D",u"Suivi 3D AF",u"3D-Tracking-AF",u"Tracking 3D AF",u"3D-spårning AF",u"3D-слежение AF",u"3DトラッキングAF",u"3D 追踪对焦",u"3D 追蹤對焦",u"3D 트래킹 AF"};
+ return UiText(titles[language<11?language:0]);
+}
+UiText factory_afc_tracking_choice(unsigned language,unsigned index){
+ static const char16_t*choices[11][2]={
+  {u"Off",u"On"},
+  {u"Desact.",u"Activ."},
+  {u"Non",u"Oui"},
+  {u"Aus",u"Ein"},
+  {u"Off",u"On"},
+  {u"Av",u"På"},
+  {u"Выкл.",u"Вкл."},
+  {u"オフ",u"オン"},
+  {u"关闭",u"开启"},
+  {u"關閉",u"開啟"},
+  {u"끄기",u"켜기"}
+ };
+ if(index>=2){UiText r;r.invalidate();return r;}
+ return UiText(choices[language<11?language:0][index]);
+}
 }

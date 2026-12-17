@@ -4,6 +4,9 @@
 /* 协议2的 +5 仅回读，绝不向原厂队列再次提交选择。时间均为 CLOCK_MONOTONIC。 */
 static int eye_last_command=-1,eye_last_requested=-1,eye_last_result=-1,eye_last_handle=-1;
 static I64 eye_command_ms=-1;
+static unsigned char eye_gate;
+static inline void eye_lock(void){while(__atomic_test_and_set(&eye_gate,__ATOMIC_ACQUIRE)){}}
+static inline void eye_unlock(void){__atomic_clear(&eye_gate,__ATOMIC_RELEASE);}
 #ifndef FACE_BACKEND_TEST
 extern int clock_gettime(int,void*);
 static I64 eye_now(void) {struct {I64 sec,nsec;} t;if(clock_gettime(1,&t)||t.sec<0||t.sec>9223372036854774LL||t.nsec<0||t.nsec>=1000000000)return -1;return t.sec*1000+t.nsec/1000000;}
@@ -38,17 +41,22 @@ static int eye_resolve(void) {
     eye_queue=(void*)(eye_aaa+0x33220);
     return 1;
 }
+static unsigned long long eye_tmp_seq;
 static void eye_report(int requested,int actual,int result) {
     char s[320];int n=snprintf(s,sizeof(s),"{\"protocol\":2,\"command\":%d,\"requested\":%d,\"actual\":%d,\"result\":%d,\"pid\":%d,\"command_ms\":%lld,\"sampled_ms\":%lld}\n",eye_last_command,requested,actual,result,getpid(),(long long)eye_command_ms,(long long)eye_now());
     if(n<1||(U)n>=sizeof(s))return;
-    int f=open("/tmp/x2d-eye-af-state.json",0xA0241,0644);
-    if(f>=0){write(f,s,(U)n);close(f);}
+    char tmp[80];
+    unsigned long long seq=__atomic_add_fetch(&eye_tmp_seq,1,__ATOMIC_RELAXED);
+    snprintf(tmp,sizeof(tmp),"/tmp/x2d-eye-af-state.%d.%llu.tmp",getpid(),seq);
+    /* AArch64 O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW = 0x880C1 */
+    int f=open(tmp,0x880C1,0644);
+    if(f>=0){long w=write(f,s,(U)n);close(f);if(w!=n||rename(tmp,"/tmp/x2d-eye-af-state.json")!=0)unlink(tmp);}
 }
 #else
 static int eye_resolve(void){return eye_handle&&eye_valid_handle&&eye_get&&eye_queue;}
 static void eye_report(int requested,int actual,int result){eye_test_report[0]=eye_last_command;eye_test_report[1]=requested;eye_test_report[2]=actual;eye_test_report[3]=result;eye_test_report[4]++;eye_test_times[0]=eye_command_ms;eye_test_times[1]=eye_now();}
 #endif
-static int eye_observe(void) {
+static int eye_observe_locked(void) {
     int actual=-1,result=-1;
     if(eye_resolve()) {
         int h=eye_handle();
@@ -65,9 +73,10 @@ done:
     eye_report(eye_last_requested,actual,result);return 1;
 }
 static int eye_command(int command) {
-    if(command==EYE_OBSERVE)return eye_observe();
+    if(command==EYE_OBSERVE){eye_lock();int r=eye_observe_locked();eye_unlock();return r;}
     if(command<EYE_COMMAND || command>EYE_COMMAND+4)return 0;
-    int desired=command-EYE_COMMAND,actual=-1,result=-1;
+    eye_lock();
+    int desired=command-EYE_COMMAND,actual=-1,result=-1,restoring=0;
     eye_last_command=desired;eye_last_handle=-1;eye_command_ms=eye_now();
     if(!eye_resolve())goto done;
 #ifndef FACE_BACKEND_TEST
@@ -83,16 +92,18 @@ static int eye_command(int command) {
     actual=eye_get(h);
     if(actual<0||actual>3)goto done;
     if(desired==4) {
-        if(eye_saved<0 || eye_saved_handle!=h){result=0;goto done;}
-        desired=eye_saved;
+        if(eye_saved<0 || eye_saved_handle!=h){desired=actual;result=0;goto done;}
+        desired=eye_saved;restoring=1;
     } else if(eye_saved_handle!=h) {eye_saved=actual;eye_saved_handle=h;}
-    if(actual==desired){result=0;goto done;}
+    if(actual==desired){if(restoring){eye_saved=-1;eye_saved_handle=-1;}result=0;goto done;}
     /* 原厂 af_cmd_eye_select_s: opcode, 调度类别, size, select。 */
     unsigned cmd[4]={0x203,1,16,(unsigned)desired};
     result=eye_queue(h,cmd);
+    if(restoring&&result==0){eye_saved=-1;eye_saved_handle=-1;}
     actual=eye_get(h); /* 入队成功不等于已经消费，回读结果单独报告。 */
 done:
     eye_last_requested=desired;eye_last_result=result;
     eye_report(desired,actual,result);
+    eye_unlock();
     return 1;
 }

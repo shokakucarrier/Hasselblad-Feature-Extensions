@@ -4,7 +4,7 @@ static AbiString textValue(const StockProfile&p,const char16_t*s){std::ptrdiff_t
 void BindingLease::destroyed(void*p){static_cast<BindingLease*>(p)->object=nullptr;}
 void BindingLease::clearBinding(AbiBinding&b){AbiBinding zero;binding.assign(&b,zero);}
 bool BindingLease::acquire(StockProfile s,BindingProfile p,SignalProfile signals,void*target,const char16_t*name){
- if(active||propertyLive||!target||!name||!s.qml_property_construct||!s.qml_property_write||!s.qml_property_destroy||!p.take||!p.current||!p.install||!p.assign||!p.read||!p.valid||!p.writable||!p.equal)return false;
+ if(active||propertyLive||!target||!name||!s.qml_property_construct||!s.qml_property_write||!s.qml_property_destroy||!s.variant_destroy||!s.variant_double||!s.variant_string||!p.take||!p.current||!p.install||!p.assign||!p.read||!p.valid||!p.writable||!p.equal)return false;
  stock=s;binding=p;object=target;auto string=textValue(stock,name);stock.qml_property_construct(property,target,string);abi_release_string(stock,string);propertyLive=true;
  if(!binding.valid(property)||!binding.writable(property)){close();return false;}
  watch=signal_watch(signals,target,target,"destroyed(QObject*)",destroyed,this,released);if(!watch){close();return false;}
@@ -16,10 +16,16 @@ bool BindingLease::write(void*v){if(!alive())return false;auto now=binding.curre
 }
 bool BindingLease::number(double n){if(!alive())return false;alignas(8)unsigned char v[32];stock.variant_double(v,n);bool ok=write(v);stock.variant_destroy(v);return ok;}
 bool BindingLease::text(const char16_t*t){if(!alive()||!t)return false;alignas(8)unsigned char v[32];auto s=textValue(stock,t);stock.variant_string(v,s);abi_release_string(stock,s);bool ok=write(v);stock.variant_destroy(v);return ok;}
-bool BindingLease::close(){bool restored=!active;
- if(active&&object){auto current=binding.current(property);bool ours=current.pointer==0;clearBinding(current);auto value=binding.read(property);ours=ours&&binding.equal(&value,&expected);stock.variant_destroy(&value);
-  if(ours){if(original.pointer){binding.install(&original,property,false);restored=true;}else restored=stock.qml_property_write(property,&before);}
+bool BindingLease::close(){
+ bool wasActive=active;
+ bool restored=!wasActive;
+ active=false;
+ if(wasActive&&object){
+  auto current=binding.current(property);bool noNewBinding=current.pointer==0;clearBinding(current);
+  auto value=binding.read(property);bool untouched=noNewBinding&&binding.equal(&value,&expected);stock.variant_destroy(&value);
+  if(noNewBinding&&original.pointer){binding.install(&original,property,false);restored=true;}
+  else if(untouched){restored=stock.qml_property_write(property,&before);}
  }
- active=false;if(watch){auto*w=watch;watch=nullptr;signal_unwatch(w);}if(binding.assign)clearBinding(original);if(valuesLive){stock.variant_destroy(&before);stock.variant_destroy(&expected);valuesLive=false;}if(propertyLive){stock.qml_property_destroy(property);propertyLive=false;}object=nullptr;return restored;
+ if(watch){auto*w=watch;watch=nullptr;signal_unwatch(w);}if(binding.assign)clearBinding(original);if(valuesLive){stock.variant_destroy(&before);stock.variant_destroy(&expected);valuesLive=false;}if(propertyLive){stock.qml_property_destroy(property);propertyLive=false;}object=nullptr;return restored;
 }
 }

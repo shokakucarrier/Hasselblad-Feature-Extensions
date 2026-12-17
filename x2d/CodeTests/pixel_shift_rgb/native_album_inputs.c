@@ -198,41 +198,55 @@ static void collect_tail(const char *root,const char *file){
  if(latest!=b.folder)collect_tail_folder(root,latest,0);
 }
 #endif
-static void fingerprint(ReceiptItem *r,unsigned char out[32]){
+static const char *fingerprint(ReceiptItem *r,unsigned char out[32]){
  Identity id;int directory;uint64_t size;
- if(!identity(r->path,&id,&directory,&size)||directory||id.device!=r->id.device||id.path_hash!=r->id.path_hash||size!=r->size)fail("fingerprint boundary");
- int fd=open(r->path,O_RDONLY|O_BINARY|O_NOFOLLOW);if(fd<0)fail("fingerprint open");
- FILE *f=fdopen(fd,"rb");if(!f){close(fd);fail("fingerprint stream");}
+ if(!identity(r->path,&id,&directory,&size)||directory||id.device!=r->id.device||id.path_hash!=r->id.path_hash||size!=r->size)return "fingerprint boundary";
+ int fd=open(r->path,O_RDONLY|O_BINARY|O_NOFOLLOW);if(fd<0)return "fingerprint open";
+#ifndef _WIN32
+ struct stat opened;
+ if(fstat(fd,&opened)||!S_ISREG(opened.st_mode)||opened.st_dev!=id.device||(uint64_t)opened.st_size!=r->size){close(fd);return "fingerprint stat";}
+#endif
+ FILE *f=fdopen(fd,"rb");if(!f){close(fd);return "fingerprint stream";}
  unsigned char buffer[65536];uint64_t bytes=0;ReceiptSha sha;rsha_init(&sha);size_t n;
  if(key_regions){
   const uint64_t raw_end=UINT64_C(16384)+UINT64_C(210510336);
-  if(r->size<raw_end||r->size>INT64_MAX)fail("key region bounds");
+  if(r->size<raw_end||r->size>INT64_MAX){fclose(f);return "key region bounds";}
   uint64_t offsets[4]={0,16384+210510336/2,raw_end-sizeof buffer,r->size-sizeof buffer};
   rsha_update(&sha,receipt_key_magic,8);
   for(unsigned i=0;i<4;i++){
    unsigned char marker[16];
    for(unsigned j=0;j<8;j++){marker[j]=(unsigned char)(offsets[i]>>(8*j));marker[j+8]=(unsigned char)(r->size>>(8*j));}
 #ifdef _WIN32
-   if(_fseeki64(f,(__int64)offsets[i],SEEK_SET))fail("key region seek");
+   if(_fseeki64(f,(__int64)offsets[i],SEEK_SET)){fclose(f);return "key region seek";}
 #else
-   if(fseeko(f,(off_t)offsets[i],SEEK_SET))fail("key region seek");
+   if(fseeko(f,(off_t)offsets[i],SEEK_SET)){fclose(f);return "key region seek";}
 #endif
-   n=fread(buffer,1,sizeof buffer,f);if(n!=sizeof buffer)fail("key region short read");
+   n=fread(buffer,1,sizeof buffer,f);if(n!=sizeof buffer){fclose(f);return "key region short read";}
    rsha_update(&sha,marker,sizeof marker);rsha_update(&sha,buffer,(unsigned)n);bytes+=n;
   }
  }else while((n=fread(buffer,1,sizeof buffer,f))!=0){rsha_update(&sha,buffer,(unsigned)n);bytes+=n;}
- if(ferror(f)||fclose(f)||bytes!=(key_regions?4*sizeof buffer:r->size))fail("fingerprint read");
+#ifndef _WIN32
+ /* Verify while fd is still open so exFAT synthetic inode cannot be evicted mid-check. */
+ struct stat pinned;
+ int same_pinned=!fstat(fileno(f),&pinned)&&S_ISREG(pinned.st_mode)&&pinned.st_dev==opened.st_dev&&
+                 pinned.st_ino==opened.st_ino&&(uint64_t)pinned.st_size==r->size;
+#else
+ int same_pinned=1;
+#endif
+ int had_err=ferror(f);
+ if(fclose(f)||had_err||!same_pinned||bytes!=(key_regions?4*sizeof buffer:r->size))return "fingerprint read";
  Identity after;
- if(!identity(r->path,&after,&directory,&size)||directory||!same(id,after)||size!=r->size)fail("fingerprint changed");
+ if(!identity(r->path,&after,&directory,&size)||directory||after.device!=id.device||after.path_hash!=id.path_hash||size!=r->size)return "fingerprint changed";
  rsha_final(&sha,out);
+ return NULL;
 }
-typedef struct {ReceiptItem *item;unsigned char *digest;} FingerprintJob;
+typedef struct {ReceiptItem *item;unsigned char *digest;const char *error;} FingerprintJob;
 #ifdef _WIN32
 static DWORD WINAPI fingerprint_worker(void *opaque){
 #else
 static void *fingerprint_worker(void *opaque){
 #endif
- FingerprintJob *job=opaque;fingerprint(job->item,job->digest);
+ FingerprintJob *job=opaque;job->error=fingerprint(job->item,job->digest);
 #ifdef _WIN32
  return 0;
 #else
@@ -248,7 +262,7 @@ static uint64_t fingerprint_clock(void){
 #endif
 }
 static void fingerprint_batch(unsigned char digests[6][32]){
- FingerprintJob jobs[6];uint64_t begin=fingerprint_clock();
+ FingerprintJob jobs[6];uint64_t begin=fingerprint_clock();unsigned started=0;const char *create_err=NULL;
 #ifdef _WIN32
  HANDLE threads[6];
 #else
@@ -256,24 +270,29 @@ static void fingerprint_batch(unsigned char digests[6][32]){
  if(pthread_attr_init(&attr)||pthread_attr_setstacksize(&attr,256*1024))fail("fingerprint thread attributes");
 #endif
  for(unsigned i=0;i<6;i++){
-  jobs[i]=(FingerprintJob){receipt+i,digests[i]};
+  jobs[i]=(FingerprintJob){receipt+i,digests[i],NULL};
 #ifdef _WIN32
   threads[i]=CreateThread(NULL,256*1024,fingerprint_worker,jobs+i,0,NULL);
-  if(!threads[i])fail("fingerprint thread create");
+  if(!threads[i]){create_err="fingerprint thread create";break;}
 #else
-  if(pthread_create(threads+i,&attr,fingerprint_worker,jobs+i))fail("fingerprint thread create");
+  if(pthread_create(threads+i,&attr,fingerprint_worker,jobs+i)){create_err="fingerprint thread create";break;}
 #endif
+  started++;
  }
 #ifndef _WIN32
- if(pthread_attr_destroy(&attr))fail("fingerprint thread attributes close");
+ (void)pthread_attr_destroy(&attr);
 #endif
- for(unsigned i=0;i<6;i++){
+ const char *worker_err=NULL;
+ for(unsigned i=0;i<started;i++){
 #ifdef _WIN32
-  if(WaitForSingleObject(threads[i],INFINITE)!=WAIT_OBJECT_0||!CloseHandle(threads[i]))fail("fingerprint thread join");
+  if(WaitForSingleObject(threads[i],INFINITE)!=WAIT_OBJECT_0||!CloseHandle(threads[i])){if(!worker_err)worker_err="fingerprint thread join";}
 #else
-  if(pthread_join(threads[i],NULL))fail("fingerprint thread join");
+  if(pthread_join(threads[i],NULL)){if(!worker_err)worker_err="fingerprint thread join";}
 #endif
+  if(jobs[i].error&&!worker_err)worker_err=jobs[i].error;
  }
+ if(create_err)fail(create_err);
+ if(worker_err)fail(worker_err);
  printf("INPUT_CONTENT_CHECK_THREADS 6\nINPUT_CONTENT_CHECK_MS %llu\n",(unsigned long long)(fingerprint_clock()-begin));fflush(stdout);
  if(key_regions){printf("INPUT_KEY_REGION_CHECK_BYTES %u\n",6u*4u*65536u);fflush(stdout);}
 }
@@ -318,7 +337,9 @@ static void stage_recorded(const char *root,const char *file,const char *stage){
  strcpy(parent,stage);*strrchr(parent,'/')=0;
  Identity id;int directory;uint64_t size;
  if(!identity(parent,&id,&directory,&size)||!directory)fail("stage parent");
- char next[1100],original[1100];snprintf(next,sizeof next,"%s.next",file);snprintf(original,sizeof original,"%s.original",file);
+ char next[1100],original[1100];
+ int nn=snprintf(next,sizeof next,"%s.next",file),no=snprintf(original,sizeof original,"%s.original",file);
+ if(nn<0||nn>=(int)sizeof next||no<0||no>=(int)sizeof original)fail("staged receipt path length");
 #ifdef _WIN32
  if(GetFileAttributesA(next)!=INVALID_FILE_ATTRIBUTES||GetLastError()!=ERROR_FILE_NOT_FOUND)fail("staged receipt collision");
  if(GetFileAttributesA(original)!=INVALID_FILE_ATTRIBUTES||GetLastError()!=ERROR_FILE_NOT_FOUND)fail("original receipt collision");
@@ -334,7 +355,9 @@ static void stage_recorded(const char *root,const char *file,const char *stage){
 #endif
  ReceiptItem moved[6];memset(moved,0,sizeof moved);unsigned count=0;int valid=1;
  for(unsigned i=0;i<6;i++){
-  moved[i]=receipt[i];snprintf(moved[i].path,sizeof moved[i].path,"%s/%u.3FR",stage,i);
+  moved[i]=receipt[i];
+  int pn=snprintf(moved[i].path,sizeof moved[i].path,"%s/%u.3FR",stage,i);
+  if(pn<0||pn>=(int)sizeof moved[i].path){valid=0;break;}
   if(rename(receipt[i].path,moved[i].path))break;
   count++;
   if(!identity(moved[i].path,&moved[i].id,&directory,&size)||directory||size!=moved[i].size){valid=0;break;}
@@ -343,11 +366,28 @@ static void stage_recorded(const char *root,const char *file,const char *stage){
   for(unsigned i=count;i>0;i--)if(rename(moved[i-1].path,receipt[i-1].path))fail("stage rollback");
   if(rmdir(stage))fail("stage rollback directory");fail("stage move");
  }
- FILE *f=exclusive(next);
- if(fwrite(key_regions?receipt_key_magic:receipt_magic,1,8,f)!=8||fwrite(moved,sizeof *moved,6,f)!=6)fail("staged receipt write");
- synced_close(f);
- if(rename(file,original)||rename(next,file))fail("staged receipt commit");
+ int receipt_fd=open(next,O_WRONLY|O_CREAT|O_EXCL|O_BINARY|O_NOFOLLOW,0600);
+ FILE *f=receipt_fd>=0?fdopen(receipt_fd,"wb"):NULL;
+ int receipt_ok=0;
+ if(f){
+  if(fwrite(key_regions?receipt_key_magic:receipt_magic,1,8,f)==8&&fwrite(moved,sizeof *moved,6,f)==6&&
+     !fflush(f)&&!fsync(fileno(f))&&!fclose(f))receipt_ok=1;
+  else fclose(f);
+ }else if(receipt_fd>=0)close(receipt_fd);
+ if(!receipt_ok||rename(file,original)||rename(next,file)){
+  (void)rename(original,file);(void)unlink(next);
+  for(unsigned i=6;i>0;i--)if(rename(moved[i-1].path,receipt[i-1].path))fail("stage rollback");
+  if(rmdir(stage))fail("stage rollback directory");
+  fail(receipt_ok?"staged receipt commit":"staged receipt write");
+ }
  puts("SIX_INPUTS_STAGED_PRIVATELY");
+}
+static int ext_ci_eq(const char *a,const char *b){
+ while(*a&&*b){
+  if(tolower((unsigned char)*a)!=tolower((unsigned char)*b))return 0;
+  a++;b++;
+ }
+ return !*a&&!*b;
 }
 static int folder_name(const char *p){return strlen(p)==8&&p[0]>='1'&&p[0]<='9'&&isdigit((unsigned char)p[1])&&isdigit((unsigned char)p[2])&&!strcmp(p+3,"HASBL");}
 static void plan_output(const char *root,const char *file){
@@ -357,12 +397,17 @@ static void plan_output(const char *root,const char *file){
   char name[16],path[1024];snprintf(name,sizeof name,"%03uHASBL",folder);join(path,root,name);
   if(!identity(path,&id,&directory,&size)||!directory)fail("plan folder");
   DIR *sub=opendir(path);if(!sub)fail("plan folder open");struct dirent *e;
-  while((e=readdir(sub))){
+  for(;;){
+   errno=0;e=readdir(sub);
+   if(!e){if(errno){closedir(sub);fail("plan folder read");}break;}
    const char *p=e->d_name;size_t n=strlen(p);
-   if(n<12||p[0]<'A'||p[0]>'Z'||p[8]!='.')continue;
+   if(n<8||p[0]<'A'||p[0]>'Z')continue;
+   if(n!=8&&p[8]!='.')continue;
    unsigned value=0;int good=1;
    for(unsigned i=1;i<8;i++){if(!isdigit((unsigned char)p[i])){good=0;break;}value=value*10u+(unsigned)(p[i]-'0');}
-   if(!good|| (strcmp(p+8,".3FR")&&strcmp(p+8,".JPG")&&strcmp(p+8,".HEIC")))continue;
+   if(!good)continue;
+   if(n>8&&!ext_ci_eq(p+8,".3FR")&&!ext_ci_eq(p+8,".JPG")&&!ext_ci_eq(p+8,".HEIC")&&!ext_ci_eq(p+8,".HEIF")&&
+      !ext_ci_eq(p+8,".partial")&&!ext_ci_eq(p+8,".raw-partial")&&!ext_ci_eq(p+8,".stack-partial")&&!ext_ci_eq(p+8,".heif-partial"))continue;
    if(value>max){max=value;prefix=p[0];}
   }
   if(closedir(sub))fail("plan folder close");
@@ -379,7 +424,7 @@ static void *removal_worker(void *opaque){
 #endif
  RemovalJob *job=opaque;ReceiptItem *r=job->item;
  Identity id;int directory;uint64_t size;
- if(identity(r->path,&id,&directory,&size)&&!directory&&same(id,r->id)&&size==r->size){
+ if(identity(r->path,&id,&directory,&size)&&!directory&&id.device==r->id.device&&id.path_hash==r->id.path_hash&&size==r->size){
 #ifdef FACTORY_TEST_REMOVE_FAIL_INDEX
   if(r!=receipt+FACTORY_TEST_REMOVE_FAIL_INDEX)
 #endif

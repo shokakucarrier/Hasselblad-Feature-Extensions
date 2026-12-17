@@ -23,6 +23,9 @@ static void eye_install_age_limit(void) {
         close(f);
         eye_age_error=4;
         if(n!=4)return;
+#if defined(__aarch64__)
+        __asm__ volatile("dc cvau, %0\n\tdsb ish\n\tic ivau, %0\n\tdsb ish\n\tisb\n\t" :: "r"((U)at) : "memory");
+#endif
     }
     if(at[0]==after && at[1]==next){eye_age_frames=10;eye_age_error=0;}
 }

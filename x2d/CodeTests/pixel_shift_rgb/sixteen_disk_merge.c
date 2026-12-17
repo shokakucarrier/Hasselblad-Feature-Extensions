@@ -85,7 +85,12 @@ static int validate_source(unsigned index,const char *path){
  if(index){
   uint32_t first=f3_u32(m.headers[0]+4),first_raw,first_white;
   if(!f3_scalar(m.headers[0],F3_HEADER,first,330,&first_raw)||
-     !f3_scalar(m.headers[0],F3_HEADER,first_raw,50717,&first_white)||first_white!=white)return source_rejected(index,"white_level_mismatch");
+     !f3_scalar(m.headers[0],F3_HEADER,first_raw,50717,&first_white))return source_rejected(index,"white_level_mismatch");
+  if(first_white!=white){
+   uint32_t diff=first_white>white?first_white-white:white-first_white;
+   if(diff>1024)return source_rejected(index,"white_level_mismatch");
+   fprintf(stderr,"SIXTEEN_WHITE_LEVEL_REFERENCE_FIRST frame=%u first=%u frame_white=%u\n",index,first_white,white);
+  }
   uint8_t *first_black=f3_data(m.headers[0],F3_HEADER,f3_tag(m.headers[0],F3_HEADER,first_raw,50714),5,1,8);
   if(!first_black||memcmp(black,first_black,8))return source_rejected(index,"black_level_mismatch");
   uint8_t *first_matrix=f3_data(m.headers[0],F3_HEADER,f3_tag(m.headers[0],F3_HEADER,first,50721),10,9,8);
@@ -99,7 +104,8 @@ static int validate_source(unsigned index,const char *path){
  if(fseeko(f,0,SEEK_END))return source_rejected(index,"seek_end");
  int64_t bytes=ftello(f);if(bytes<(int64_t)F3_HEADER+210510336)return source_rejected(index,"source_length");
  if(!index){
-  if(!f3_is(b,F3_HEADER,main,259,7)||!f3_scalar(b,F3_HEADER,main,273,&m.preview_offset)||
+  if(!f3_is(b,F3_HEADER,main,256,3888)||!f3_is(b,F3_HEADER,main,257,2918)||
+     !f3_is(b,F3_HEADER,main,259,7)||!f3_scalar(b,F3_HEADER,main,273,&m.preview_offset)||
      !f3_scalar(b,F3_HEADER,main,279,&m.preview_bytes)||m.preview_bytes<4||
      m.preview_bytes>16u*1024*1024||m.preview_offset<F3_HEADER+210510336u||
      (uint64_t)m.preview_offset+m.preview_bytes>(uint64_t)bytes)return source_rejected(index,"preview_layout");

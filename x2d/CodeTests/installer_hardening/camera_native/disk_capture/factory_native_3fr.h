@@ -14,6 +14,8 @@
 #define F3_HEIGHT 17498u
 #endif
 #define F3_RAW_BYTES (F3_WIDTH*F3_HEIGHT*2u)
+_Static_assert(F3_WIDTH<=65535u&&F3_HEIGHT<=65535u,"F3 crop dimensions fit uint16");
+_Static_assert((uint64_t)F3_WIDTH*(uint64_t)F3_HEIGHT*2ULL<=UINT32_MAX-F3_HEADER,"F3 raw size fits uint32");
 static uint16_t f3_u16(const uint8_t *p){return p[0]|(uint16_t)p[1]<<8;}
 static uint32_t f3_u32(const uint8_t *p){return f3_u16(p)|(uint32_t)f3_u16(p+2)<<16;}
 static void f3_p16(uint8_t *p,uint16_t v){p[0]=(uint8_t)v;p[1]=(uint8_t)(v>>8);}
@@ -196,7 +198,7 @@ static inline int factory_native_3fr_header_checked(const uint8_t *source,const 
     f3_tag(original,sizeof original,raw,33421)||f3_tag(original,sizeof original,raw,33422))return 0;
  if(reason)*reason="MEMORY_RAW_HEADER_RELOCATION_REJECTED\n";
  unsigned n=f3_u16(original+raw);
- if(n>38)return 0;
+ if(n>126)return 0;
  const unsigned relocated=f3_relocation(original,first,6+12*(n+2));
  if(!relocated)return 0;
  memcpy(candidate,original,sizeof candidate);

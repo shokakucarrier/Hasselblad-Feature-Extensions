@@ -7,10 +7,38 @@ extern "C" void cn_recovery_mode(int);
 namespace cn {
 static void live(bool on){auto r=command({"/bin/dbus-send","--system","--print-reply","--reply-timeout=5000","--dest=com.hasselblad.camera","/camera","com.hasselblad.camera.set_live_view",on?"boolean:true":"boolean:false"});require(!r.rc,"set-live",r.rc);}
 static bool idle(){return get("camera","exposure_status","int32")=="0"&&get("storage","storage_status","int32")=="0"&&get("error","active_error","boolean")=="false"&&get("camera","live_view_state","int32")=="0"&&get("camera","stream_group","int32")=="255";}
+static void wait_browse_ready(){
+    const auto end=monotonic_ms()+15000;
+    for(;;){
+        try{if(get("storage","storage_status","int32")=="0")return;}
+        catch(const Error&e){if(e.rc==143||e.rc==71)throw;}
+        if(monotonic_ms()>=end)return;
+        sleep_ms(250);
+    }
+}
 static bool browse(const std::string&job,const Album&p){
-    auto r=command({"/bin/dbus-send","--system","--print-reply","--reply-timeout=5000","--dest=com.hasselblad.storage","/storage","com.hasselblad.storage.browse","string:/ssd/"+p.folder,"int32:0"});
-    write_replace(job+"/album-browse.log",r.output);require(!r.rc,"album-browse-rpc",31);
-    return r.output.find("string \""+p.image+"\"")!=std::string::npos;
+    // Large DCIM folders (thousands of photos) exceed 1 MiB D-Bus browse output and
+    // can take >5s on cold scan right after camera-storage restart.
+    constexpr size_t kBrowseOutputLimit=32u*1024*1024;
+    wait_browse_ready();
+    Process r{1,{}};
+    for(unsigned attempt=0;attempt<2;++attempt){
+        r=command({"/bin/dbus-send","--system","--print-reply","--reply-timeout=30000",
+                   "--dest=com.hasselblad.storage","/storage","com.hasselblad.storage.browse",
+                   "string:/ssd/"+p.folder,"int32:0"},35000,true,kBrowseOutputLimit);
+        if(!r.rc)break;
+        if(attempt==0){sleep_ms(1000);wait_browse_ready();}
+    }
+    const bool found=!r.rc&&r.output.find("string \""+p.image+"\"")!=std::string::npos;
+    std::string summary="rc="+std::to_string(r.rc)+" bytes="+std::to_string(r.output.size())+
+        " found="+(found?"1":"0")+" folder="+p.folder+" image="+p.image+"\n";
+    if(!found&&!r.output.empty()){
+        const size_t tail=r.output.size()>2048?2048:r.output.size();
+        summary+="--- tail ---\n"+r.output.substr(r.output.size()-tail)+"\n";
+    }
+    write_replace(job+"/album-browse.log",summary);
+    require(!r.rc,"album-browse-rpc",31);
+    return found;
 }
 static pid_t one_pid(const std::string&name,int rc){auto p=pids(name);require(p.size()==1,"single-service-pid",rc);require(executable(p[0])=="/system/bin/"+name,"service-executable",rc);return p[0];}
 static void wait_storage_idle(){

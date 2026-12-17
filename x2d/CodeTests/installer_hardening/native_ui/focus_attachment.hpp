@@ -18,7 +18,7 @@ class FocusAttachment final {
  ScreenKeyProfile keys_{};KeyMapProfile map_{};ScreenKeyLease keyLease_{{},{}};ScreenKeyReceiver*receiver_=nullptr;void*keyItem_=nullptr;SignalWatch*keyDeath_=nullptr;
  struct Watch {FocusAttachment*owner=nullptr;void*object=nullptr;SignalWatch*signals[3]{};Watch*hashNext=nullptr,*freeNext=nullptr;bool seen=false;};
  static constexpr unsigned MaxNodes=4096;Watch watches_[MaxNodes]{};Watch*buckets_[1024]{},*freeWatch_=nullptr;unsigned watchesCount_=0,scans_=0;bool dirty_=true;
- uint64_t now_=0;double width_=0,height_=0;bool running_=false,closed_=false,deferred_=false,touch_=true;unsigned failures_=0;int lastRc_=0;
+ uint64_t now_=0;double width_=0,height_=0;unsigned runningDepth_=0;bool closed_=false,deferred_=false,touch_=true;unsigned failures_=0,leaseFailures_=0;int lastRc_=0;
  static void tree_changed(void*);static void tree_destroyed(void*);bool watch(void*);void clear_watches();void finish_watches();
  static void root_died(void*);static void control_died(void*);static void model_died(void*);static void loader_died(void*);static void original_died(void*);static void key_died(void*);static void release(void*){}
  static void popup_loaded(void*);
@@ -31,6 +31,6 @@ public:
  FocusAttachment(const FocusAttachment&)=delete;FocusAttachment&operator=(const FocusAttachment&)=delete;
  bool configure_keys(ScreenKeyProfile,KeyMapProfile);
  int tick(void*root,uint64_t now,double width,double height,bool touchEnabled=true,int extension=0);
- bool key(FocusKey);void close();bool attached()const{return view_&&original_&&model_;}bool has_source()const{return control_&&model_&&loader_;}bool dispatching()const{return running_;}unsigned failures()const{return failures_;}int last_rc()const{return lastRc_;}unsigned scans()const{return scans_;}
+ bool key(FocusKey);void close();bool attached()const{return view_&&original_&&model_;}bool has_source()const{return control_&&model_&&loader_;}bool dispatching()const{return runningDepth_>0;}unsigned failures()const{return failures_;}int last_rc()const{return lastRc_;}unsigned scans()const{return scans_;}
 };
 }

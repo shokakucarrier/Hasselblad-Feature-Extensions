@@ -33,12 +33,17 @@ static unsigned wait_press;
 static uint64_t last_poll;
 static char canonical[128],queued[128];
 static PoShutterPolicy policy;
+/* AArch64 Linux fcntl flags (O_CLOEXEC=0x80000, O_NOFOLLOW=0x8000, O_NONBLOCK=0x800). */
+#define PO_O_RDONLY_NOFOLLOW 0x88000
+#define PO_O_RDONLY_NONBLOCK 0x88800
+#define PO_O_WRONLY_EXCL     0x880C1
+#define PO_O_WRONLY_TRUNC    0x88241
 static uint64_t now(void){struct TS t;if(clock_gettime(1,&t))return 0;return (uint64_t)t.s*1000+(unsigned long)t.ns/1000000;}
 static int trylock(void){return !__atomic_test_and_set(&gate,__ATOMIC_ACQUIRE);}
 static void unlock(void){__atomic_clear(&gate,__ATOMIC_RELEASE);}
 /* kernel AArch64 stat ABI；不使用宿主 glibc 的 stat 或 pthread_mutex 布局。 */
 static int read_regular_stamp(const char *path,char *out,U cap,uint64_t generation[3]){
- int fd=open(path,0xA0800);if(fd<0)return -1;
+ int fd=open(path,PO_O_RDONLY_NONBLOCK);if(fd<0)return -1;
  uint64_t st[16];int ok=syscall(80,fd,st)==0;
  unsigned mode=0,uid=1;int64_t size=-1;
  if(ok){memcpy(&mode,(char*)st+16,4);memcpy(&uid,(char*)st+24,4);memcpy(&size,(char*)st+48,8);}
@@ -49,7 +54,7 @@ static int read_regular_stamp(const char *path,char *out,U cap,uint64_t generati
 }
 static int read_regular(const char *path,char *out,U cap){return read_regular_stamp(path,out,cap,0);}
 static int put(const char *temp,const char *path,const char *text){
- int fd=open(temp,0xA0241,0600);if(fd<0)return 0;U n=strlen(text);int ok=write(fd,text,n)==(long)n;
+ int fd=open(temp,PO_O_WRONLY_TRUNC,0600);if(fd<0)return 0;U n=strlen(text);int ok=write(fd,text,n)==(long)n;
  close(fd);return ok&&!rename(temp,path);
 }
 static void handle(void *self,void *event){
@@ -57,9 +62,12 @@ static void handle(void *self,void *event){
  if(key!=0x45){original(self,event);return;}
  unsigned down=*((unsigned char*)event+0x20)!=0;
  struct TS pause={0,1000000};while(!trylock())nanosleep(&pause,0);
- int can=available&&!pending&&now()-last_poll<500;
- int result=po_shutter_event(&policy,key,down,__atomic_load_n(&armed,__ATOMIC_ACQUIRE),can);
- if((result==2||result==3)&&queueable&&!pending&&now()-last_poll<500){
+ uint64_t t=now();
+ int poll_fresh=t>=last_poll&&t-last_poll<500;
+ int eff_armed=poll_fresh&&__atomic_load_n(&armed,__ATOMIC_ACQUIRE);
+ int can=available&&!pending&&poll_fresh;
+ int result=po_shutter_event(&policy,key,down,eff_armed,can);
+ if((result==2||result==3)&&queueable&&!pending&&poll_fresh){
   memcpy(queued,canonical,sizeof queued);memcpy(queued_generation,canonical_generation,sizeof queued_generation);
   pending=1;available=0;
  }
@@ -68,10 +76,11 @@ static void handle(void *self,void *event){
  if(!result)original(self,event);
 }
 static int image(struct DlInfo *d,U n,void*x){(void)n;(void)x;
- if(!d->name||!d->name[0]||!strcmp(d->name,"/system/bin/camera-service"))base=d->addr;return 0;
+ if(!d->name||!d->name[0]||!strcmp(d->name,"/system/bin/camera-service")){base=d->addr;return 1;}return 0;
 }
 static void start_worker(void){
  /* 无自动拍摄。现有 worker.lock 拒绝重复调度；原样保留其它环境，子进程去掉 preload。 */
+ if(!environ)return;
  char *env[256];unsigned n=0;
  for(unsigned i=0;environ[i];i++){if(n>=254)return;if(strncmp(environ[i],"LD_PRELOAD=",11))env[n++]=environ[i];}
  env[n]=0;char *argv[]={"/system/bin/x2d-pixel-overclock/worker",0};int pid=0;
@@ -83,8 +92,12 @@ static void *publish(void *unused){
  unsigned ack=0,beat=0,last_beat=0;uint64_t freshness=0;char consumed[128]={0};unsigned error=0;
  unsigned seen_wait_token=0;
  uint64_t consumed_generation[3]={0};
+ char last_response[320]={0};
+ uint64_t last_status_write=0;
  for(;;){
-  struct TS delay={0,50000000};nanosleep(&delay,0);
+  struct TS delay={0,50000000},spin_pause={0,1000000};nanosleep(&delay,0);
+  /* 非阻塞回收已退出的 worker 子进程（AArch64 SYS_wait4=260, WNOHANG=1），避免僵尸进程。 */
+  (void)syscall(260,-1,0,1,0);
   int n=read_regular(CHANNEL "status.json",status,sizeof status);
   int valid=n>0&&sscanf(status,"{\"protocol\":3,\"session\":\"%8[0-9a-f]\",\"ack\":%u,\"busy\":%5[a-z],\"ready\":%5[a-z],\"heartbeat\":%u",session,&ack,busy,ready,&beat)==5&&strlen(session)==8;
   uint64_t t=now();
@@ -93,17 +106,21 @@ static void *publish(void *unused){
   uint64_t generation[3]={0};n=read_regular_stamp(CHANNEL "arm.txt",arm,sizeof arm,generation);PoRequest r;
   int disarmed=n==9&&!strcmp(arm,"DISARMED\n");
   if(disarmed){consumed[0]=0;error=0;}
-  if(n>0&&!memcmp(arm,consumed,(U)n)&&memcmp(generation,consumed_generation,sizeof generation)){consumed[0]=0;error=0;}
+  if(n>0&&!strcmp(arm,consumed)&&memcmp(generation,consumed_generation,sizeof generation)){consumed[0]=0;error=0;}
   int intent=n>0&&!disarmed;
+  int worker_fresh=freshness&&t>=freshness&&t-freshness<3000;
   int request_valid=intent&&valid&&po_parse_request(arm,(U)n,session,ack,&r);
-  while(!trylock())nanosleep(&delay,0);
+  /* worker 失联或 arm.txt 会话过期时放行原厂快门，避免实体快门失效。 */
+  int effective_armed=intent&&worker_fresh&&(request_valid||(valid&&!strcmp(busy,"true")));
+  char submit_intent[256];int do_submit=0;
+  while(!trylock())nanosleep(&spin_pause,0);
   const char *wait_field=valid?strstr(status,",\"wait_token\":"):0;unsigned wait_token=0;
   if(wait_field&&sscanf(wait_field,",\"wait_token\":%u",&wait_token)==1&&wait_token!=seen_wait_token){
    seen_wait_token=wait_token;
    __atomic_add_fetch(&wait_press,1,__ATOMIC_RELAXED);
   }
-  __atomic_store_n(&armed,intent,__ATOMIC_RELEASE);last_poll=t;
-  queueable=request_valid&&!strcmp(busy,"false")&&t-freshness<3000&&strcmp(arm,consumed);
+  __atomic_store_n(&armed,(unsigned)effective_armed,__ATOMIC_RELEASE);last_poll=t;
+  queueable=request_valid&&!strcmp(busy,"false")&&worker_fresh&&strcmp(arm,consumed);
   available=queueable&&!strcmp(ready,"true");
 #ifdef PO_RAW_STACK
   available=available&&po_shutter_prepared(status,arm);
@@ -112,19 +129,29 @@ static void *publish(void *unused){
 #endif
   if(request_valid){memcpy(canonical,arm,sizeof canonical);memcpy(canonical_generation,generation,sizeof generation);}else canonical[0]=0;
   if(pending){
-   /* 先提交绑定本次模式应用的意图，由 worker 等准备完成后执行一次。 */
+   /* 在释放自旋锁后落盘请求；若仅是单次 status.json 瞬时读失败且 arm 未变化，保留 pending 等下一拍重试。 */
    if(queueable&&!strcmp(queued,arm)&&!memcmp(queued_generation,generation,sizeof generation)){
-    char intent[256];
-    error=!po_intent_write(intent,sizeof intent,queued,generation)||!put(CHANNEL "request.shutter.tmp",CHANNEL "request.txt",intent);
+    if(po_intent_write(submit_intent,sizeof submit_intent,queued,generation)){do_submit=1;}else error=1;
     strcpy(consumed,queued);memcpy(consumed_generation,generation,sizeof generation);available=0;
+    pending=0;queued[0]=0;
+   }else if(disarmed||!intent||(n>0&&(strcmp(queued,arm)||memcmp(queued_generation,generation,sizeof generation)))||!worker_fresh){
+    pending=0;queued[0]=0;
    }
-   pending=0;queued[0]=0;
+  }
+  unsigned avail_snap=available;
+  unlock();
+  if(do_submit){
+   if(!put(CHANNEL "request.shutter.tmp",CHANNEL "request.txt",submit_intent))error=1;
   }
   char response[320];char echo[128]={0};
   if(request_valid){strcpy(echo,arm);echo[strcspn(echo,"\n")]=0;}
   int waiting=request_valid&&!strcmp(busy,"false")&&!strcmp(arm,consumed)&&!error;
-  snprintf(response,sizeof response,"{\"protocol\":1,\"ready\":true,\"arm\":\"%s\",\"available\":%s,\"error\":%u,\"wait_press\":%u,\"pending\":%s}\n",echo,available?"true":"false",error,__atomic_load_n(&wait_press,__ATOMIC_RELAXED),waiting?"true":"false");
-  unlock();put(CHANNEL "shutter-status.tmp",CHANNEL "shutter-status.json",response);
+  snprintf(response,sizeof response,"{\"protocol\":1,\"ready\":true,\"arm\":\"%s\",\"available\":%s,\"error\":%u,\"wait_press\":%u,\"pending\":%s}\n",echo,avail_snap?"true":"false",error,__atomic_load_n(&wait_press,__ATOMIC_RELAXED),waiting?"true":"false");
+  if(strcmp(response,last_response)||t-last_status_write>=2000){
+   if(put(CHANNEL "shutter-status.tmp",CHANNEL "shutter-status.json",response)){
+    strcpy(last_response,response);last_status_write=t;
+   }
+  }
  }
  return 0;
 }
@@ -138,6 +165,7 @@ __attribute__((constructor)) static void init(void){
  put("/tmp/x2d-pixel-render-route.tmp","/tmp/x2d-pixel-render-route.status","UNAVAILABLE\n");
 #endif
  dl_iterate_phdr(image,0);
+ if(!base)return;
  for(unsigned i=0;i<sizeof shutter_checks/sizeof shutter_checks[0];i++)
   if(memcmp((void*)(base+shutter_checks[i].offset),shutter_checks[i].bytes,shutter_checks[i].length))return;
 #ifdef PO_RENDER_ROUTE

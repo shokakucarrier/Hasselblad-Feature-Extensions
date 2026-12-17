@@ -7,7 +7,7 @@ def generate(b):
  metas=[a('_ZN'+n+'16staticMetaObjectE') for n in classes];calls=[a('_ZN'+n+'18qt_static_metacallEP7QObjectN11QMetaObject4CallEiPPv') for n in classes];cast=a('_ZNK11QMetaObject4castEPK7QObject')
  specs=[(0,'image_format',100,False,False),(0,'drive_mode',46,False,True),(0,'exit_drive_mode',54,False,True),(0,'forward_input_events',88,False,True),(0,'custom_option_liveview_evf_only',38,True,True),(1,'screen_idle_timeout',30,False,True),(1,'screens_active',32,False,False),(1,'screens_allowed',33,False,True),(2,'browse_active',11,True,False),(2,'capture_storage_mode',0,False,False)]
  specs.append((0,'exp_mode',56,False,False))
- specs.extend([(0,'image_bit_depth',99,False,False),(0,'tv_current',171,False,False),(0,'tv_min',174,False,False),(0,'tv_max',173,False,False),(0,'eshutter_current',51,True,False),(0,'exposure_status',65,False,False)])
+ specs.extend([(0,'image_bit_depth',99,False,False),(0,'tv_current',171,False,False),(0,'tv_min',174,False,False),(0,'tv_max',173,False,False),(0,'eshutter_current',51,True,False),(0,'exposure_status',65,False,False),(1,'system_sound_level',43,False,False)])
  tables=[]
  for meta in metas:
   _,strings,data,*_=struct.unpack('<7Q',b.read(meta,56));h=struct.unpack('<14I',b.read(data,56));table={}

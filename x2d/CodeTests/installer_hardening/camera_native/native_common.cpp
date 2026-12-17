@@ -18,6 +18,8 @@
 #include <cstring>
 #include <sstream>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include "receipt_sha256.h"
 extern "C" int cn_cancel_requested(void);
 extern "C" void cn_recovery_mode(int);
@@ -80,10 +82,12 @@ void job(const std::string&p){
     }
 }
 std::string read(const std::string&p,size_t limit){
-    FD fd(open(p.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK));require(fd.n>=0,"read-open:"+p);
-    struct stat st;require(!fstat(fd.n,&st)&&S_ISREG(st.st_mode),"read-type:"+p);
+    FD fd(open(p.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK));
+    if(fd.n<0)throw Error("read-open:"+p,1,false,errno);
+    struct stat st;if(fstat(fd.n,&st))throw Error("read-stat:"+p,1,false,errno);
+    require(S_ISREG(st.st_mode),"read-type:"+p);
     std::string out;char b[4096];
-    for(;;){ssize_t n=::read(fd.n,b,sizeof b);if(n<0&&errno==EINTR)continue;require(n>=0,"read-data:"+p);if(!n)break;
+    for(;;){ssize_t n=::read(fd.n,b,sizeof b);if(n<0&&errno==EINTR)continue;if(n<0)throw Error("read-data:"+p,1,false,errno);if(!n)break;
         require(out.size()+size_t(n)<=limit,"read-limit:"+p);out.append(b,size_t(n));}
     return out;
 }
@@ -104,8 +108,9 @@ static void cleanup_preserving_error(const std::string&p,int fd,const std::excep
 }
 void write_new(const std::string&p,const std::string&s){FD fd(open(p.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600));require(fd.n>=0,"create:"+p);try{write_fd(fd.n,s);}catch(const std::exception&e){cleanup_preserving_error(p,fd.n,e);throw;}}
 void write_replace(const std::string&p,const std::string&s){
-    const auto next=p+".native-next";
-    FD owner(open(next.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600));require(owner.n>=0,"replace-owned-create");
+    static std::atomic<uint64_t> seq{0};
+    const auto next=p+".native-next."+std::to_string(getpid())+"."+std::to_string(seq.fetch_add(1,std::memory_order_relaxed));
+    FD owner(open(next.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600));if(owner.n<0)throw Error("replace-owned-create",1,false,errno);
     try{write_fd(owner.n,s);if(exists(p))require(regular(p),"replace-type:"+p);require(!rename(next.c_str(),p.c_str()),"replace:"+p);}
     catch(const std::exception&e){cleanup_preserving_error(next,owner.n,e);throw;}
 }
@@ -119,10 +124,18 @@ void move_new(const std::string&from,const std::string&to,bool nonempty){
     // 目标内核/文件系统若不支持 NOREPLACE 则失败，不回退到可能覆盖的 rename。
     if(syscall(SYS_renameat2,AT_FDCWD,from.c_str(),AT_FDCWD,to.c_str(),1))throw Error("rename-noreplace",1,false,errno);
 }
-// 仅成片发布允许旧 exFAT 的复制回退；安装等其它移动仍要求原子 NOREPLACE。
+// 仅成片发布允许旧 exFAT 的安全回退；安装等其它移动仍要求原子 NOREPLACE。
 void move_publish_new(const std::string&from,const std::string&to){
     try{move_new(from,to);return;}catch(const Error&e){
         if(e.system_errno!=ENOSYS&&e.system_errno!=EINVAL&&e.system_errno!=EOPNOTSUPP)throw;
+        cancelled();
+        // exFAT 不支持 renameat2(RENAME_NOREPLACE)，同卷且目标不存在时直接 rename，避免数 GB 复制。
+        auto slash=to.find_last_of('/');
+        std::string to_dir=slash==std::string::npos?".":slash==0?"/":to.substr(0,slash);
+        if(regular(from,true)&&!exists(to)&&same_device(from,to_dir)){
+            if(!::rename(from.c_str(),to.c_str()))return;
+            if(errno!=EXDEV)throw Error("publish-rename",1,false,errno);
+        }
         fprintf(stderr,"PUBLISH_MOVE_COPY_FALLBACK errno=%d\n",e.system_errno);
     }
     cancelled();
@@ -157,7 +170,19 @@ std::string sha256(const std::string&p){
 }
 bool mapped_library(const std::vector<std::string>&names){
     DIR*d=opendir("/proc");require(d!=nullptr,"proc-open");bool found=false;
-    try{while(auto*e=readdir(d)){if(!digits(e->d_name))continue;const std::string process=std::string("/proc/")+e->d_name;try{auto maps=read(process+"/maps",4*1024*1024);for(const auto&n:names)if(maps.find(n)!=std::string::npos)found=true;}catch(const Error&){if(!access(process.c_str(),F_OK)||errno!=ENOENT)throw;}if(found)break;}}
+    try{while(auto*e=readdir(d)){if(!digits(e->d_name))continue;const std::string process=std::string("/proc/")+e->d_name;
+        try{auto maps=read(process+"/maps",4*1024*1024);for(const auto&n:names)if(maps.find(n)!=std::string::npos)found=true;}
+        catch(const Error&err){
+            if(err.system_errno==ENOENT||err.system_errno==ESRCH)continue;
+            if(err.system_errno==EACCES||err.system_errno==EPERM){
+                // Unrelated Android daemons may deny /proc/<pid>/maps under SELinux; only fail-closed for camera/render processes.
+                try{auto comm=trim_newlines(read(process+"/comm",64));if(comm!="camera-storage"&&comm!="camera-service"&&comm.rfind("render",0)!=0)continue;}
+                catch(const Error&){if(access(process.c_str(),F_OK)!=0&&errno==ENOENT)continue;}
+            }
+            if(!access(process.c_str(),F_OK)||errno!=ENOENT)throw;
+        }
+        if(found)break;
+    }}
     catch(...){closedir(d);throw;}
     closedir(d);return found;
 }
@@ -165,11 +190,11 @@ bool digits(const std::string&s){return !s.empty()&&std::all_of(s.begin(),s.end(
 static bool allowed_program(const std::string&p){
     return p=="/bin/dbus-send"||p=="/system/bin/getprop"||p=="/system/bin/setprop"||p=="/system/bin/start"||p=="/system/bin/stop";
 }
-Process command(const std::vector<std::string>&args,unsigned timeout,bool honour_cancel){
+Process command(const std::vector<std::string>&args,unsigned timeout,bool honour_cancel,size_t output_limit){
     const bool fixed_mount=args.size()==4&&args[0]=="/system/bin/toybox"&&args[1]=="mount"&&
         (args[2]=="-oremount,ro"||args[2]=="-oremount,rw")&&args[3]=="/system";
     require(!args.empty()&&(allowed_program(args[0])||fixed_mount),"program-not-allowed",2);
-    require(args.size()<=32&&timeout>0&&timeout<=180000,"command-bounds",2);
+    require(args.size()<=32&&timeout>0&&timeout<=180000&&output_limit>0&&output_limit<=64u*1024*1024,"command-bounds",2);
     for(const auto&s:args)require(s.size()<2048&&s.find('\0')==std::string::npos,"argument-bounds",2);
     if(honour_cancel)cancelled();
     int pipefd[2];require(!pipe2(pipefd,O_CLOEXEC),"pipe");FD output(pipefd[0]),writer(pipefd[1]);
@@ -189,7 +214,7 @@ Process command(const std::vector<std::string>&args,unsigned timeout,bool honour
     try{
         while(!done||!eof){
             char b[4096];ssize_t n=::read(output.n,b,sizeof b);
-            if(n>0){require(result.output.size()+size_t(n)<=1024*1024,"command-output-limit");result.output.append(b,size_t(n));}
+            if(n>0){require(result.output.size()+size_t(n)<=output_limit,"command-output-limit");result.output.append(b,size_t(n));}
             else if(!n)eof=true;
             else require(errno==EAGAIN||errno==EINTR,"command-read");
             if(!done){pid_t got=waitpid(child,&status,WNOHANG);require(got>=0||errno==EINTR,"waitpid");done=got==child;}
@@ -245,9 +270,94 @@ std::vector<pid_t> pids(const std::string&name){
             }
             require(size_t(n)<sizeof(buffer),"proc-executable-limit");
             std::string path(buffer,size_t(n));auto slash=path.find_last_of('/');if(slash!=std::string::npos&&path.substr(slash+1)==name)out.push_back(pid_t(p));
-        }catch(const Error&){if(!access(root.c_str(),F_OK)||errno!=ENOENT)throw;}
+        }catch(const Error&err){if(err.system_errno==ENOENT||err.system_errno==ESRCH)continue;if(!access(root.c_str(),F_OK)||errno!=ENOENT)throw;}
     }}catch(...){closedir(d);throw;}
     closedir(d);return out;
+}
+void ensure_system_readonly(bool remount){
+    unsigned count=0;unsigned long flags=MS_REMOUNT|MS_RDONLY;bool ro=false;
+    std::istringstream rows(read("/proc/self/mounts",1024*1024));std::string line;
+    while(std::getline(rows,line)){
+        std::istringstream row(line);std::string src,path,type,opts;
+        require(bool(row>>src>>path>>type>>opts),"system-mount-record",90);
+        if(path!="/system")continue;
+        count++;
+        std::istringstream items(opts);std::string item;
+        while(std::getline(items,item,',')){
+            if(item=="ro")ro=true;
+            else if(item=="nosuid")flags|=MS_NOSUID;else if(item=="nodev")flags|=MS_NODEV;
+            else if(item=="noexec")flags|=MS_NOEXEC;else if(item=="sync")flags|=MS_SYNCHRONOUS;
+            else if(item=="dirsync")flags|=MS_DIRSYNC;else if(item=="noatime")flags|=MS_NOATIME;
+            else if(item=="nodiratime")flags|=MS_NODIRATIME;else if(item=="relatime")flags|=MS_RELATIME;
+            else if(item=="strictatime")flags|=MS_STRICTATIME;
+        }
+    }
+    require(count==1,"system-mount-ambiguous",90);
+    if(remount){
+        if(!ro&&system_remount(flags))throw Error("system-readonly",90,true,errno);
+        ensure_system_readonly(false);
+    }else require(ro,"system-not-readonly",90);
+}
+PinnedDirLock::~PinnedDirLock(){if(fd>=0)close(fd);}
+void PinnedDirLock::pin_created(){
+    require(held&&fd<0,"dir-lock-pin-state",90);
+    // Pin directory inode open across the transaction so exFAT synthetic inode
+    // reclaim under memory pressure cannot trigger false lock-replaced errors.
+    fd=open(path.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(fd<0)throw Error("dir-lock-open",90,true,errno);
+    require(!fstat(fd,&id)&&S_ISDIR(id.st_mode)&&id.st_ino,"dir-lock-identity",90);
+    struct stat now{};
+    require(!lstat(path.c_str(),&now)&&S_ISDIR(now.st_mode)&&now.st_dev==id.st_dev&&now.st_ino==id.st_ino,"dir-lock-pin-replaced",90);
+}
+void PinnedDirLock::acquire(){mkdir_new(path);held=true;pin_created();}
+void PinnedDirLock::release(){
+    struct stat pinned{},now{};
+    const bool own=held&&fd>=0&&!fstat(fd,&pinned)&&!lstat(path.c_str(),&now)&&S_ISDIR(now.st_mode)&&
+        pinned.st_dev==id.st_dev&&pinned.st_ino==id.st_ino&&now.st_dev==id.st_dev&&now.st_ino==id.st_ino;
+    require(own,"dir-lock-replaced",90);
+    if(rmdir(path.c_str()))throw Error("dir-unlock",90,true,errno);
+    held=false;close(fd);fd=-1;
+}
+void validate_camera_settings(const CameraSettings&v,const char*step,int rc){
+    require(v.drive.size()==1&&v.drive[0]>='0'&&v.drive[0]<='6'&&
+            v.mode.size()==1&&v.mode[0]>='0'&&v.mode[0]<='3'&&
+            (v.frames=="1"||v.frames=="4"||v.frames=="6"||v.frames=="16")&&
+            v.format.size()==1&&v.format[0]>='0'&&v.format[0]<='4',step,rc);
+}
+CameraSettings read_camera_settings(const char*step,int rc){
+    CameraSettings v{get("camera","drive_mode","int32"),get("camera","multishot_control_mode","int32"),
+                     get("camera","exposures_in_multishot_session","int32"),get("camera","image_format","int32")};
+    validate_camera_settings(v,step,rc);
+    return v;
+}
+CameraSettings read_camera_snapshot(const std::string&s,const char*step,int rc){
+    CameraSettings v{value(s+"/drive.before"),value(s+"/mode.before"),value(s+"/frames.before"),value(s+"/format.before")};
+    validate_camera_settings(v,step,rc);
+    return v;
+}
+void restore_camera_settings_best_effort(const std::string&s,const char*tag)noexcept{
+    try{
+        if(!exists(s+"/settings.modified")||!regular(s+"/settings.modified"))return;
+        if(get("camera","exposure_status","int32")!="0")return;
+        auto v=read_camera_snapshot(s,"fallback-snapshot",90);
+        std::array<std::pair<const char*,std::string>,4> items={{
+            {"drive_mode",v.drive},{"multishot_control_mode",v.mode},
+            {"exposures_in_multishot_session",v.frames},{"image_format",v.format}
+        }};
+        for(const auto&i:items){
+            try{
+                if(get("camera",i.first,"int32")!=i.second){
+                    command({"/bin/dbus-send","--system","--print-reply","--reply-timeout=3000",
+                             "--dest=com.hasselblad.camera","/camera","org.freedesktop.DBus.Properties.Set",
+                             "string:com.hasselblad.camera",std::string("string:")+i.first,"variant:int32:"+i.second},4000,false);
+                }
+            }catch(const std::exception&e){
+                fprintf(stderr,"%s_FALLBACK_SETTING property=%s detail=%s\n",tag,i.first,e.what());
+            }
+        }
+    }catch(const std::exception&e){
+        fprintf(stderr,"%s_FALLBACK_SETTINGS_SKIPPED detail=%s\n",tag,e.what());
+    }
 }
 Album album_plan(const std::string&s){
     require(s.size()==21,"album-plan-length",2);

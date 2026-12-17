@@ -25,6 +25,7 @@ bool FaceSession::lock_nearest(){if(draining_||!active_)return false;bool ok=poi
 bool FaceSession::lock_at(double x,double y){if(draining_||!active_)return false;bool ok=point_.lock_at(x,y,actions_);eyes(false);drain();eyes();drain();return ok;}
 bool FaceSession::unlock(){if(draining_||!active_)return false;bool ok=point_.unlock(actions_);eyes();drain();return ok;}
 bool FaceSession::move(double x,double y,bool commit){if(draining_||!active_)return false;bool ok=point_.move(x,y,commit,actions_);eyes();drain();return ok;}
+bool FaceSession::reset_focus_point(){if(draining_||!active_)return false;bool ok=point_.reset_focus_point(actions_);eyes();drain();return ok;}
 void FaceSession::dragging(bool active){if(active_&&!draining_){point_.set_dragging(active,actions_);eyes();drain();}}
-void FaceSession::detach(){if(!active_)return;active_=false;++epoch_;actions_.clear();for(auto&p:pending_)if(p.transport){if(io_)x2d_face_io_cancel(io_,p.transport);p={};}point_.detach(actions_);eyeAf_.detach(actions_);mode_.detach();drain();}
+void FaceSession::detach(){if(!active_)return;active_=false;++epoch_;actions_.clear();for(auto&p:pending_)if(p.transport){if(io_)x2d_face_io_cancel(io_,p.transport);p={};}point_.detach(actions_);main_.reset();fallback_.reset();eyeAf_.detach(actions_);mode_.detach();drain();}
 }

@@ -53,7 +53,7 @@ static int merge_workers_start(void){
  if(pthread_mutex_init(&merge_pool.mutex,NULL))return 0;
  if(pthread_cond_init(&merge_pool.changed,NULL)){pthread_mutex_destroy(&merge_pool.mutex);return 0;}
 #endif
- merge_pool.initialized=1;
+ merge_pool.stop=0;merge_pool.initialized=1;
  for(unsigned i=0;i<4;i++){
   merge_pool.ids[i]=i;
 #ifdef _WIN32

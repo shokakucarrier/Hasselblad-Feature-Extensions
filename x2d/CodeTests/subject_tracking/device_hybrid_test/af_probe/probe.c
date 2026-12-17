@@ -75,7 +75,8 @@ static int afc_speed_mode(unsigned c){
 #define AF_NEAR_LABEL "near-hold-v1"
 #endif
 __attribute__((visibility("hidden"))) U af_enter(unsigned i,const U *r){
- if(!atomic_load_explicit(&ready,memory_order_relaxed))return originals[i];
+ U orig=__atomic_load_n(&originals[i],__ATOMIC_ACQUIRE);
+ if(!atomic_load_explicit(&ready,memory_order_acquire))return orig;
  if(i==8)return (U)speed;
  if(i==14)return (U)container_push;
  if(i==15)return (U)container_pop;
@@ -103,20 +104,27 @@ __attribute__((visibility("hidden"))) U af_enter(unsigned i,const U *r){
 /* 文件与格式化仅在低优先级后台；相机线程遇竞争直接丢记录。 */
 static void*publish(void*unused){
  (void)unused;setpriority(0,0,15);
- AfSnapshot s;char text[40000];unsigned prevSession=~0U,prevCount=~0U,prevDrop=~0U;
+ /* 单后台发布线程；48 KiB 静态缓冲避免栈占用，并完整容纳 256 条最坏长度事件。 */
+ static AfSnapshot s;static char text[49152];
+ unsigned prevSession=~0U,prevCount=~0U,prevDrop=~0U;
  for(;;){
   struct TS delay={0,250000000};nanosleep(&delay,0);
   if(!atomic_load_explicit(&ready,memory_order_acquire)||!af_snapshot(&s))continue;
   if(s.session==prevSession&&s.count==prevCount&&s.dropped==prevDrop)continue;
   int n=snprintf(text,sizeof(text),"{\"protocol\":1,\"ready\":true,\"sender\":true,\"speedProfile\":\"" AF_SPEED_LABEL "\",\"nearGuard\":\"" AF_NEAR_LABEL "\",\"guardContention\":%u,\"pid\":%d,\"session\":%u,\"request\":%u,\"originLost\":%u,\"dropped\":%u,\"events\":[",atomic_load(&near_contention),getpid(),s.session,atomic_load(&request_serial),atomic_load(&origins.lost),s.dropped);
+  if(n<=0||(U)n>=sizeof(text))continue;
   for(unsigned i=0;i<s.count;i++){
    AfEvent*e=&s.events[i];
-   n+=snprintf(text+n,sizeof(text)-(U)n,"%s[%llu,%d,%d,%d,%d,%d,%d,%llu,%d,%u,%u,%u]",i?",":"",
+   int k=snprintf(text+n,sizeof(text)-(U)n,"%s[%llu,%d,%d,%d,%d,%d,%d,%llu,%d,%u,%u,%u]",i?",":"",
     (unsigned long long)e->us,e->kind,e->context,e->a,e->b,e->result,e->flags,(unsigned long long)e->caller,e->phase,e->request,e->send_order,e->speed_type_plus1);
+   if(k<=0||(U)k>=sizeof(text)-(U)n-8)break;
+   n+=k;
   }
-  n+=snprintf(text+n,sizeof(text)-(U)n,"]}\n");
-  if(n<=0||(U)n>=sizeof(text))continue;
-  int f=open("/tmp/x2d-af-probe.next",0xA0241,0644);
+  int tail=snprintf(text+n,sizeof(text)-(U)n,"]}\n");
+  if(tail<=0||(U)tail>=sizeof(text)-(U)n)continue;
+  n+=tail;
+  /* AArch64 O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW = 0x88241 */
+  int f=open("/tmp/x2d-af-probe.next",0x88241,0644);
   if(f<0)continue;
   long w=write(f,text,(U)n);close(f);
   if(w==n&&rename("/tmp/x2d-af-probe.next","/tmp/x2d-af-probe.json")==0){prevSession=s.session;prevCount=s.count;prevDrop=s.dropped;}
@@ -128,10 +136,13 @@ static int attach(void){
   if(!same_bytes((void*)(base+near_checks[i].offset),near_checks[i].bytes,near_checks[i].length))return 12;
  for(U k=0;k<sizeof(original_speed_bytes);k++)if(*(unsigned char*)(base+0xac380+k)!=original_speed_bytes[k])return 2;
  for(unsigned i=0;i<AF_HOOK_COUNT;i++){
-  originals[i]=base+specs[i].offset;
-  if(*(unsigned*)originals[i]!=specs[i].word||*(U*)(base+specs[i].slot)!=originals[i])return 3;
+  if(specs[i].slot<0x1dc000||specs[i].slot+sizeof(U)>0x1e0000)return 3;
+  U orig=base+specs[i].offset;
+  __atomic_store_n(&originals[i],orig,__ATOMIC_RELEASE);
+  if(*(unsigned*)orig!=specs[i].word||*(U*)(base+specs[i].slot)!=orig)return 3;
  }
  for(unsigned i=0;i<AF_LITERAL_COUNT;i++)af_literals[i]+=base;
+ atomic_thread_fence(memory_order_seq_cst);
  /* 四页全部预先成功后才原子换槽位；没有修改相机指令、没有暂停工作线程。 */
  U p=base+0x1dc000;unsigned changed=0;
  for(;changed<4;changed++)if(mprotect((void*)(p+changed*4096),4096,3))break;
@@ -158,7 +169,9 @@ static int attach(void){
 }
 static void status(int reason){
  char text[160];int n=snprintf(text,sizeof(text),"{\"protocol\":1,\"ready\":false,\"pid\":%d,\"reason\":%d,\"events\":[]}\n",getpid(),reason);
- int f=open("/tmp/x2d-af-probe.json",0xA0241,0644);if(f>=0){write(f,text,(U)n);close(f);}
+ if(n<=0||(U)n>=sizeof(text))return;
+ int f=open("/tmp/x2d-af-probe.next",0x88241,0644);
+ if(f>=0){long w=write(f,text,(U)n);close(f);if(w==n)rename("/tmp/x2d-af-probe.next","/tmp/x2d-af-probe.json");}
 }
 static void*startup(void*unused){
  (void)unused;setpriority(0,0,15);status(1);

@@ -16,8 +16,11 @@ const ProtocolValue* ProtocolObject::get(const char*k)const noexcept{for(size_t 
 bool ProtocolObject::is_boolean(const char*k)const noexcept{auto p=get(k);return p&&p->type==ProtocolValue::Type::Boolean;}
 bool ProtocolObject::boolean(const char*k)const noexcept{auto p=get(k);return is_boolean(k)&&p->boolean;}
 bool ProtocolObject::integer(const char*k,uint64_t lo,uint64_t hi,uint64_t&out)const noexcept{
- auto p=get(k);if(!p||p->type!=ProtocolValue::Type::Number||p->number<double(lo)||p->number>double(hi)||p->number>4294967295.0||double(uint64_t(p->number))!=p->number)return false;
- out=uint64_t(p->number);return true;
+ auto p=get(k);
+ if(!p||p->type!=ProtocolValue::Type::Number||p->number<0||p->number>9007199254740991.0||double(uint64_t(p->number))!=p->number)return false;
+ const uint64_t v=uint64_t(p->number);
+ if(v<lo||v>hi)return false;
+ out=v;return true;
 }
 uint64_t ProtocolObject::integer_or(const char*k,uint64_t lo,uint64_t hi,uint64_t fallback)const noexcept{uint64_t v;return integer(k,lo,hi,v)?v:fallback;}
 ProtocolText ProtocolObject::string(const char*k)const{auto p=get(k);return p&&p->type==ProtocolValue::Type::String?p->string:ProtocolText{};}

@@ -110,5 +110,16 @@
     "output_args": [
       "synthetic-merge.bin"
     ]
+  },
+  {
+    "name": "afc_3d_tracking",
+    "kind": "cc",
+    "sources": [
+      "x2d/CodeTests/afc_observer/test_afc_tracking.c"
+    ],
+    "flags": [
+      "-Ix2d/CodeTests/afc_observer",
+      "-lm"
+    ]
   }
 ]

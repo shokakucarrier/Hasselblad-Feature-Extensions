@@ -60,11 +60,7 @@ static bool same_live(const Identity&id){if(!exists_process(id.pid))return false
 static Identity saved_process(const std::string&s,const std::string&prefix){owned_regular(s+"/"+prefix+".pid");owned_regular(s+"/"+prefix+".start");Identity id;id.pid=number_pid(value(s+"/"+prefix+".pid"));id.start=value(s+"/"+prefix+".start");require(digits(id.start),"disk-start-record",70);return id;}
 static std::vector<std::string> records(const std::string&bytes){std::vector<std::string> out;for(size_t at=0;at<bytes.size();){auto end=bytes.find('\0',at);require(end!=std::string::npos,"disk-proc-record",70);out.push_back(bytes.substr(at,end-at));at=end+1;}return out;}
 static bool has(const std::vector<std::string>&values,const std::string&v){for(const auto&i:values)if(i==v)return true;return false;}
-static void readonly(bool remount){
-    std::istringstream rows(read("/proc/self/mounts",1024*1024));std::string line;unsigned count=0;bool ro=false;unsigned long flags=MS_REMOUNT|MS_RDONLY;
-    while(std::getline(rows,line)){std::istringstream row(line);std::string a,b,c,d;require(bool(row>>a>>b>>c>>d),"disk-mount-record",90);if(b!="/system")continue;++count;std::istringstream opts(d);std::string v;while(std::getline(opts,v,',')){if(v=="ro")ro=true;else if(v=="nosuid")flags|=MS_NOSUID;else if(v=="nodev")flags|=MS_NODEV;else if(v=="noexec")flags|=MS_NOEXEC;else if(v=="sync")flags|=MS_SYNCHRONOUS;else if(v=="dirsync")flags|=MS_DIRSYNC;else if(v=="noatime")flags|=MS_NOATIME;else if(v=="nodiratime")flags|=MS_NODIRATIME;else if(v=="relatime")flags|=MS_RELATIME;else if(v=="strictatime")flags|=MS_STRICTATIME;}}
-    require(count==1,"disk-system-mount",90);if(remount){check(!mount(nullptr,"/system",nullptr,flags,nullptr),"disk-system-readonly",90);readonly(false);}else require(ro,"disk-system-not-readonly",90);
-}
+static void readonly(bool remount){ensure_system_readonly(remount);}
 static bool idle(){return get("camera","exposure_status","int32")=="0"&&get("storage","storage_status","int32")=="0"&&get("error","active_error","boolean")=="false";}
 static void live(bool on){auto r=command({"/bin/dbus-send","--system","--print-reply","--reply-timeout=5000","--dest=com.hasselblad.camera","/camera","com.hasselblad.camera.set_live_view",on?"boolean:true":"boolean:false"},6000);require(!r.rc,"disk-live",r.rc);require(get("camera","live_view_state","int32")== (on?"1":"0"),"disk-live-verify",90);}
 static void put(const std::string&key,const std::string&v){require(key=="drive_mode"||key=="multishot_control_mode"||key=="exposures_in_multishot_session"||key=="image_format","disk-setting-name",2);require(digits(v),"disk-setting-value",2);auto r=command({"/bin/dbus-send","--system","--print-reply","--reply-timeout=3000","--dest=com.hasselblad.camera","/camera","org.freedesktop.DBus.Properties.Set","string:com.hasselblad.camera","string:"+key,"variant:int32:"+v},4000);require(!r.rc,"disk-setting-write:"+key,r.rc);require(get("camera",key,"int32")==v,"disk-setting-verify:"+key);}
@@ -150,7 +146,7 @@ static void source_release_receipt(const std::string&s){
     const char*request=quarter_mode?"QUARTER_ABORT_IDLE_CONSUMER_DRAINED_V1":"SIXTEEN_ABORT_IDLE_V1";
     const char*receipt=quarter_mode?"QUARTER_ABORT_DRAINED_V1":"SIXTEEN_ABORT_DRAINED_V1";
     if(exists(s+"/abort.request"))require(exact(s+"/abort.request",request),"disk-abort-request-conflict",90);else new_record(s,"abort.request",request);
-    auto end=monotonic_ms()+30000;
+    auto end=monotonic_ms()+60000;
     for(;;){if(exact(s+"/abort.drained",receipt))return;require(same_live(storage)&&monotonic_ms()<end,"disk-source-release-unconfirmed",90);storage_identity(s,storage);pump();delay(100);}
 }
 static void restored_check(const std::string&s){require(exact(s+"/restored","DISK_RESTORED_V1")&&exact(s+"/restore.rc","0"),"disk-restored-receipt",90);readonly(false);fixed(module,module_sha);stable_original();if(exists(s+"/settings.modified")){auto v=snapshot(s),actual=settings();require(v.drive==actual.drive&&v.mode==actual.mode&&v.frames==actual.frames&&v.format==actual.format,"disk-restored-settings-changed",90);}}
@@ -167,6 +163,7 @@ static int restore(const std::string&s){
         step="durable-restored";sync();new_record(s,"restored","DISK_RESTORED_V1");marker=true;record(s,"restore.rc","0");record(s,"restore.phase","COMPLETE");sync();note(s,"PRIVATE_CAPTURE_ORIGINAL_SETTINGS_STORAGE_AND_READ_ONLY_RESTORED");
     }catch(const Error&e){primary=e.rc;note(s,"DISK_RESTORE_PRIMARY step="+step+" detail="+e.what()+" rc="+std::to_string(primary));}
     catch(const std::exception&e){primary=1;note(s,"DISK_RESTORE_PRIMARY step="+step+" detail="+e.what()+" rc=1");}
+    if(primary)restore_camera_settings_best_effort(s,"DISK");
     try{readonly(true);}catch(const std::exception&e){recovery_rc=90;note(s,std::string("DISK_RESTORE_READONLY_UNCONFIRMED ")+e.what());}
     try{lock.release();}catch(const std::exception&e){recovery_rc=90;note(s,std::string("DISK_RESTORE_UNLOCK_UNCONFIRMED ")+e.what());}
     // Releasing the restore lock is part of recovery. Do not leave a success

@@ -1,6 +1,7 @@
 /* X2D 4.2.0 冻结候选的内存显影与十六帧显影编排。无解释器。 */
 #include "native_process.hpp"
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #include <cstdio>
 namespace cn {
@@ -92,7 +93,11 @@ static int sixteen_render(const std::string&s){
         durable_raw(s);
         write_new(s+"/merged.ready","SIXTEEN_MERGED_RAW_DURABLE\n");
         for(unsigned i=0;i<16;i++)require(regular(s+"/frame-"+std::to_string(i)+".3FR"),"sixteen-frame-type");
-        for(unsigned i=0;i<16;i++){cancelled();remove_regular(s+"/frame-"+std::to_string(i)+".3FR");}write_new(s+"/sources.cleaned","");
+        struct statvfs sv{};
+        bool defer_source_cleanup=!statvfs(s.c_str(),&sv)&&(uint64_t(sv.f_bavail)*uint64_t(sv.f_frsize)>=6ULL*1024*1024*1024);
+        if(!defer_source_cleanup){
+            for(unsigned i=0;i<16;i++){cancelled();remove_regular(s+"/frame-"+std::to_string(i)+".3FR");}write_new(s+"/sources.cleaned","");
+        }
         phase="render";stage("render");require(value("/tmp/x2d-pixel-render-route.status")=="READY","sixteen-render-route");absent_leases();
         require(get("camera","exposure_status","int32")=="0"&&get("camera","live_view_state","int32")=="0","sixteen-render-idle");
         render.start({tools+"render16","--sixteen-disk",s},s+"/probe.log");int rc=render.wait(true);cancelled();require(!rc,"sixteen-render-child",rc);sixteen_release(render);released=true;
@@ -101,6 +106,9 @@ static int sixteen_render(const std::string&s){
         phase="package";stage("package");run({"/system/bin/x2d-pixel-overclock/preview",s+"/merged.3FR",s+"/preview.jpg"},s+"/preview.log");
         run({tools+"pack16",s+"/render.jpg",s+"/preview.jpg",s+"/album.jpg","--direct-staged-output","--capture-raw",s+"/merged.3FR"},s+"/package.log");
         struct stat st;require(regular(s+"/album.jpg",true)&&!lstat((s+"/album.jpg").c_str(),&st)&&st.st_size%4096==0,"sixteen-album-alignment");write_new(s+"/sixteen.output.ready","SIXTEEN_RAW_AND_JPEG_DURABLE\n");
+        if(defer_source_cleanup){
+            for(unsigned i=0;i<16;i++){cancelled();remove_regular(s+"/frame-"+std::to_string(i)+".3FR");}write_new(s+"/sources.cleaned","");
+        }
         for(unsigned i=0;i<25;i++)require(regular(s+"/render-tile-"+std::to_string(i)+".jpg"),"sixteen-tile-type");
         for(unsigned i=0;i<25;i++){cancelled();remove_regular(s+"/render-tile-"+std::to_string(i)+".jpg");}write_new(s+"/sixteen.tiles.cleaned","");
         durable_raw(s);phase="complete";puts("SIXTEEN_FINAL_RAW_JPEG_READY_NOT_ALBUM_PUBLISHED");

@@ -55,17 +55,7 @@ static void receipt(const std::string&s,const std::string&name,const std::string
 static void remove_if(const std::string&p){if(exists(p))remove_regular(p);}
 static void local_cancel(){if(stopping())throw Error("cancelled",71);}
 static void delay(unsigned ms){try{sleep_ms(ms);}catch(const Error&e){if(e.rc==143)throw Error("cancelled",71);throw;}}
-static void readonly(bool change){
-    unsigned count=0;unsigned long flags=MS_REMOUNT|MS_RDONLY;bool ro=false;
-    std::istringstream rows(read("/proc/self/mounts",1024*1024));std::string line;
-    while(std::getline(rows,line)){std::istringstream row(line);std::string src,path,type,opts;require(bool(row>>src>>path>>type>>opts),"memory-mount-record",90);if(path!="/system")continue;count++;
-        std::istringstream items(opts);std::string item;while(std::getline(items,item,',')){
-            if(item=="ro")ro=true;else if(item=="nosuid")flags|=MS_NOSUID;else if(item=="nodev")flags|=MS_NODEV;else if(item=="noexec")flags|=MS_NOEXEC;else if(item=="sync")flags|=MS_SYNCHRONOUS;else if(item=="dirsync")flags|=MS_DIRSYNC;else if(item=="noatime")flags|=MS_NOATIME;else if(item=="nodiratime")flags|=MS_NODIRATIME;else if(item=="relatime")flags|=MS_RELATIME;else if(item=="strictatime")flags|=MS_STRICTATIME;
-        }
-    }
-    require(count==1,"memory-system-mount-ambiguous",90);
-    if(change){if(mount(nullptr,"/system",nullptr,flags,nullptr))throw Error("memory-system-readonly",90,true,errno);readonly(false);}else require(ro,"memory-system-not-readonly",90);
-}
+static void readonly(bool change){ensure_system_readonly(change);}
 static void live(bool on){auto p=command({"/bin/dbus-send","--system","--print-reply","--reply-timeout=5000","--dest=com.hasselblad.camera","/camera","com.hasselblad.camera.set_live_view",on?"boolean:true":"boolean:false"});require(!p.rc,"memory-live",p.rc);}
 static void put(const std::string&name,const std::string&expected){
     require(name=="drive_mode"||name=="multishot_control_mode"||name=="exposures_in_multishot_session"||name=="image_format","memory-setting-name",2);
@@ -143,17 +133,12 @@ static void restore_check(const std::string&s,bool diagnostics){
     if(diagnostics)receipt(s,"restore.check.step","ORIGINAL_STORAGE");stable_original();
     if(diagnostics)receipt(s,"restore.check.step","COMPLETE");
 }
-struct DirOwner {
-    std::string path;struct stat id{};bool held=false;
-    explicit DirOwner(std::string p):path(std::move(p)){}
-    void acquire(){mkdir_new(path);held=true;require(!lstat(path.c_str(),&id)&&S_ISDIR(id.st_mode),"memory-lock-identity",90);}
-    void release(){struct stat now;require(held&&id.st_ino&&!lstat(path.c_str(),&now)&&S_ISDIR(now.st_mode)&&now.st_dev==id.st_dev&&now.st_ino==id.st_ino,"memory-lock-replaced",90);if(rmdir(path.c_str()))throw Error("memory-unlock",90,true,errno);held=false;}
-};
+using DirOwner=PinnedDirLock;
 static int restore(const std::string&s,bool diagnostics=false){
     Recovery recovery;int primary=0;bool marker_owned=false;struct stat marker{};DirOwner lock(s+"/restore.lock");
     if(exists(s+"/restored")){restore_check(s,diagnostics);return 0;}
     for(unsigned i=0;;i++){
-        if(!mkdir(lock.path.c_str(),0700)){lock.held=true;require(!lstat(lock.path.c_str(),&lock.id)&&S_ISDIR(lock.id.st_mode),"memory-restore-lock-identity",90);break;}
+        if(!mkdir(lock.path.c_str(),0700)){lock.held=true;lock.pin_created();break;}
         require(errno==EEXIST,"memory-restore-lock-create",90);require(directory(lock.path),"memory-restore-lock-type",90);
         if(exists(s+"/restored")){restore_check(s,diagnostics);return 0;}require(i<29,"memory-restore-lock-busy",90);delay(1000);
     }
@@ -161,7 +146,8 @@ static int restore(const std::string&s,bool diagnostics=false){
     try{
         if(exists(s+"/restored")){restore_check(s,diagnostics);lock.release();return 0;}
         receipt(s,"restore.rc","125");phase("DRAIN_GUARD");bool drained=false;
-        for(unsigned i=0;i<30;i++){try{all_drained(s);drained=true;break;}catch(const Error&){}pump();delay(200);}
+        /* 817 MiB merged.3FR 与 6 张原片刷盘到 exFAT SSD 通常需 10-25 秒；等待最长 60 秒再判未释放。 */
+        for(unsigned i=0;i<300;i++){try{all_drained(s);drained=true;break;}catch(const Error&){}pump();delay(200);}
         if(!drained){note(s,"RESTORE_DEFERRED_MEMORY_CONSUMERS_UNCONFIRMED");throw Error("memory-consumers-unconfirmed",90);}
         phase("EXPOSURE_IDLE");auto state=get("camera","exposure_status","int32");
         if(state!="0"){
@@ -197,6 +183,7 @@ static int restore(const std::string&s,bool diagnostics=false){
         puts("PRIVATE_CAPTURE_ORIGINAL_SETTINGS_STORAGE_LIVE_AND_READ_ONLY_RESTORED");
     }catch(const Error&e){primary=e.rc?e.rc:90;fprintf(stderr,"MEMORY_RESTORE_PRIMARY step=%s rc=%d errno=%d\n",e.what(),primary,e.system_errno);}
     catch(const std::exception&e){primary=90;fprintf(stderr,"MEMORY_RESTORE_PRIMARY detail=%s rc=90\n",e.what());}
+    if(primary)restore_camera_settings_best_effort(s,"MEMORY");
     try{readonly(true);}catch(const std::exception&){primary=90;}
     try{lock.release();}catch(const std::exception&){primary=90;}
     if(primary&&marker_owned){try{struct stat now;require(marker.st_ino&&!lstat((s+"/restored").c_str(),&now)&&now.st_dev==marker.st_dev&&now.st_ino==marker.st_ino,"memory-restored-replaced",90);remove_regular(s+"/restored");}catch(const std::exception&){primary=90;}}
@@ -340,7 +327,12 @@ struct Runner {
             restorer.launch(s+"/finish-restore.log",[&](){auto begin=monotonic_ms();int rc=restore(s);append(s+"/finish-metrics","FINISH_RESTORE_MS "+std::to_string(monotonic_ms()-begin)+"\n");return rc;});timed("RESTORE_JOIN",[&](){require(!restorer.wait(),"memory-restore-child",90);});step="RESTORE_RECEIPT";require(exact(s+"/restored","RESTORED_V1"),"memory-restored-receipt",90);
             stage("raw");timed("MERGED_PREVIEW",[&](){tool(utility,s,Tool::Fix,{"--job",s},"fix-3fr.log");});timed("JPEG_PACKAGE",[&](){tool(utility,s,Tool::Pack,{s+"/render.jpg",s+"/preview.jpg",s+"/album.jpg","--direct-staged-output","--capture-raw",s+"/final.3FR"},"pack.log");});
             auto format=value(s+"/format-source");require(format.size()==1&&format[0]>='0'&&format[0]<='4',"memory-publish-format");if(format=="3"||format=="4"){stage("convert");native_result(call(cn_heif_restart_main,{"native","heif-restart",s}),"memory-heif-convert");}
-            stage("publish");timed("PUBLISH",[&](){native_result(call(cn_publish_main,{"native","publish-memory",s,format}),"memory-publish");});timed("COUNTER",[&](){native_result(call(cn_counter_main,{"native","counter-sync",s,"after"}),"memory-counter-after");});puts("MEMORY_MANUAL_NATIVE_RAW_JPEG_AND_ALBUM_COMPLETE");
+            stage("publish");
+            try{timed("PUBLISH",[&](){native_result(call(cn_publish_main,{"native","publish-memory",s,format}),"memory-publish");});}
+            catch(...){if(exists(s+"/jpeg.published")){try{call(cn_counter_main,{"native","counter-sync",s,"after"});}catch(...){}}throw;}
+            timed("COUNTER",[&](){native_result(call(cn_counter_main,{"native","counter-sync",s,"after"}),"memory-counter-after");});
+            remove_if(s+"/merged.3FR");remove_if(s+"/render.jpg");remove_if(s+"/preview.jpg");
+            puts("MEMORY_MANUAL_NATIVE_RAW_JPEG_AND_ALBUM_COMPLETE");
         }catch(const Error&e){primary=e.rc==143?71:e.rc;prior_recovery_failure=e.recovery_failed;fprintf(stderr,"MEMORY_RUN_PRIMARY phase=%s step=%s error=%s rc=%d restore_unconfirmed=%d errno=%d\n",phase.c_str(),step.c_str(),e.what(),primary,prior_recovery_failure,e.system_errno);}
         catch(const std::exception&e){primary=1;fprintf(stderr,"MEMORY_RUN_PRIMARY phase=%s step=%s detail=%s rc=1\n",phase.c_str(),step.c_str(),e.what());}
         if(armed_cleanup)return cleanup(primary,prior_recovery_failure);

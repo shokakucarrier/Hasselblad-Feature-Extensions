@@ -14,7 +14,9 @@ typedef struct {
 } PoRenderLease;
 _Static_assert(sizeof(PoRenderLease)==48,"lease ABI");
 static inline int po_render_executable_allowed(const char *exe){
- const char *paths[]={"/system/bin/x2d-pixel-overclock/render-probe",
+ const char *paths[]={"/system/bin/x2d-pixel-overclock/render-memory",
+  "/system/bin/x2d-pixel-overclock/render-probe",
+  "/system/bin/x2d-memory-manual-r17/render-probe",
   "/system/bin/x2d-native-disk400/render",
 #ifdef PO_MULTI_RESOLUTION
   "/system/bin/x2d-multi-resolution/render25",

@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <sys/stat.h>
 #include <sys/types.h>
 namespace cn {
 struct Error : std::runtime_error {
@@ -45,8 +46,27 @@ bool same_device(const std::string&,const std::string&);
 std::string sha256(const std::string&);
 bool mapped_library(const std::vector<std::string>&);
 struct Process { int rc; std::string output; };
-Process command(const std::vector<std::string>&,unsigned=6000,bool=true);
+Process command(const std::vector<std::string>&,unsigned=6000,bool=true,size_t=1024*1024);
 int system_remount(unsigned long flags);
+void ensure_system_readonly(bool remount);
+struct PinnedDirLock {
+    std::string path;
+    struct stat id{};
+    bool held=false;
+    int fd=-1;
+    explicit PinnedDirLock(std::string p):path(std::move(p)){}
+    ~PinnedDirLock();
+    PinnedDirLock(const PinnedDirLock&)=delete;
+    PinnedDirLock& operator=(const PinnedDirLock&)=delete;
+    void pin_created();
+    void acquire();
+    void release();
+};
+struct CameraSettings { std::string drive,mode,frames,format; };
+void validate_camera_settings(const CameraSettings&,const char*step,int rc=20);
+CameraSettings read_camera_settings(const char*step,int rc=20);
+CameraSettings read_camera_snapshot(const std::string&job,const char*step,int rc=20);
+void restore_camera_settings_best_effort(const std::string&job,const char*tag)noexcept;
 std::string get(const std::string&,const std::string&,const std::string&,unsigned=3000);
 std::string getprop(const std::string&);
 void setprop(const std::string&,const std::string&);

@@ -2,17 +2,34 @@
 #include "send_hooks.h"
 extern U pthread_self(void);
 extern void*dlsym(void*,const char*);
-static U old_memcpy,old_bridge;
+static atomic_uintptr_t old_memcpy,old_bridge;
 static atomic_uint request_serial,command_serial,send_serial;
 typedef struct {U producer;unsigned value,type_plus1,request;} SpeedChoice;
 typedef struct {atomic_uintptr_t owner;CommandOrigin scope,selected;unsigned char selected_cmd[16];SpeedChoice choice;} TraceThread;
 static TraceThread trace_threads[32];
+extern int pthread_key_create(unsigned*,void(*)(void*)),pthread_setspecific(unsigned,const void*);
+static unsigned trace_key;
+static atomic_int trace_key_ready;
+static void trace_thread_cleanup(void*p){
+ TraceThread*t=(TraceThread*)p;
+ if(!t)return;
+ t->scope=(CommandOrigin){0};t->selected=(CommandOrigin){0};
+ for(unsigned i=0;i<sizeof(t->selected_cmd);i++)t->selected_cmd[i]=0;
+ t->choice=(SpeedChoice){0};
+ atomic_store_explicit(&t->owner,0,memory_order_release);
+}
 static TraceThread*trace_thread(void){
  U id=pthread_self();if(!id)return 0;
  for(unsigned i=0;i<32;i++){
-  U owner=atomic_load_explicit(&trace_threads[i].owner,memory_order_relaxed);
+  U owner=atomic_load_explicit(&trace_threads[i].owner,memory_order_acquire);
   if(owner==id)return &trace_threads[i];
-  if(!owner&&atomic_compare_exchange_strong(&trace_threads[i].owner,&owner,id))return &trace_threads[i];
+  if(!owner&&atomic_compare_exchange_strong_explicit(&trace_threads[i].owner,&owner,id,memory_order_acq_rel,memory_order_relaxed)){
+   trace_threads[i].scope=(CommandOrigin){0};trace_threads[i].selected=(CommandOrigin){0};
+   for(unsigned k=0;k<sizeof(trace_threads[i].selected_cmd);k++)trace_threads[i].selected_cmd[k]=0;
+   trace_threads[i].choice=(SpeedChoice){0};
+   if(atomic_load_explicit(&trace_key_ready,memory_order_acquire))(void)pthread_setspecific(trace_key,&trace_threads[i]);
+   return &trace_threads[i];
+  }
  }
  return 0;
 }
@@ -98,7 +115,8 @@ static void record_queue_copy(U caller,void*dest,U n){
 }
 static void*copy_to_queue(void*dest,const void*src,U n){
  U caller=(U)__builtin_return_address(0);
- void*result=((void*(*)(void*,const void*,U))old_memcpy)(dest,src,n);
+ U fn=atomic_load_explicit(&old_memcpy,memory_order_acquire);
+ void*result=((void*(*)(void*,const void*,U))fn)(dest,src,n);
  record_queue_copy(caller,dest,n);
  return result;
 }
@@ -108,7 +126,8 @@ static int bridge_send(U handle,const unsigned char*data,unsigned n){
  if(selected){s=origin_take((U)data,data,40);mode=data[4]==0x1b?(data[8]&15):16+data[8];value=(int16_t)((unsigned)data[9]*256+data[10]);}
  /* 编号在调用前取得：多线程返回先后不能被冒充为提交先后。 */
  unsigned order=selected?atomic_fetch_add(&send_serial,1)+1:0;uint64_t submitted=selected?now():0;
- int result=((int(*)(U,const void*,unsigned))old_bridge)(handle,data,n);
+ U fn=atomic_load_explicit(&old_bridge,memory_order_acquire);
+ int result=((int(*)(U,const void*,unsigned))fn)(handle,data,n);
  if(selected)af_record((AfEvent){.us=submitted,.caller=s.caller,.kind=AF_LENS_SEND,.a=(int)mode,.b=value,
    .result=result,.flags=(int)s.serial,.phase=s.phase,.request=s.request,.send_order=order,.speed_type_plus1=s.speed_type_plus1});
  return result;
@@ -116,15 +135,20 @@ static int bridge_send(U handle,const unsigned char*data,unsigned n){
 static int attach_sender(void){
  if(!same_bytes((void*)(rcam_base+0x10d664),queue_copy_bytes,sizeof(queue_copy_bytes))||
     !same_bytes((void*)(rcam_base+0xe28ec),queue_send_bytes,sizeof(queue_send_bytes)))return 8;
- old_memcpy=*(U*)(rcam_base+RCAM_MEMCPY_SLOT);old_bridge=*(U*)(rcam_base+RCAM_WRITE_SLOT);
- if(old_memcpy!=(U)dlsym(0,"memcpy")||old_bridge!=(U)dlsym(0,"duss_hal_x2bridge_write"))return 9;
+ U mc=*(U*)(rcam_base+RCAM_MEMCPY_SLOT),br=*(U*)(rcam_base+RCAM_WRITE_SLOT);
+ if(mc!=(U)dlsym(0,"memcpy")||br!=(U)dlsym(0,"duss_hal_x2bridge_write"))return 9;
+ if(!atomic_load_explicit(&trace_key_ready,memory_order_acquire)&&pthread_key_create(&trace_key,trace_thread_cleanup)==0)
+  atomic_store_explicit(&trace_key_ready,1,memory_order_release);
+ atomic_store_explicit(&old_memcpy,mc,memory_order_release);
+ atomic_store_explicit(&old_bridge,br,memory_order_release);
+ atomic_thread_fence(memory_order_seq_cst);
  U page=(rcam_base+RCAM_MEMCPY_SLOT)&~(U)4095,last=(rcam_base+RCAM_WRITE_SLOT)&~(U)4095;
  if(page!=last||mprotect((void*)page,4096,3))return 10;
  __atomic_store_n((U*)(rcam_base+RCAM_MEMCPY_SLOT),(U)copy_to_queue,__ATOMIC_RELEASE);
  __atomic_store_n((U*)(rcam_base+RCAM_WRITE_SLOT),(U)bridge_send,__ATOMIC_RELEASE);
  if(mprotect((void*)page,4096,1)){
-  __atomic_store_n((U*)(rcam_base+RCAM_MEMCPY_SLOT),old_memcpy,__ATOMIC_RELEASE);
-  __atomic_store_n((U*)(rcam_base+RCAM_WRITE_SLOT),old_bridge,__ATOMIC_RELEASE);
+  __atomic_store_n((U*)(rcam_base+RCAM_MEMCPY_SLOT),mc,__ATOMIC_RELEASE);
+  __atomic_store_n((U*)(rcam_base+RCAM_WRITE_SLOT),br,__ATOMIC_RELEASE);
   mprotect((void*)page,4096,1);return 11;
  }
  return 0;
