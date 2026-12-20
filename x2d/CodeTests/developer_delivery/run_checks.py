@@ -8,11 +8,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[3]
 CASES = {
-    "profiles": "x2d/CodeTests/installer_hardening/test_package_profiles.py",
-    "transactions": "x2d/CodeTests/installer_hardening/test_native_transaction_contract.py",
+    "adb-tui-self-test": "scripts/x2d_adb_tui.py",
     "quarter-bindings": "x2d/CodeTests/installer_hardening/camera_native/test_quarter_direct_contract.py",
-    "host-profile": "x2d/CodeTests/installer_hardening/native_host/test_profile_ui.py",
-    "network-upload": "x2d/CodeTests/installer_hardening/native_host/test_native_network_upload.py",
     "stack-admission": "x2d/CodeTests/raw_stack_continuous/check_runner.py",
     "stack-publication": "x2d/CodeTests/raw_stack_continuous/check_publication.py",
     "stack-startup": "x2d/CodeTests/raw_stack_continuous/check_publish_startup.py",
@@ -28,14 +25,14 @@ def main():
     if args.list:
         print(json.dumps(CASES, ensure_ascii=False, indent=2))
         return
-    assert Path.cwd().resolve() == ROOT and sys.version_info[:2] == (3, 11)
-    out = ROOT / "x2d/outputs/developer-checks" / str(time.time_ns())
+    assert Path.cwd().resolve() == ROOT
+    out = ROOT / "outputs/developer-checks" / str(time.time_ns())
     out.mkdir(parents=True)
     results = []
-    # 各测试可能写同一模块缓存，顺序运行，失败仍收集其余独立用例。
     for name in args.cases:
         start = time.monotonic()
-        command = [sys.executable, "-X", "utf8", "-B", str(ROOT / CASES[name])]
+        extra = ["--self-test"] if name == "adb-tui-self-test" else []
+        command = [sys.executable, "-X", "utf8", "-B", str(ROOT / CASES[name]), *extra]
         try:
             p = subprocess.run(command, cwd=ROOT, capture_output=True, timeout=900)
             (out / (name + ".log")).write_bytes(p.stdout + p.stderr)
@@ -45,8 +42,11 @@ def main():
         result["elapsed_seconds"] = time.monotonic() - start
         results.append(result)
         print(json.dumps(result), flush=True)
-    report = {"camera_operations": 0, "results": results,
-              "passed": all(r["passed"] for r in results)}
+    report = {
+        "camera_operations": 0,
+        "results": results,
+        "passed": all(r["passed"] for r in results),
+    }
     (out / "report.json").write_text(json.dumps(report, indent=2), encoding="utf8")
     print(out)
     raise SystemExit(0 if report["passed"] else 1)

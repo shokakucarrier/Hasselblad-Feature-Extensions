@@ -32,6 +32,7 @@ static void render_scene(struct X2dTrackFrame *f, uint64_t ts_us,
     f->src_w = 640;
     f->src_h = 480;
 
+    /* Cluttered textured background (greenish/grayish waves + grid) */
     for (int y = 0; y < X2D_TRK_H; ++y) {
         for (int x = 0; x < X2D_TRK_W; ++x) {
             int bg_y = 95 + (int)(22.0f * sinf(x * 0.13f) * cosf(y * 0.11f)) +
@@ -55,6 +56,7 @@ static void render_scene(struct X2dTrackFrame *f, uint64_t ts_us,
         for (int dx = -hw; dx <= hw; ++dx) {
             int px = icx + dx;
             if (px < 0 || px >= X2D_TRK_W) continue;
+            /* Distinctive internal texture (either steady or rotated 90 deg) */
             int tx = rotate_phase ? dy : dx;
             int ty = rotate_phase ? -dx : dy;
             int pat = ((tx >= -2 && tx <= 2) ? 55 : 0) +
@@ -62,7 +64,7 @@ static void render_scene(struct X2dTrackFrame *f, uint64_t ts_us,
                       (((tx + ty) & 4) ? 24 : -14);
             int oy = 140 + pat + brightness_shift;
             int ocb = colorful ? 92 : 128;
-            int ocr = colorful ? 196 : 128;
+            int ocr = colorful ? 196 : 128; /* Vibrant red/orange subject */
             int n = noise_amp ? ((int)(xorshift32() % (unsigned)(2 * noise_amp + 1)) - noise_amp) : 0;
             f->y[py * X2D_TRK_W + px]  = clamp_u8(oy + n);
             f->cb[py * X2D_TRK_W + px] = clamp_u8(ocb);
@@ -92,6 +94,7 @@ static void test_nv12_downsample(void) {
     uint8_t *y  = calloc((size_t)(W * H), 1);
     uint8_t *uv = calloc((size_t)(W * H / 2), 1);
     assert(y && uv);
+    /* Left half dark blue, right half bright red */
     for (int r = 0; r < H; ++r) {
         for (int c = 0; c < W; ++c) {
             y[r * W + c] = (c < W / 2) ? 40 : 210;
@@ -140,6 +143,7 @@ static void test_fast_diagonal_tracking(void) {
     uint64_t t0 = host_now_us();
     const int N = 24;
     for (int i = 1; i <= N; ++i) {
+        /* Moves ~3.8 px/frame X and ~2.5 px/frame Y across the frame */
         x += 3.8f;
         y += 2.5f;
         render_scene(&f, 1000000ULL + (uint64_t)i * 33333ULL, x, y, 20, 18, 1, 0, 0, 0, 3);
@@ -163,11 +167,11 @@ static void test_rotation_and_color_fusion(void) {
     float x = 45.0f, y = 60.0f;
     render_scene(&f, 1000000ULL, x, y, 20, 18, 1, 0, 0, 0, 2);
     assert(afc_tracker_init(&trk, &f, (int32_t)(x * 10000 / 160), (int32_t)(y * 10000 / 120), 1250, 1500) == 1);
-    assert(trk.color_alpha >= 0.25f);
+    assert(trk.color_alpha >= 0.25f); /* Colorful subject automatically gets strong color weight */
 
     for (int i = 1; i <= 18; ++i) {
         x += 3.5f;
-        int rot = (i >= 6) ? 1 : 0;
+        int rot = (i >= 6) ? 1 : 0; /* Abrupt 90-degree rotation mid-motion! */
         render_scene(&f, 1000000ULL + (uint64_t)i * 33333ULL, x, y, 20, 18, 1, rot, 0, 0, 2);
         struct X2dTrackResult r = afc_tracker_update(&trk, &f);
         double err = hypot((double)r.raw_x - (double)x, (double)r.raw_y - (double)y);
@@ -185,7 +189,7 @@ static void test_monochrome_and_exposure_shift(void) {
 
     for (int i = 1; i <= 18; ++i) {
         x += 3.0f;
-        int shift = (i >= 8) ? 35 : 0;
+        int shift = (i >= 8) ? 35 : 0; /* Sudden +35 brightness shift! */
         render_scene(&f, 1000000ULL + (uint64_t)i * 33333ULL, x, y, 20, 18, 0, 0, shift, 0, 2);
         struct X2dTrackResult r = afc_tracker_update(&trk, &f);
         assert(r.state == X2D_TRK_LOCKED);
@@ -202,12 +206,14 @@ static void test_occlusion_hold_and_reacquire(void) {
     render_scene(&f, 1000000ULL, x, y, 20, 18, 1, 0, 0, 0, 2);
     assert(afc_tracker_init(&trk, &f, (int32_t)(x * 10000 / 160), (int32_t)(y * 10000 / 120), 1250, 1500) == 1);
 
+    /* Move 5 frames */
     for (int i = 1; i <= 5; ++i) {
         x += 2.0f;
         render_scene(&f, 1000000ULL + (uint64_t)i * 33333ULL, x, y, 20, 18, 1, 0, 0, 0, 2);
         struct X2dTrackResult r = afc_tracker_update(&trk, &f);
         assert(r.state == X2D_TRK_LOCKED);
     }
+    /* Full occlusion for 12 frames -> must enter LOST and hold position without jumping far */
     int saw_lost = 0;
     float hold_x = 0.0f;
     for (int i = 6; i <= 17; ++i) {
@@ -215,12 +221,13 @@ static void test_occlusion_hold_and_reacquire(void) {
         struct X2dTrackResult r = afc_tracker_update(&trk, &f);
         if (r.state == X2D_TRK_LOST) {
             if (!saw_lost) hold_x = r.raw_x;
-            else assert(fabsf(r.raw_x - hold_x) < 0.01f);
+            else assert(fabsf(r.raw_x - hold_x) < 0.01f); /* Strictly held! */
             saw_lost = 1;
         }
     }
     assert(saw_lost == 1);
 
+    /* Re-appear 16 pixels away -> must auto-reacquire cleanly! */
     x += 16.0f;
     render_scene(&f, 1000000ULL + 18ULL * 33333ULL, x, y, 20, 18, 1, 0, 0, 0, 2);
     struct X2dTrackResult r = afc_tracker_update(&trk, &f);
@@ -229,14 +236,54 @@ static void test_occlusion_hold_and_reacquire(void) {
     printf("  [PASS] occlusion_hold_and_reacquire (held steady when lost, snapped back on reappear)\n");
 }
 
+static void test_lowlight_clutter_stability(void) {
+    struct X2dTracker trk;
+    struct X2dTrackFrame f;
+    float x = 50.0f, y = 55.0f;
+    /* Dim low-light scene (-55 brightness) + high ISO noise (amp=10) + cluttered background */
+    render_scene(&f, 1000000ULL, x, y, 20, 18, 0, 0, -55, 0, 10);
+    assert(afc_tracker_init(&trk, &f, (int32_t)(x * 10000 / 160), (int32_t)(y * 10000 / 120), 1250, 1500) == 1);
+
+    double max_err = 0.0;
+    for (int i = 1; i <= 20; ++i) {
+        x += 2.2f;
+        y += 0.6f;
+        render_scene(&f, 1000000ULL + (uint64_t)i * 33333ULL, x, y, 20, 18, 0, 0, -55, 0, 10);
+        /* Inject a bright cluttered distractor 20 px away to verify anchor + motion prior resist jumping */
+        int dx0 = x2d_trk_clampi((int)x - 24, 2, X2D_TRK_W - 14);
+        int dy0 = x2d_trk_clampi((int)y - 18, 2, X2D_TRK_H - 14);
+        for (int py = dy0; py < dy0 + 12; ++py) {
+            for (int px = dx0; px < dx0 + 12; ++px) {
+                f.y[py * X2D_TRK_W + px] = ((px + py) & 2) ? 180 : 30;
+            }
+        }
+        struct X2dTrackResult r = afc_tracker_update(&trk, &f);
+        assert(r.state == X2D_TRK_LOCKED);
+        double err = hypot((double)r.raw_x - (double)x, (double)r.raw_y - (double)y);
+        if (err > max_err) max_err = err;
+    }
+    assert(max_err < 3.5);
+    printf("  [PASS] lowlight_clutter_stability (dim noisy + bright clutter distractor, max_err=%.2f px)\n", max_err);
+}
+
 static void test_plan_a_cooperation(void) {
     struct AfcPhaseState st;
     memset(&st, 0, sizeof(st));
-    afc_phase_on_pdaf(&st, 2, 1000000ULL, 100, 2, 1.5f, 0, 1);
-    assert(afc_phase_filter_ready(&st, 2, 1, 1000000ULL, 120, 0) == 0);
-    assert(afc_phase_filter_ready(&st, 2, 1, 1000000ULL, 120, 1) == 1);
-    afc_phase_on_pdaf(&st, 2, 1050000ULL, 100, 1, 2.0f, 0, 1);
-    assert(afc_phase_filter_score(&st, 2, 1, 4, 1050000ULL, 1) == 0);
+    st.locked_fv = 1000;
+    /* In Steady mode (2), post_lock_ms is 360ms when static, 170ms when 3D tracking is actively moving */
+    afc_phase_on_pdaf(&st, 2, 1000000ULL, 100, 2, 40, 0, 0, 2.5f, 0, 1, 980, 600, 0, 3290, 0);
+    assert(afc_phase_filter_ready(&st, 2, 1, 1000000ULL, 220, 0) == 0); /* static -> held */
+    assert(afc_phase_filter_ready(&st, 2, 1, 1000000ULL, 220, 1) == 1); /* 3D moving -> responsive! */
+    /* Flat lateral pan at constant distance (sharp FV=980, fdelta=1.0 < 1.85) keeps deadband intact! */
+    afc_phase_on_pdaf(&st, 2, 1030000ULL, 30, 2, 40, 0, 0, 1.0f, 1, 1, 980, 600, 0, 3290, 1);
+    assert(afc_phase_filter_score(&st, 2, 1, 4, 1030000ULL, 220, 1) == 0);
+    assert(afc_phase_filter_score(&st, 2, 0, 4, 1030000ULL, 220, 1) == 0);
+    /* Low-info protection still active when FV is sharp */
+    afc_phase_on_pdaf(&st, 2, 1050000ULL, 100, 1, 8, 0, 0, 2.5f, 0, 1, 980, 600, 0, 3290, 1);
+    assert(afc_phase_filter_score(&st, 2, 1, 4, 1050000ULL, 220, 1) == 0);
+    /* If FV drops > 22% (subject moved blurry), even low-info PDAF passes unblocked! */
+    afc_phase_on_pdaf(&st, 2, 1070000ULL, 100, 1, 8, 0, 0, 2.5f, 0, 1, 720, 600, 0, 3290, 1);
+    assert(afc_phase_filter_score(&st, 2, 1, 4, 1070000ULL, 220, 1) == 4);
     printf("  [PASS] plan_a_cooperation\n");
 }
 
@@ -249,6 +296,7 @@ int main(void) {
     test_rotation_and_color_fusion();
     test_monochrome_and_exposure_shift();
     test_occlusion_hold_and_reacquire();
+    test_lowlight_clutter_stability();
     test_plan_a_cooperation();
     printf("ALL_AFC_3D_TRACKING_HOST_TESTS_PASS\n");
     return 0;

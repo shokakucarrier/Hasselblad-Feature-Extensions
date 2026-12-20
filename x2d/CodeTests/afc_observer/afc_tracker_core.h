@@ -74,6 +74,7 @@ struct X2dTracker {
     float blend_y[X2D_TRK_MAX_PATCH];
     float blend_g[X2D_TRK_MAX_PATCH];
     float grad_weight;
+    float init_luma_energy;
 
     /* 3D YCbCr foreground/background color histograms (4 Y x 8 Cb x 8 Cr = 256 bins) */
     float hist_fg[X2D_TRK_BINS];
@@ -232,8 +233,8 @@ static inline void x2d_trk_rebuild_blend(struct X2dTracker *t) {
     const int n = t->tw * t->th;
     float ny = 0.0f, ng = 0.0f;
     for (int i = 0; i < n; ++i) {
-        float by = 0.30f * t->anchor_y[i] + 0.70f * t->adapt_y[i];
-        float bg = 0.30f * t->anchor_g[i] + 0.70f * t->adapt_g[i];
+        float by = 0.42f * t->anchor_y[i] + 0.58f * t->adapt_y[i];
+        float bg = 0.42f * t->anchor_g[i] + 0.58f * t->adapt_g[i];
         t->blend_y[i] = by;
         t->blend_g[i] = bg;
         ny += by * by;
@@ -314,7 +315,7 @@ static inline void x2d_trk_update_color_model(struct X2dTracker *t,
             t->anchor_prob[b] = p;
             t->color_prob[b] = p;
         } else {
-            t->color_prob[b] = 0.30f * t->anchor_prob[b] + 0.70f * p;
+            t->color_prob[b] = 0.42f * t->anchor_prob[b] + 0.58f * p;
         }
         fg_c[b & 63] += t->hist_fg[b];
         bg_c[b & 63] += t->hist_bg[b];
@@ -433,13 +434,14 @@ static inline float x2d_trk_eval_struct(const struct X2dTracker *t,
     dot_y -= mu_y * sum_bw_y;
     dot_g -= mu_g * sum_bw_g;
 
+    /* Wiener-regularized ZNCC suppresses false correlation on flat low-light noisy patches */
     float ny = 0.0f;
     if (var_y > 4.0f && tpl_y2 > 1e-4f) {
-        ny = dot_y / sqrtf(var_y * tpl_y2);
+        ny = dot_y / sqrtf((var_y + 12.0f) * tpl_y2);
     }
     float ng = 0.0f;
     if (var_g > 4.0f && tpl_g2 > 1e-4f) {
-        ng = dot_g / sqrtf(var_g * tpl_g2);
+        ng = dot_g / sqrtf((var_g + 16.0f) * tpl_g2);
     }
 
     /* Map ZNCC [-1, 1] -> [0, 1] with negative correlation clamped to 0 */
@@ -508,10 +510,11 @@ static inline int afc_tracker_init(struct X2dTracker *t, const struct X2dTrackFr
 
     float ey = x2d_trk_extract_patch(f->y, icx, icy, tw, th, t->win, t->anchor_y);
     float eg = x2d_trk_extract_patch(t->grad, icx, icy, tw, th, t->win, t->anchor_g);
+    t->init_luma_energy = ey;
     memcpy(t->adapt_y, t->anchor_y, (size_t)(tw * th) * sizeof(float));
     memcpy(t->adapt_g, t->anchor_g, (size_t)(tw * th) * sizeof(float));
     /* Weight gradient cue according to whether target actually has crisp edges */
-    t->grad_weight = (eg > 3.5f && ey > 2.0f) ? 0.35f : 0.15f;
+    t->grad_weight = (eg > 3.5f && ey > 2.5f) ? 0.35f : 0.14f;
     x2d_trk_rebuild_blend(t);
 
     x2d_trk_update_color_model(t, f, icx, icy, 1.0f, 1);
@@ -573,7 +576,9 @@ static inline struct X2dTrackResult afc_tracker_update(struct X2dTracker *t,
     const float alpha_c = t->color_alpha;
     const float alpha_s = 1.0f - alpha_c;
     const float inv_r2 = 1.0f / (float)(radius * radius + 1);
-    const float motion_beta = (t->state == X2D_TRK_LOST) ? 0.03f : 0.08f;
+    const float locked_beta = (t->init_luma_energy < 10.0f) ? 0.14f : 0.11f;
+    const float motion_beta = (t->state == X2D_TRK_LOST) ? 0.03f :
+                              (t->state == X2D_TRK_COASTING) ? 0.09f : locked_beta;
     const int c_hw = x2d_trk_clampi((t->half_w * 4) / 5, 4, 14);
     const int c_hh = x2d_trk_clampi((t->half_h * 4) / 5, 4, 12);
 
@@ -715,6 +720,13 @@ static inline struct X2dTrackResult afc_tracker_update(struct X2dTracker *t,
         : (best_raw_score >= 0.50f && psr >= 3.2f);
     int med_conf = (t->state != X2D_TRK_LOST) &&
                    (best_raw_score >= 0.36f && psr >= 2.0f);
+    /* Clutter/low-light jump guard: reject sudden marginal-confidence leaps onto background edges */
+    if (!high_conf && med_conf && t->state == X2D_TRK_LOCKED) {
+        float jump_dist = hypotf(sub_x - pred_x, sub_y - pred_y);
+        if (jump_dist > 10.0f) {
+            med_conf = 0;
+        }
+    }
 
     if (high_conf || med_conf) {
         float meas_vx = (sub_x - t->cx) / dt_frames;
@@ -736,20 +748,25 @@ static inline struct X2dTrackResult afc_tracker_update(struct X2dTracker *t,
         t->coast_frames = 0;
         ++t->locked_frames;
 
-        /* Conservative appearance adaptation ONLY on high confidence */
-        if (high_conf && best_raw_score >= 0.56f && psr >= 3.8f) {
+        /* Conservative appearance adaptation ONLY on high confidence + sufficient contrast
+         * so dim noisy or motion-blurred frames cannot poison the target template */
+        if (high_conf && best_raw_score >= 0.60f && psr >= 4.2f) {
             float cur_y[X2D_TRK_MAX_PATCH];
             float cur_g[X2D_TRK_MAX_PATCH];
             int n = t->tw * t->th;
-            x2d_trk_extract_patch(f->y, best_x, best_y, t->tw, t->th, t->win, cur_y);
-            x2d_trk_extract_patch(t->grad, best_x, best_y, t->tw, t->th, t->win, cur_g);
-            const float lr_s = 0.055f;
-            for (int i = 0; i < n; ++i) {
-                t->adapt_y[i] = (1.0f - lr_s) * t->adapt_y[i] + lr_s * cur_y[i];
-                t->adapt_g[i] = (1.0f - lr_s) * t->adapt_g[i] + lr_s * cur_g[i];
+            float cur_ey = x2d_trk_extract_patch(f->y, best_x, best_y, t->tw, t->th, t->win, cur_y);
+            float min_ey = t->init_luma_energy * 0.35f;
+            if (min_ey < 3.0f) min_ey = 3.0f;
+            if (cur_ey >= min_ey) {
+                x2d_trk_extract_patch(t->grad, best_x, best_y, t->tw, t->th, t->win, cur_g);
+                const float lr_s = 0.042f;
+                for (int i = 0; i < n; ++i) {
+                    t->adapt_y[i] = (1.0f - lr_s) * t->adapt_y[i] + lr_s * cur_y[i];
+                    t->adapt_g[i] = (1.0f - lr_s) * t->adapt_g[i] + lr_s * cur_g[i];
+                }
+                x2d_trk_rebuild_blend(t);
+                x2d_trk_update_color_model(t, f, best_x, best_y, 0.055f, 0);
             }
-            x2d_trk_rebuild_blend(t);
-            x2d_trk_update_color_model(t, f, best_x, best_y, 0.07f, 0);
         }
     } else {
         /* Occluded or lost: coast gently for up to 8 frames, then hold steady */

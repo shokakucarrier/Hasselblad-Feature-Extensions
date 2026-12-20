@@ -1,57 +1,56 @@
-# Hasselblad 相机功能扩展
+# Hasselblad X2D 100C 功能扩展（ADB 跨平台构建与安装版）
 
 > **风险警告：私自修改相机固件或安装非原厂补丁存在变砖、无法正常使用的风险。请充分了解风险后再操作。**
 
-范围：当前算法、安装器构建、必要依赖、Auto Test 和 UI Test。
-以 [当前交付入口](x2d/CodeTests/developer_delivery/README.md) 和其中的版本锁为准。
-历史实验、旧候选工程、设备日志、照片和安装包不在本次源码导出范围。
+本仓库面向第一代 **Hasselblad X2D 100C / 固件 4.2.0**，提供源码、主机回归测试、可移植 Android NDK 构建脚本（[scripts/build_x2d_payload.py](scripts/build_x2d_payload.py)）以及跨平台（Linux / Windows）ADB 终端安装与诊断工具（[scripts/x2d_adb_tui.py](scripts/x2d_adb_tui.py)）。
+已移除原仓库遗留的 Windows / macOS Phocus 安装器，全面切换为**零 Phocus 依赖的跨平台 ADB + USB Interface 3 工具链**，任意同型号 X2D 100C（4.2.0）用户均可从源码完整构建并复刻相同功能。
+
+---
 
 ## 功能列表
 
-主要适配第一代 **Hasselblad X2D 100C / 固件 4.2.0**。下表介绍当前源码覆盖的功能方向；源码、离线用例和安装构建入口的存在，不等于每项功能都已完成相机验收，也不代表适用于其他机型或固件。
-
 | 功能 | 说明 | 源码入口 |
 | --- | --- | --- |
-| RAW 堆栈 | 平均值、最大值、最小值合成；后台累计、缓冲归还、任务进度、取消和失败恢复。 | [堆栈实现](x2d/CodeTests/raw_stack_continuous/) |
-| ISO 堆栈 | 按目标 ISO 规划累计帧数，核对曝光一致性，并记录实际累计结果。 | [堆栈任务控制](x2d/CodeTests/raw_stack_continuous/native_stack_runner.cpp) |
-| 25MP 输出 | 四分之一尺寸 RAW / JPEG 处理，包含缩小、质量参数与编码路径。 | [图像处理](x2d/CodeTests/pixel_shift_rgb/) |
-| 四亿像素 MultiShot | 六帧像素平移合成，包含内存接管、工作线程、显影、多批次兼容修复与异常退出状态恢复。 | [六帧合成](x2d/CodeTests/pixel_shift_rgb/capture_memory_merge.c) |
-| 十六亿像素 MultiShot | 十六帧合成、分块处理及 JPEG 拼接；已增强失败回退与侧键状态保护。 | [像素合成与输出](x2d/CodeTests/pixel_shift_rgb/) |
-| 取景预拍候选 | 以环形队列保留最近一秒、最多 60 帧取景图像，全按快门时冻结有效帧。取景帧与全尺寸 RAW 拍摄不同，真实 DMA、帧率和内存峰值仍需验证。 | [预拍队列](x2d/CodeTests/liveview_precapture/) |
-| AF-C 连续对焦优化 | Plan A 稳定性优化（PDAF 优先直驱、防微抖拉风箱死区/滞回）、机内菜单 `设置 -> 对焦 -> 自动对焦 -> 连续对焦响应`（快速 / 中等 / 稳健，11 国语言），以及 AF-C 下 `X` 键复位对焦点至中心。 | [AF-C 后端](x2d/CodeTests/afc_observer/afc_phase_control.c) · [对焦流程测试](x2d/CodeTests/afc_observer/) |
-| AF-C 3D 追踪对焦 | 类似尼康 3D-Tracking 体验的实时目标追踪（`libx2d_afc_track.so`，YCbCr 颜色融合与旋转/曝光鲁棒追踪，实机单核约 1.4 ms/帧）：初始对焦点固定、半按快门/AF-ON 锁定并跟随目标、全按曝光防黑屏冻结、松开复位；菜单提供 `3D 追踪对焦` 开关。 | [3D 追踪实现](x2d/CodeTests/afc_observer/afc_track_backend.c) · [追踪单元测试](x2d/CodeTests/afc_observer/test_afc_tracking.c) |
-| 人脸、人眼与目标选择 | 目标锁定、选眼偏好、框显示及边缘处理；已修复人脸/人眼对焦多次后对焦点卡死无法触摸移动的问题。 | [主体选择](x2d/CodeTests/subject_tracking/) · [人脸边缘处理](x2d/CodeTests/face_edge_fix/) |
-| 相机界面 | 拍摄模式、任务进度、对焦图标、参数弹窗、拍摄动画、声音策略，以及 `连续对焦响应` / `3D 追踪对焦` 原生设置项。 | [界面组件](x2d/CodeTests/installer_hardening/native_ui/) |
-| 显示与省电策略 | 取景超时、参数页和息屏状态相关的显示控制与设置；不把离线计时当作实测功耗。 | [显示控制](x2d/CodeTests/display_controls/) |
-| 电子快门引闪研究 | 闪光同步、等待条件和时序策略的候选及测试；不作为通用闪光兼容性承诺。 | [曝光与同步](x2d/CodeTests/sensor_exposure_candidates/) |
-| RAW / JPEG 文件兼容性 | 文件头、元数据、预览、质量参数、文件对齐与手机端兼容性检查。完整 RAW 解码、镜头校正及 Wi-Fi 传输仍需对应软件验证。 | [输出与兼容性](x2d/CodeTests/pixel_shift_rgb/) |
-| 跨平台 ADB 终端安装工具 | 兼容 **Linux / Windows** 的纯标准库 TUI/CLI 工具（无需 Phocus）：经 USB Interface 3 自动开启机内 ADB，通过 ADB 通道原子安装/更新扩展、快捷调参、健康诊断、安全清理与恢复原厂。 | [ADB TUI 脚本](scripts/x2d_adb_tui.py) · [使用说明](docs/ADB_TUI_INSTALLER.md) |
-| Windows / macOS 安装器构建 | 基础与高级配置、文件核对、安装、统一卸载、失败回退和诊断流程的源码。需要相应工具链及构建输入，macOS 原生 USB 与相机功能须单独验收。 | [安装器](x2d/CodeTests/installer_hardening/) · [构建入口](x2d/CodeTests/developer_delivery/README.md) |
-| Auto Test 与 UI Test | 离线检查、21 组界面测试定义，以及前台菜单、快门、模式切换、任务完成和异常恢复的实机测试驱动。清单不代表已执行通过。 | [测试入口](x2d/CodeTests/developer_delivery/README.md) · [实机 UI 驱动](x2d/FunctionalTests/multishot_ui/) |
-| 离线调试环境 | 覆盖合成、堆栈、预拍、对焦、界面、安装卸载和文件兼容性等组件场景；不等同于完整相机固件或全部服务启动。 | [场景入口](x2d/CodeTests/firmware_simulator/suite.py) · [覆盖范围](x2d/CodeTests/firmware_simulator/coverage.json) |
+| AF-C 连续对焦优化（Rev 10 PDAF 主导） | 独立 PDAF 主动触发（`+6` / `+12` 快车道，绕过 CDAF `-1` 否决与原厂快速运动丢帧）、热态 1 帧连续追踪、有界一阶速度前馈、3D 跟踪感知的 CDAF-FV 评分（380 ms TTL）、`CMD_ABS` 防持续拉近漂移消毒器；机内 `设置 -> 对焦 -> 自动对焦 -> 连续对焦响应` 提供 **快速 / 中等 / 稳健** 三档（11 国语言），支持 AF-C 下 `X` 键复位对焦点至中心；AF-S 保持 100% 原厂逻辑未改动。 | [AF-C 后端](x2d/CodeTests/afc_observer/afc_phase_control.c) · [策略与单测](x2d/CodeTests/afc_observer/afc_phase_policy.h) |
+| AF-C 3D 追踪对焦 | 类尼康 3D-Tracking 实时目标追踪（`libx2d_afc_track.so`，NV12 + YCbCr 颜色融合，实机单核约 1.4 ms/帧）：初始对焦点固定、半按快门/AF-ON 锁定并跟随目标、全按曝光防黑屏冻结、松开复位；菜单提供 `3D 追踪对焦` 开关，并与 PDAF 主导引擎联动。 | [3D 追踪实现](x2d/CodeTests/afc_observer/afc_track_backend.c) · [追踪单元测试](x2d/CodeTests/afc_observer/test_afc_tracking.c) |
+| 人脸、人眼与目标选择 | 目标锁定、选眼偏好、框显示及边缘处理；已修复人脸/人眼对焦多次后对焦点卡死无法触摸移动的问题。 | [人脸/人眼后端](x2d/CodeTests/installer_hardening/native_ui/face_backend_v2/face_lock_backend.c) · [主体选择](x2d/CodeTests/subject_tracking/) |
+| 四亿 / 十六亿像素 MultiShot | 6 帧 / 16 帧像素平移合成与分块显影；已修复跨批次兼容性、异常退出恢复及侧键状态锁定问题。 | [像素合成与输出](x2d/CodeTests/pixel_shift_rgb/) · [机内流程控制](x2d/CodeTests/installer_hardening/camera_native/) |
+| RAW 堆栈 / ISO 堆栈 | 平均值、最大值、最小值合成；按目标 ISO 规划累计帧数、后台累计与失败恢复。 | [堆栈实现](x2d/CodeTests/raw_stack_continuous/) |
+| 25MP 输出与 RAW/JPEG 兼容 | 四分之一尺寸 RAW / JPEG 处理、元数据和手机端兼容性检查。 | [图像处理](x2d/CodeTests/pixel_shift_rgb/) |
+| 原生相机界面扩展 | 拍摄模式、任务进度、对焦图标、参数弹窗、拍摄动画、声音策略，以及 `连续对焦响应` / `3D 追踪对焦` 原生设置项与 SVG 驱动模式图标。 | [原生界面组件](x2d/CodeTests/installer_hardening/native_ui/) · [UI 图标](x2d/assets/ui/) |
+| 显示与省电策略 | 取景超时、参数页和息屏状态相关的显示控制与设置。 | [显示控制](x2d/CodeTests/display_controls/) |
+| 电子快门引闪 / 取景预拍研究 | 闪光同步、取景环形预拍候选与离线测试。 | [曝光与同步](x2d/CodeTests/sensor_exposure_candidates/) · [预拍队列](x2d/CodeTests/liveview_precapture/) |
+| 跨平台 ADB 构建与终端安装工具 | 兼容 **Linux / Windows** 的纯标准库工具链（无需 Phocus、无需第三方 pip 包）：一键从源码编译并校验全部 12 个 AArch64 产物，自动开启机内 USB ADB 并通过混合 ADB + USB Interface 3 特权通道完成原子安装、动态 init 配置、Rev 10 实时遥测诊断、清理与安全卸载。 | [构建脚本](scripts/build_x2d_payload.py) · [ADB TUI 工具](scripts/x2d_adb_tui.py) · [使用说明](docs/ADB_TUI_INSTALLER.md) |
 
-## 构建与验证
+---
 
-当前交付版本、依赖和验收范围以 [构建说明](x2d/CodeTests/developer_delivery/README.md) 与 [版本记录](x2d/CodeTests/developer_delivery/release-lock.json) 为准。此仓库提供源码与构建资料，构建所需的外部输入、工具链和设备环境需自行准备。
+## 快速复刻（从源码构建并安装到另一台 X2D 100C）
 
-- [跨平台 ADB 安装与诊断工具（Linux / Windows）](docs/ADB_TUI_INSTALLER.md)（根目录运行 `./install_adb_tui.sh` 或 `install_adb_tui.bat`）
-- [构建与测试入口](x2d/CodeTests/developer_delivery/README.md)
-- [21 组 UI 测试矩阵](x2d/CodeTests/developer_delivery/ui_matrix.json)
-- [离线场景测试](x2d/CodeTests/firmware_simulator/suite.py)
-- [逐文件摘要](source-files.json)
+详细步骤、Windows/Linux 驱动说明与安全机制见 [跨平台 ADB 安装与诊断工具文档](docs/ADB_TUI_INSTALLER.md)。
 
-`python scripts/check_sources.py` 检查文件完整性、语法与本地链接。
-`python scripts/x2d_adb_tui.py --self-test` 对跨平台 ADB TUI 安装工具执行离线自检。
-`python scripts/test_components.py --compiler <zig> --output <output>` 运行独立算法测试。
-本轮执行范围和结果在候选外的验证报告中；不代表整包重建或机内功能已经通过。
+```bash
+# 1. 准备 Android NDK (r25–r30) 与目标机型原厂 4.2.0 sysroot，一键测试并构建全部 12 个 AArch64 产物到 outputs/deploy/
+# 方式 A：使用官方原厂固件镜像 X2D_100C_v4_2_0.cim 自动提取只读 sysroot 并构建
+python3 scripts/build_x2d_payload.py --cim /path/to/X2D_100C_v4_2_0.cim
 
-## 开发交流群
+# 方式 B：或直接从已连接并开启 ADB 的 X2D 100C (4.2.0) 拉取原厂只读库作为 sysroot 并构建
+python3 scripts/x2d_adb_tui.py --enable-adb
+python3 scripts/build_x2d_payload.py --pull-sysroot
 
-本群用于相机功能开发、技术研究、问题反馈与交流。扫描下方二维码加入开发交流群。
+# 2. 启动跨平台 ADB 终端工具安装 outputs/deploy/ 到相机（Linux / Windows 均支持）
+./install_adb_tui.sh           # Linux（Windows 请双击或运行 install_adb_tui.bat）
+# 或非交互式一键部署：
+python3 scripts/x2d_adb_tui.py --install --payload outputs/deploy
+```
 
-<a href="docs/assets/developer-group-20261022.jpg"><img src="docs/assets/developer-group-20261022.jpg" alt="哈苏开发交流群二维码" width="360"></a>
+---
 
-二维码有效期至 2026 年 10 月 29 日；失效后需更新。
+## 仓库校验与离线测试
+
+- `python3 scripts/check_sources.py`：核对 [source-files.json](source-files.json) 源码清单、UTF-8、Python 语法与本地文档链接。
+- `python3 scripts/x2d_adb_tui.py --self-test`：离线自检跨平台 ADB TUI 协议帧、WinUSB 结构体、动态 `.rc` 生成、`<180B` USB 短指令限幅与 AArch64 ELF 拦截器。
+- `python3 scripts/build_x2d_payload.py --sysroot <sysroot>`：运行 11 项主机 C/C++ 回归测试并编译校验全部 12 个 AArch64 二进制。
+- [开发交付与检查入口](x2d/CodeTests/developer_delivery/README.md) · [21 组 UI 测试矩阵](x2d/CodeTests/developer_delivery/ui_matrix.json) · [离线场景测试](x2d/CodeTests/firmware_simulator/suite.py)
 
 [源码与使用范围](PUBLIC_DISTRIBUTION_POLICY.md)
 
@@ -59,51 +58,40 @@
 
 ## English
 
-### Hasselblad Camera Feature Extensions
-
-Independent, unofficial camera-feature components, algorithms, build scripts, and automated tests. The current source primarily targets the **first-generation Hasselblad X2D 100C with firmware 4.2.0**.
+### Hasselblad X2D 100C Feature Extensions (Cross-Platform ADB Build & Installer)
 
 > **Warning: modifying camera firmware or installing unofficial patches can brick your camera or prevent normal operation. Understand the risks before making changes.**
 
-### Feature overview
+This repository targets the **first-generation Hasselblad X2D 100C running firmware 4.2.0**. Legacy Windows/macOS Phocus installers have been removed in favor of a portable Android NDK build script ([scripts/build_x2d_payload.py](scripts/build_x2d_payload.py)) and a pure-stdlib cross-platform Linux/Windows ADB TUI installer ([scripts/x2d_adb_tui.py](scripts/x2d_adb_tui.py)) so any owner of the same model/firmware can reproduce the exact same feature set.
 
-This table describes the capabilities covered by the source. Available code, build entry points, and offline checks do not establish that every feature has passed camera acceptance testing or works with other models, firmware versions, or lenses.
+### Highlights
 
 | Feature | Description | Source |
 | --- | --- | --- |
-| RAW stacking | Average, maximum, and minimum accumulation; background processing, buffer return, progress, cancellation, and failure recovery. | [Stack implementation](x2d/CodeTests/raw_stack_continuous/) |
-| ISO stacking | Plan frame counts for a target ISO, check exposure consistency, and record the actual accumulation result. | [Stack task control](x2d/CodeTests/raw_stack_continuous/native_stack_runner.cpp) |
-| 25 MP output | Quarter-resolution RAW / JPEG processing, including downscaling, quality settings, and encoding paths. | [Image processing](x2d/CodeTests/pixel_shift_rgb/) |
-| 400 MP MultiShot | Six-frame pixel-shift composition with in-memory capture handling, worker threads, rendering, batch-compatibility fixes, and safe abort/recovery. | [Six-frame composition](x2d/CodeTests/pixel_shift_rgb/capture_memory_merge.c) |
-| 1,600 MP MultiShot | Sixteen-frame composition, tiled processing, and JPEG stitching with improved failure recovery and side-button state protection. | [Composition and output](x2d/CodeTests/pixel_shift_rgb/) |
-| Live-view precapture candidate | A ring buffer retains up to 60 live-view frames from the previous second and freezes valid frames on a full shutter press. These are live-view images rather than full-resolution RAW captures; actual DMA, frame rate, and peak memory require device validation. | [Precapture buffer](x2d/CodeTests/liveview_precapture/) |
-| AF-C stability & responsiveness | Plan A AF-C stabilization (PDAF-priority direct drive, anti-hunting deadband/hysteresis), native `Settings -> Focus -> Autofocus -> AF-C Response` menu (`Fast` / `Medium` / `Steady`, 11 languages), and `X`-button center reset in AF-C mode. | [AF-C backend](x2d/CodeTests/afc_observer/afc_phase_control.c) / [Autofocus tests](x2d/CodeTests/afc_observer/) |
-| AF-C 3D-Tracking AF | Nikon 3D-Tracking-style real-time subject tracking (`libx2d_afc_track.so`, YCbCr color-fused template tracker, ~1.4 ms/frame on a single A55 core): fixed idle point, lock & follow on shutter half-press/AF-ON, exposure blackout freeze, and exact reset on release; toggled via `3D Tracking AF` menu. | [3D-Tracking source](x2d/CodeTests/afc_observer/afc_track_backend.c) / [Tracking unit tests](x2d/CodeTests/afc_observer/test_afc_tracking.c) |
-| Face, eye, and target selection | Target locking, eye preference, focus-box display, and edge handling; includes fixes for touch focus-point lockups after repeated Face/Eye AF locks. | [Target selection](x2d/CodeTests/subject_tracking/) / [Face edge handling](x2d/CodeTests/face_edge_fix/) |
-| Camera interface | Components for drive modes, task progress, focus icons, parameter dialogs, shutter animations, sound policies, and native `AF-C Response` / `3D Tracking AF` settings. | [Interface components](x2d/CodeTests/installer_hardening/native_ui/) |
-| Display and power policies | Live-view timeout, parameter-page behavior, screen-off handling, and related settings. Offline timing does not measure physical power consumption. | [Display controls](x2d/CodeTests/display_controls/) |
-| Electronic-shutter flash research | Candidates and tests for synchronization, waiting conditions, and timing policies. Universal flash compatibility is not established. | [Exposure and synchronization](x2d/CodeTests/sensor_exposure_candidates/) |
-| RAW / JPEG interoperability | File headers, metadata, previews, quality settings, alignment, and mobile compatibility checks. Complete RAW decoding, lens correction, and Wi-Fi transfer still require validation with the relevant software. | [Output and interoperability](x2d/CodeTests/pixel_shift_rgb/) |
-| Cross-platform ADB TUI installer | Pure-stdlib **Linux / Windows** TUI & CLI tool (no Phocus required): enables USB ADB via X2D Vendor Interface 3 and handles atomic ADB installation, quick parameter tuning, diagnostics, safe cleanup, and stock restore. | [ADB TUI script](scripts/x2d_adb_tui.py) / [Installer guide](docs/ADB_TUI_INSTALLER.md) |
-| Windows / macOS installer builds | Source for basic and advanced configurations, file verification, installation, a shared uninstall flow, rollback, and diagnostics. External build inputs and toolchains are required; native macOS USB and camera behavior need separate acceptance testing. | [Installer](x2d/CodeTests/installer_hardening/) / [Build entry](x2d/CodeTests/developer_delivery/README.md) |
-| Auto Test and UI Test | Offline checks, 21 UI test groups, and device drivers for foreground menus, shutter actions, mode transitions, completion, and error recovery. Test definitions are not passing execution results. | [Test entry](x2d/CodeTests/developer_delivery/README.md) / [Device UI drivers](x2d/FunctionalTests/multishot_ui/) |
-| Offline debugging environment | Component scenarios for composition, stacking, precapture, autofocus, UI, installation, removal, and file interoperability. It does not boot complete camera firmware or all camera services. | [Scenario suite](x2d/CodeTests/firmware_simulator/suite.py) / [Coverage](x2d/CodeTests/firmware_simulator/coverage.json) |
+| AF-C Rev 10 (PDAF-primary) | Independent PDAF trigger (`+6` / `+12` fast-lane bypassing CDAF `-1` veto & jump drops), hot-state 1-frame continuous tracking, bounded 1st-order velocity feedforward, track-aware CDAF-FV grading (380 ms TTL), `CMD_ABS` near-creep sanitizer, native `AF-C Response` (`Fast` / `Medium` / `Steady`, 11 languages), and `X`-button center reset in AF-C. AF-S stays 100% stock. | [AF-C backend](x2d/CodeTests/afc_observer/afc_phase_control.c) / [Policy](x2d/CodeTests/afc_observer/afc_phase_policy.h) |
+| AF-C 3D-Tracking AF | Nikon 3D-Tracking-style real-time tracker (`libx2d_afc_track.so`, NV12 + YCbCr color fusion, ~1.4 ms/frame on a single A55 core): fixed idle point, half-press/AF-ON lock & follow, exposure blackout freeze, release reset, and native `3D Tracking AF` menu toggle. | [3D-Tracking backend](x2d/CodeTests/afc_observer/afc_track_backend.c) / [Tests](x2d/CodeTests/afc_observer/test_afc_tracking.c) |
+| Face / Eye AF fixes | Fixes touch AF-point lockups after repeated Face/Eye AF locks while keeping eye preference and box rendering intact. | [Face/Eye backend](x2d/CodeTests/installer_hardening/native_ui/face_backend_v2/face_lock_backend.c) |
+| 400 MP / 1,600 MP MultiShot | Six-frame and sixteen-frame pixel-shift composition with cross-batch compatibility fixes, safe abort recovery, and side-button state protection. | [Pixel shift](x2d/CodeTests/pixel_shift_rgb/) / [Native flow](x2d/CodeTests/installer_hardening/camera_native/) |
+| RAW / ISO stacking & 25 MP | Average/max/min RAW stacking, ISO-guided frame planning, and 25 MP quarter-resolution output. | [RAW stacking](x2d/CodeTests/raw_stack_continuous/) / [Pixel shift](x2d/CodeTests/pixel_shift_rgb/) |
+| Native UI & Display Controls | Native Qt/QML menu overlays (`libx2d_native_menu.so`), Drive Mode SVG icons, LiveView timeout, and shutter animation/audio hooks. | [Native UI](x2d/CodeTests/installer_hardening/native_ui/) / [Display controls](x2d/CodeTests/display_controls/) |
+| Cross-platform ADB Build & TUI | Pure-stdlib **Linux / Windows** toolchain (no Phocus, no pip packages): builds & verifies all 12 AArch64 binaries into `outputs/deploy/`, enables USB ADB via Vendor Interface 3, dynamically configures `camera-service.rc` / `camera-gui.rc` / `camera-storage.rc`, deploys atomically with 5/5 stock SHA-256 guards, and supports diagnostics, cleanup, and stock restore. | [Builder](scripts/build_x2d_payload.py) / [ADB TUI](scripts/x2d_adb_tui.py) / [Guide](docs/ADB_TUI_INSTALLER.md) |
 
-### Building and validation
+### Quick Build & Install
 
-Start with the [build and test entry](x2d/CodeTests/developer_delivery/README.md) and [version record](x2d/CodeTests/developer_delivery/release-lock.json). Prepare the required external inputs, toolchains, and runtime environments. This repository is a source distribution rather than a ready-made camera installer.
+```bash
+# 1. Run 11 host regression suites & build all 12 AArch64 binaries into outputs/deploy/
+python3 scripts/build_x2d_payload.py --cim /path/to/X2D_100C_v4_2_0.cim
+# Or pull the stock read-only 4.2.0 sysroot directly from a connected X2D:
+python3 scripts/x2d_adb_tui.py --enable-adb
+python3 scripts/build_x2d_payload.py --pull-sysroot
 
-- [Cross-platform ADB TUI installer guide (Linux / Windows)](docs/ADB_TUI_INSTALLER.md) (`./install_adb_tui.sh` or `install_adb_tui.bat`).
-- `python scripts/check_sources.py`: check source integrity, Python syntax, and local links.
-- `python scripts/x2d_adb_tui.py --self-test`: run offline self-tests for the cross-platform ADB TUI installer.
-- `python scripts/test_components.py --compiler <zig> --output <output>`: run standalone algorithm tests.
-- [UI test matrix](x2d/CodeTests/developer_delivery/ui_matrix.json): review the defined test groups and their recorded status.
-- [Source manifest](source-files.json): inspect per-file checksums.
+# 2. Deploy via cross-platform ADB TUI (Linux: ./install_adb_tui.sh, Windows: install_adb_tui.bat)
+./install_adb_tui.sh
+```
 
-Offline tests, successful compilation, and device acceptance are separate results. Hardware UI tests require an authorized camera and an appropriate environment; macOS device testing and complete package acceptance must be checked for the exact version in use.
+### Offline Verification
 
-### Developer discussion group
-
-The group is for camera-feature development, research, issue feedback, and technical discussion. Use the [group QR code](docs/assets/developer-group-20261022.jpg) shown above to join. It is valid until **October 29, 2026** and needs replacement after expiration.
+- `python3 scripts/check_sources.py` — verify `source-files.json`, UTF-8 cleanliness, Python syntax, and local markdown links.
+- `python3 scripts/x2d_adb_tui.py --self-test` — run offline protocol, WinUSB struct, dynamic init `.rc`, command-length, and ELF guard self-tests.
 
 [Source and usage scope](PUBLIC_DISTRIBUTION_POLICY.md)

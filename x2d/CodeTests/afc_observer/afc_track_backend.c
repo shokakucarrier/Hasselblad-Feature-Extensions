@@ -148,6 +148,7 @@ static int g_track_active = 0;        /* 1 while AF-C 3D-Tracking session is act
 static int g_exposing = 0;            /* 1 while shutter full-press exposure is in flight */
 static uint32_t g_session_gen = 0;    /* Increments on every session start/stop */
 static uint64_t g_last_move_us = 0;   /* Exported to libx2d_afc_phase.so */
+static int g_face_active = 0;         /* Exported to libx2d_afc_phase.so for Face/Eye AF precision */
 
 /* Qt-main-thread session bookkeeping */
 static pthread_mutex_t g_session_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -203,10 +204,15 @@ static uint64_t now_us(void) {
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
 }
 
-/* Exported cooperation symbol for libx2d_afc_phase.so */
+/* Exported cooperation symbols for libx2d_afc_phase.so */
 __attribute__((visibility("default")))
 uint64_t x2d_afc_track_last_move_us(void) {
     return __atomic_load_n(&g_last_move_us, __ATOMIC_ACQUIRE);
+}
+
+__attribute__((visibility("default")))
+int x2d_afc_track_face_active(void) {
+    return __atomic_load_n(&g_face_active, __ATOMIC_ACQUIRE);
 }
 
 static int cam_focus_mode(void *cam) {
@@ -252,12 +258,18 @@ static int cam_face_owns_roi(void *cam) {
 
 static void session_begin_on_main(void *fsm) {
     if (!fsm) return;
-    if (!__atomic_load_n(&g_config_enabled, __ATOMIC_ACQUIRE)) return;
     void *cam = *(void **)((uint8_t *)fsm + FSM_OFF_CAM_PTR);
     if (!cam) return;
-    if (cam_focus_mode(cam) != 2) return; /* AF-C ONLY */
+    if (cam_focus_mode(cam) != 2) {
+        __atomic_store_n(&g_face_active, 0, __ATOMIC_RELEASE);
+        return; /* AF-C ONLY */
+    }
 
-    if (cam_face_owns_roi(cam)) {
+    int face_owns = cam_face_owns_roi(cam);
+    __atomic_store_n(&g_face_active, face_owns ? 1 : 0, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&g_config_enabled, __ATOMIC_ACQUIRE)) return;
+
+    if (face_owns) {
         __atomic_add_fetch(&g_tel_face_defers, 1, __ATOMIC_RELAXED);
         return;
     }
@@ -300,6 +312,7 @@ static void session_end_and_restore_on_main(void *fsm) {
     void *cam = NULL;
     uint32_t restore_pt = 0;
     int do_restore = 0;
+    __atomic_store_n(&g_face_active, 0, __ATOMIC_RELEASE);
 
     pthread_mutex_lock(&g_session_mtx);
     if (__atomic_load_n(&g_track_active, __ATOMIC_ACQUIRE)) {

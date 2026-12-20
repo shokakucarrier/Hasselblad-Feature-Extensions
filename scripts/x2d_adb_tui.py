@@ -67,27 +67,26 @@ KNOWN_PAYLOAD_FILES: Dict[str, Tuple[str, str]] = {
     "libx2d_audio_preview.so": ("/system/lib64/libx2d_audio_preview.so", "644"),
     "libx2d_quarter_native.so": ("/system/lib64/libx2d_quarter_native.so", "644"),
     "x2d-native-flow": ("/system/bin/x2d-native-flow", "755"),
+    "x2d-esflash": ("/system/bin/x2d-esflash", "755"),
     "inputs_pixel": ("/system/bin/x2d-pixel-overclock/inputs", "755"),
     "inputs_disk400": ("/system/bin/x2d-native-disk400/inputs", "755"),
     "merge16": ("/system/bin/x2d-multi-resolution/merge16", "755"),
     "render16": ("/system/bin/x2d-multi-resolution/render16", "755"),
 }
 
-CAMERA_SERVICE_RC_EXTENSION = """service camera-service /system/bin/camera-service
-    setenv X2D_ESFLASH_CAMERA_CHILD 1
-    setenv X2D_AF_PROBE 1
-    setenv X2D_FACE_LOCK_BACKEND 1
-    setenv X2D_FACE_CONTINUITY 1
-    setenv X2D_FACE_PUBLICATION 1
-    setenv LD_PRELOAD /system/lib64/libx2d_esflash_hotshoe.so:/system/lib64/libx2d_afc_phase.so:/system/lib64/libx2d_afc_roi.so:/system/lib64/libx2d_afc_settle.so:/system/lib64/libx2d_af_probe.so:/system/lib64/libx2d_face_lock.so:/system/lib64/libx2d_face_continuity.so:/system/lib64/libx2d_face_publication.so
-    setenv X2D_AFC_SETTLE_33MS 1
-    setenv X2D_AFC_ROI_300 1
-    setenv X2D_AFC_PHASE_PRIORITY 1
-    setenv XDG_RUNTIME_DIR /tmp
-    class core
-    user root
-    group root
-"""
+# Exact ordered camera-service LD_PRELOAD chain & matching environment flags.
+# Only libraries physically present in /system/lib64 are emitted, preventing broken preloads.
+CAMERA_SERVICE_PRELOAD_SPEC: Sequence[Tuple[str, Sequence[Tuple[str, str]]]] = (
+    ("libx2d_esflash_hotshoe.so", (("X2D_ESFLASH_CAMERA_CHILD", "1"),)),
+    ("libx2d_afc_phase.so", (("X2D_AFC_PHASE_PRIORITY", "1"),)),
+    ("libx2d_afc_roi.so", (("X2D_AFC_ROI_300", "1"),)),
+    ("libx2d_afc_settle.so", (("X2D_AFC_SETTLE_33MS", "1"),)),
+    ("libx2d_af_probe.so", (("X2D_AF_PROBE", "1"),)),
+    ("libx2d_face_lock.so", (("X2D_FACE_LOCK_BACKEND", "1"),)),
+    ("libx2d_face_continuity.so", (("X2D_FACE_CONTINUITY", "1"),)),
+    ("libx2d_face_publication.so", (("X2D_FACE_PUBLICATION", "1"),)),
+    ("libx2d_afc_track.so", (("X2D_AFC_TRACKING", "1"),)),
+)
 
 CAMERA_SERVICE_RC_STOCK = """service camera-service /system/bin/camera-service
     setenv XDG_RUNTIME_DIR /tmp
@@ -95,6 +94,119 @@ CAMERA_SERVICE_RC_STOCK = """service camera-service /system/bin/camera-service
     user root
     group root
 """
+
+X2D_SHUTTER_AUDIO_RC = """# 本项目效果设置与音频服务；非 critical，失败不循环重启。
+service x2d-shutter-audio /system/bin/x2d-native-flow audio
+    class core
+    user root
+    group root
+    seclabel u:r:shell:s0
+    oneshot
+"""
+
+X2D_ESFLASH_RC = """# The fixed component is started by camera-service; no init security-domain override.
+service x2d-esflash /system/bin/x2d-esflash
+    class core
+    disabled
+    user root
+    group root
+    oneshot
+"""
+
+UI_SVG_ASSETS: Dict[str, str] = {
+    "stack.svg": "/system/etc/x2d-pixel-overclock/stack.svg",
+    "stack-disabled.svg": "/system/etc/x2d-pixel-overclock/stack-disabled.svg",
+    "multishot.svg": "/system/etc/x2d-pixel-overclock/multishot.svg",
+}
+
+
+def render_camera_service_rc(present_lib_names: Sequence[str]) -> str:
+    """Build exact camera-service.rc from the libx2d_*.so set actually present in /system/lib64."""
+    present = set(present_lib_names)
+    preloads: List[str] = []
+    pre_env: List[Tuple[str, str]] = []
+    post_env: List[Tuple[str, str]] = []
+    early_keys = {
+        "X2D_ESFLASH_CAMERA_CHILD",
+        "X2D_AF_PROBE",
+        "X2D_FACE_LOCK_BACKEND",
+        "X2D_FACE_CONTINUITY",
+        "X2D_FACE_PUBLICATION",
+    }
+    for lib, envs in CAMERA_SERVICE_PRELOAD_SPEC:
+        chosen = lib
+        if lib == "libx2d_af_probe.so" and lib not in present and "libx2d_af_base0.so" in present:
+            chosen = "libx2d_af_base0.so"
+        if chosen not in present:
+            continue
+        preloads.append(f"/system/lib64/{chosen}")
+        for k, v in envs:
+            if k in early_keys:
+                pre_env.append((k, v))
+            else:
+                post_env.append((k, v))
+    if not preloads:
+        return CAMERA_SERVICE_RC_STOCK
+    lines = ["service camera-service /system/bin/camera-service"]
+    for k, v in pre_env:
+        lines.append(f"    setenv {k} {v}")
+    lines.append("    setenv LD_PRELOAD " + ":".join(preloads))
+    for k, v in post_env:
+        lines.append(f"    setenv {k} {v}")
+    lines.extend([
+        "    setenv XDG_RUNTIME_DIR /tmp",
+        "    class core",
+        "    user root",
+        "    group root",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def render_camera_gui_rc(current_rc: str, enable_native_menu: bool, feature_mask: int = 255) -> str:
+    """Idempotently inject or strip libx2d_native_menu.so in camera-gui.rc."""
+    raw_lines = [l.rstrip("\r") for l in current_rc.splitlines()]
+    cleaned = [
+        l for l in raw_lines
+        if not re.match(r"^\s*setenv\s+LD_PRELOAD\s+/system/lib64/libx2d_native_menu\.so\s*$", l)
+        and not re.match(r"^\s*setenv\s+X2D_NATIVE_UI_FEATURES\s+\d+\s*$", l)
+    ]
+    if not enable_native_menu:
+        return "\n".join(cleaned).rstrip("\n") + "\n"
+    out: List[str] = []
+    injected = False
+    for line in cleaned:
+        out.append(line)
+        if not injected and line.startswith("service camera-gui "):
+            out.append("    setenv LD_PRELOAD /system/lib64/libx2d_native_menu.so")
+            out.append(f"    setenv X2D_NATIVE_UI_FEATURES {feature_mask}")
+            injected = True
+    if not injected:
+        raise RuntimeError("camera-gui.rc 格式异常: 未找到 'service camera-gui ' 入口")
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def render_camera_storage_rc(current_rc: str, enable_quarter: bool) -> str:
+    """Idempotently inject or strip libx2d_quarter_native.so in camera-storage.rc."""
+    raw_lines = [l.rstrip("\r") for l in current_rc.splitlines()]
+    cleaned = [
+        l for l in raw_lines
+        if not re.match(r"^\s*setenv\s+LD_PRELOAD\s+/system/lib64/libx2d_quarter_native\.so\s*$", l)
+        and not re.match(r"^\s*setenv\s+X2D_QUARTER_NATIVE\s+\d+\s*$", l)
+    ]
+    if not enable_quarter:
+        return "\n".join(cleaned).rstrip("\n") + "\n"
+    out: List[str] = []
+    injected = False
+    for line in cleaned:
+        out.append(line)
+        if not injected and line.startswith("service camera-storage "):
+            out.append("    setenv X2D_QUARTER_NATIVE 1")
+            out.append("    setenv LD_PRELOAD /system/lib64/libx2d_quarter_native.so")
+            injected = True
+    if not injected:
+        raise RuntimeError("camera-storage.rc 格式异常: 未找到 'service camera-storage ' 入口")
+    return "\n".join(out).rstrip("\n") + "\n"
 
 # ---------------------------------------------------------------------------
 # ANSI Terminal Helpers (Linux & Windows 10/11 VT100)
@@ -962,25 +1074,60 @@ def op_enable_adb(adb: AdbClient, wait_seconds: int = 25) -> bool:
     return False
 
 
-def _read_usb_diag() -> Dict[str, str]:
-    """Optional high-privilege read-only telemetry over USB Interface 3 (for /tmp/x2d-* and stock hashes)."""
-    out: Dict[str, str] = {}
+def atomic_install_cmds(staged_p: str, remote_p: str, mode: str) -> List[str]:
+    """Generate short (<160 byte) ASCII atomic install commands safe for USB Interface 3 (231B limit)."""
+    return [
+        f"p={remote_p}; cp {staged_p} $p.new && chmod {mode} $p.new && chown 0:0 $p.new",
+        f"p={remote_p}; chcon u:object_r:system_file:s0 $p.new && mv $p.new $p",
+    ]
+
+
+def _usb_batch(cmds: Sequence[str]) -> Optional[List[str]]:
+    """Run short (<230 char) privileged shell commands via X2D USB Interface 3 if available."""
     try:
         with open_x2d_usb_wire() as wire:
             proto = X2dUsbProtocol(wire)
             proto.handshake()
-            out["ui_ready"] = proto.shell("/system/bin/x2d-native-flow ui-ready 2>&1; true").strip()
-            out["guards"] = proto.shell(
-                "sha256sum /system/bin/camera-gui /system/bin/camera-service "
-                "/system/bin/camera-storage /system/lib64/libaaa.so /system/lib64/librcam.so; true"
-            ).strip()
-            out["track"] = proto.shell("cat /tmp/x2d-afc-track.json 2>&1; true").strip()
-            out["phase"] = proto.shell("cat /tmp/x2d-afc-phase.json 2>&1; true").strip()
-            out["settle"] = proto.shell("cat /tmp/x2d-afc-settle.json 2>&1; true").strip()
-            out["face"] = proto.shell("cat /tmp/x2d-face-lock-backend.json 2>&1; true").strip()
+            return [proto.shell(c) for c in cmds]
     except Exception:
-        pass
-    return out
+        return None
+
+
+def run_priv_cmds(adb: AdbClient, cmds: Sequence[str], timeout: int = 60) -> Tuple[str, List[str]]:
+    """
+    Execute short privileged commands via USB Interface 3 (preferred on X2D 4.2.0 because
+    stock adbd runs in SELinux-confined domain), falling back cleanly to adb shell when
+    USB Interface 3 is unavailable and ADB has root privilege.
+    """
+    usb_out = _usb_batch(cmds)
+    if usb_out is not None:
+        return "usb-if3", usb_out
+    out: List[str] = []
+    for c in cmds:
+        rc, stdout, stderr = adb.shell(c, timeout=timeout)
+        if rc != 0:
+            raise RuntimeError(
+                f"特权命令执行失败 (ADB rc={rc}, 且 USB Interface 3 不可用): {c}\n{stdout} {stderr}"
+            )
+        out.append(stdout)
+    return "adb", out
+
+
+def _read_usb_diag() -> Dict[str, str]:
+    """Optional high-privilege read-only telemetry over USB Interface 3 (for /tmp/x2d-* and stock hashes)."""
+    cmds = [
+        "/system/bin/x2d-native-flow ui-ready 2>&1; true",
+        "sha256sum /system/bin/camera-gui /system/bin/camera-service /system/bin/camera-storage /system/lib64/libaaa.so /system/lib64/librcam.so; true",
+        "cat /tmp/x2d-afc-track.json 2>&1; true",
+        "cat /tmp/x2d-afc-phase.json 2>&1; true",
+        "cat /tmp/x2d-afc-settle.json 2>&1; true",
+        "cat /tmp/x2d-face-lock-backend.json 2>&1; true",
+    ]
+    res = _usb_batch(cmds)
+    if not res:
+        return {}
+    keys = ("ui_ready", "guards", "track", "phase", "settle", "face")
+    return {k: v.strip() for k, v in zip(keys, res)}
 
 
 def op_diagnose(adb: AdbClient, auto_clean: bool = False) -> bool:
@@ -1041,9 +1188,17 @@ def op_diagnose(adb: AdbClient, auto_clean: bool = False) -> bool:
                     st = green("READY") if j.get("ready") else red(f"NOT_READY(reason={j.get('reason')})")
                     extra = ""
                     if key == "track":
-                        extra = f" enabled={j.get('enabled')} sessions={j.get('sessions')} frames={j.get('framesOk')} mapFail={j.get('mapFail')}"
+                        extra = (
+                            f" enabled={j.get('enabled')} sessions={j.get('sessions')}"
+                            f" frames={j.get('framesOk')} mapFail={j.get('mapFail')} maxUs={j.get('maxUs')}"
+                        )
                     elif key == "phase":
-                        extra = f" mode={j.get('mode')} deadbandSup={j.get('suppressedDeadband')}"
+                        extra = (
+                            f" rev={j.get('gateRevision')} mode={j.get('mode')}"
+                            f" pdafIndep={j.get('pdafActiveIndep')} indepTrig={j.get('pdafIndepTriggers', 0)}"
+                            f" ff={j.get('pdafFeedforwardApplied', 0)} promo={j.get('pdafDirectPromotions', 0)}"
+                            f" san={j.get('pdafScanCmdSanitized', 0)} dbSup={j.get('suppressedDeadband', 0)}"
+                        )
                     print(f"  模块[{label}]: {st}{extra}")
                 except ValueError:
                     print(f"  模块[{label}]: {yellow(raw[:80])}")
@@ -1061,16 +1216,18 @@ def op_diagnose(adb: AdbClient, auto_clean: bool = False) -> bool:
     core_cnt = int(kv.get("CORE_CNT", "0") or "0")
     print(f"  临时/转储残留: /data/local/tmp={tmp_cnt} 项, /blackbox/system/coredump={core_cnt} 项")
     if (tmp_cnt > 0 or core_cnt > 0) and (auto_clean or (sys.stdin.isatty() and ask_yes_no("  是否清理上述临时文件与 coredump (绝不触碰 DCIM 照片)?", default=True))):
-        adb.shell("rm -rf /data/local/tmp/x2d_* /data/local/tmp/stage_* /blackbox/system/coredump/core.odindb-send.*.tar.gz")
+        run_priv_cmds(adb, [
+            "rm -rf /data/local/tmp/x2d_* /data/local/tmp/stage_* /blackbox/system/coredump/core.odindb-send.*.tar.gz; true"
+        ])
         print(green("  ✓ 已安全清理调试残留文件。"))
     return is_ro and aaa_ok and rcam_ok
 
 
 def op_install(adb: AdbClient, payload_dir: Path, ensure_rc: bool = True, assume_yes: bool = False) -> bool:
-    print(bold(f"\n=== 通过 ADB 安全安装 / 更新 X2D 扩展 ===\n  产物目录: {payload_dir}"))
+    print(bold(f"\n=== 通过 ADB + 特权通道安全安装 / 更新 X2D 扩展 ===\n  产物目录: {payload_dir}"))
     if not payload_dir.is_dir():
         print(red(f"  ✗ 产物目录不存在: {payload_dir}"))
-        print(yellow("    请先用 NDK 构建产物到 outputs/deploy/，或通过 --payload 指定产物目录。"))
+        print(yellow("    请先运行 scripts/build_x2d_payload.py 构建产物到 outputs/deploy/，或通过 --payload 指定目录。"))
         return False
 
     items = discover_payload_items(payload_dir)
@@ -1090,89 +1247,163 @@ def op_install(adb: AdbClient, payload_dir: Path, ensure_rc: bool = True, assume
         print(f"    ✓ {p.name:28s} -> {it['remote']} ({p.stat().st_size} B, sha256={it['sha256'][:12]}...)")
 
     adb.ensure_connected()
-    print(bold("  [2/5] 校验相机固件版本与原厂库哈希..."))
-    _, chk, _ = adb.shell(
-        'sha256sum /system/lib64/libaaa.so /system/lib64/librcam.so 2>/dev/null'
-    )
+    print(bold("  [2/5] 校验相机固件版本与原厂核心库哈希..."))
+    _, chk, _ = adb.shell("sha256sum /system/lib64/libaaa.so /system/lib64/librcam.so 2>/dev/null")
     if STOCK_GUARDS["/system/lib64/libaaa.so"] not in chk or STOCK_GUARDS["/system/lib64/librcam.so"] not in chk:
         print(red("  ✗ 相机 libaaa.so 或 librcam.so 与第一代 X2D 100C 固件 4.2.0 不一致，已中止安装！"))
         return False
     print(green("    ✓ 确认目标设备为第一代 X2D 100C 固件 4.2.0"))
 
     if not assume_yes and sys.stdin.isatty():
-        print(yellow("\n  警告: 修改相机 /system 分区存在风险。安装过程不会修改任何原厂核心程序，并会在完成后重新挂载 /system 为只读。"))
+        print(yellow("\n  警告: 修改相机 /system 分区存在风险。安装过程绝不修改 5 个原厂核心程序，并会在完成后强制重新挂载 /system 为只读。"))
         if not ask_yes_no("  确认开始写入上述文件到相机?", default=False):
             print("  已取消安装。")
             return False
 
-    # Backup original init rc locally before touching /system
+    # Backup original init rc files locally & read existing installed libx2d_*.so list
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     backup_dir = ROOT / "outputs" / f"adb-backup-{stamp}"
-    adb.pull("/system/etc/init/camera-service.rc", backup_dir / "camera-service.rc")
-    adb.pull("/system/etc/init/camera-gui.rc", backup_dir / "camera-gui.rc")
-    print(f"  [3/5] 已备份原厂 init 配置到: {backup_dir}")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    _, rc_reads = run_priv_cmds(adb, [
+        "cat /system/etc/init/camera-service.rc 2>/dev/null; true",
+        "cat /system/etc/init/camera-gui.rc 2>/dev/null; true",
+        "cat /system/etc/init/camera-storage.rc 2>/dev/null; true",
+        "ls /system/lib64/libx2d_*.so 2>/dev/null; true",
+    ])
+    cur_svc_rc, cur_gui_rc, cur_stg_rc, cur_libs_out = rc_reads
+    (backup_dir / "camera-service.rc").write_text(cur_svc_rc, encoding="utf-8")
+    (backup_dir / "camera-gui.rc").write_text(cur_gui_rc, encoding="utf-8")
+    (backup_dir / "camera-storage.rc").write_text(cur_stg_rc, encoding="utf-8")
+    print(f"  [3/5] 已备份当前 init 配置到: {backup_dir}")
 
-    # Stage files to /data/local/tmp/x2d_adb_stage
-    stage = "/data/local/tmp/x2d_adb_stage"
+    # Stage all binaries + optional config/SVG assets to /data/local/tmp/x2d_s via fast ADB push
+    stage = "/data/local/tmp/x2d_s"
     adb.shell(f"rm -rf {stage} && mkdir -p {stage}")
-    for idx, it in enumerate(items):
-        remote_tmp = f"{stage}/f_{idx}"
-        adb.push(Path(it["local"]), remote_tmp)
-        it["staged"] = remote_tmp
+    stage_entries: List[Tuple[str, str, str, Optional[str]]] = []  # (staged_path, remote_path, mode, expected_sha)
+    stage_idx = 0
 
-    # Build atomic install shell script on device
-    install_cmds = [
-        "stop camera-gui",
-        "stop camera-service",
-        "sleep 1",
-        "mount -o remount,rw /system",
-    ]
+    def push_stage(local_p: Path, remote_p: str, mode: str, expected_sha: Optional[str]) -> None:
+        nonlocal stage_idx
+        remote_tmp = f"{stage}/f_{stage_idx}"
+        stage_idx += 1
+        adb.push(local_p, remote_tmp)
+        stage_entries.append((remote_tmp, remote_p, mode, expected_sha))
+
     for it in items:
-        rpath = it["remote"]
-        rdir = rpath.rsplit("/", 1)[0]
-        install_cmds.append(f"mkdir -p {rdir}")
-        install_cmds.append(f"cp {it['staged']} {rpath}.new && mv {rpath}.new {rpath}")
-        install_cmds.append(f"chown root:root {rpath} && chmod {it['mode']} {rpath}")
+        push_stage(Path(it["local"]), it["remote"], it["mode"], it["sha256"])
+
+    existing_libs = {Path(l.strip()).name for l in cur_libs_out.splitlines() if l.strip()}
+    new_libs = {Path(it["remote"]).name for it in items if it["remote"].startswith("/system/lib64/")}
+    final_libs = existing_libs | new_libs
+    installed_remotes = {it["remote"] for it in items}
 
     if ensure_rc:
-        # Only update camera-service.rc if it lacks LD_PRELOAD for our modules
-        _, cur_rc, _ = adb.shell("cat /system/etc/init/camera-service.rc 2>/dev/null")
-        if "libx2d_afc_phase.so" not in cur_rc and any(it["name"] == "libx2d_afc_phase.so" for it in items):
-            rc_tmp = backup_dir / "camera-service.rc.new"
-            rc_tmp.parent.mkdir(parents=True, exist_ok=True)
-            rc_tmp.write_text(CAMERA_SERVICE_RC_EXTENSION, encoding="utf-8", newline="\n")
-            adb.push(rc_tmp, f"{stage}/camera-service.rc")
-            install_cmds.append(f"cp {stage}/camera-service.rc /system/etc/init/camera-service.rc.new && mv /system/etc/init/camera-service.rc.new /system/etc/init/camera-service.rc")
-            install_cmds.append("chown root:root /system/etc/init/camera-service.rc && chmod 644 /system/etc/init/camera-service.rc")
+        # 1. Dynamically render camera-service.rc with exact present libx2d_*.so chain (incl. libx2d_afc_track.so)
+        desired_svc_rc = render_camera_service_rc(sorted(final_libs))
+        if desired_svc_rc != cur_svc_rc:
+            p_rc = backup_dir / "camera-service.rc.new"
+            p_rc.write_text(desired_svc_rc, encoding="utf-8", newline="\n")
+            push_stage(p_rc, "/system/etc/init/camera-service.rc", "644", sha256_file(p_rc))
 
-    print(bold("  [4/5] 原子写入 /system 并重新挂载为只读 (ro)..."))
+        # 2. Ensure camera-gui.rc preloads libx2d_native_menu.so & installs feature-mask + Drive Mode SVG icons
+        if "libx2d_native_menu.so" in final_libs and cur_gui_rc.strip():
+            desired_gui_rc = render_camera_gui_rc(cur_gui_rc, enable_native_menu=True, feature_mask=255)
+            if desired_gui_rc != cur_gui_rc:
+                p_gui = backup_dir / "camera-gui.rc.new"
+                p_gui.write_text(desired_gui_rc, encoding="utf-8", newline="\n")
+                push_stage(p_gui, "/system/etc/init/camera-gui.rc", "644", sha256_file(p_gui))
+            p_mask = backup_dir / "x2d-feature-mask"
+            p_mask.write_text("255\n", encoding="utf-8", newline="\n")
+            push_stage(p_mask, "/system/etc/x2d-feature-mask", "644", sha256_file(p_mask))
+            for svg_name, remote_svg in UI_SVG_ASSETS.items():
+                src_svg = payload_dir / "assets" / svg_name
+                if not src_svg.is_file():
+                    src_svg = ROOT / "x2d/assets/ui" / svg_name
+                if src_svg.is_file():
+                    push_stage(src_svg, remote_svg, "644", sha256_file(src_svg))
+
+        # 3. Ensure camera-storage.rc preloads libx2d_quarter_native.so when present
+        if "libx2d_quarter_native.so" in final_libs and cur_stg_rc.strip():
+            desired_stg_rc = render_camera_storage_rc(cur_stg_rc, enable_quarter=True)
+            if desired_stg_rc != cur_stg_rc:
+                p_stg = backup_dir / "camera-storage.rc.new"
+                p_stg.write_text(desired_stg_rc, encoding="utf-8", newline="\n")
+                push_stage(p_stg, "/system/etc/init/camera-storage.rc", "644", sha256_file(p_stg))
+
+        # 4. Companion init services for x2d-native-flow audio & x2d-esflash
+        if "/system/bin/x2d-native-flow" in installed_remotes:
+            p_aud = backup_dir / "x2d-shutter-audio.rc"
+            p_aud.write_text(X2D_SHUTTER_AUDIO_RC, encoding="utf-8", newline="\n")
+            push_stage(p_aud, "/system/etc/init/x2d-shutter-audio.rc", "644", sha256_file(p_aud))
+        if "/system/bin/x2d-esflash" in installed_remotes:
+            p_esf = backup_dir / "x2d-esflash.rc"
+            p_esf.write_text(X2D_ESFLASH_RC, encoding="utf-8", newline="\n")
+            push_stage(p_esf, "/system/etc/init/x2d-esflash.rc", "644", sha256_file(p_esf))
+
+    # Build short (<160 char) atomic privileged install commands compatible with both USB IF3 and ADB
+    priv_cmds: List[str] = [
+        "stop camera-gui; stop camera-service; sleep 2; true",
+        "mount -o remount,rw /system",
+    ]
+    made_dirs = set()
+    for staged_p, remote_p, mode, _ in stage_entries:
+        rdir = remote_p.rsplit("/", 1)[0]
+        if rdir not in made_dirs and rdir not in ("/system/lib64", "/system/bin", "/system/etc", "/system/etc/init"):
+            priv_cmds.append(f"mkdir -p {rdir}")
+            made_dirs.add(rdir)
+        priv_cmds.extend(atomic_install_cmds(staged_p, remote_p, mode))
+    priv_cmds.append(f"rm -rf {stage} && sync && mount -o remount,ro /system && echo INSTALL_OK")
+
+    print(bold(f"  [4/5] 原子写入 {len(stage_entries)} 项文件并强制重新挂载 /system 为只读 (ro)..."))
     try:
-        script = "\n".join(install_cmds) + f"\nrm -rf {stage}\nsync\nmount -o remount,ro /system\n"
-        rc, out, err = adb.shell(script, timeout=60)
-        if rc != 0:
-            print(red(f"  ✗ 写入过程返回非零 ({rc}): {out} {err}"))
+        chan, res_list = run_priv_cmds(adb, priv_cmds)
+        if "INSTALL_OK" not in res_list[-1]:
+            print(red(f"  ✗ 写入未返回 INSTALL_OK ({chan}): {res_list[-1]}"))
             return False
     finally:
         # Unconditional safety net: always ensure /system is ro and staging dir removed
-        adb.shell(f"rm -rf {stage}; sync; mount -o remount,ro /system 2>/dev/null; true")
+        try:
+            run_priv_cmds(adb, [f"rm -rf {stage}; sync; mount -o remount,ro /system 2>/dev/null; true"])
+        except Exception:
+            adb.shell(f"rm -rf {stage}; sync; mount -o remount,ro /system 2>/dev/null; true")
 
-    # Verify SHA-256 + SELinux + ro mount
-    print(bold("  [5/5] 校验机内 SHA-256、SELinux 标签并重启相机服务..."))
-    paths_str = " ".join(it["remote"] for it in items)
-    _, ver_out, _ = adb.shell(f"mount | grep ' /system '; sha256sum {paths_str}; ls -Z {paths_str}")
-    if "(ro," not in ver_out and " ro," not in ver_out:
-        print(red("  ✗ 警告: /system 未处于 ro 挂载状态!"))
+    # Verify /system ro mount, all written SHA-256s, SELinux labels, and 5/5 stock binary guards
+    print(bold("  [5/5] 校验只读挂载、SHA-256、SELinux 标签、5/5 原厂核心守护并重启相机服务..."))
+    ver_cmds = [
+        "grep ' /system ' /proc/mounts",
+        "sha256sum /system/bin/camera-gui /system/bin/camera-service /system/bin/camera-storage /system/lib64/libaaa.so /system/lib64/librcam.so",
+    ]
+    for _, remote_p, _, _ in stage_entries:
+        ver_cmds.append(f"sha256sum {remote_p} && ls -Z {remote_p}")
+    _, ver_res = run_priv_cmds(adb, ver_cmds)
+    if " ro," not in ver_res[0] and "(ro," not in ver_res[0]:
+        print(red(f"  ✗ 警告: /system 未处于 ro 挂载状态: {ver_res[0]}"))
         return False
-    all_match = True
-    for it in items:
-        if it["sha256"] not in ver_out:
-            print(red(f"    ✗ SHA-256 校验失败: {it['remote']}"))
-            all_match = False
-    if not all_match:
-        return False
+    for line in ver_res[1].strip().splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] in STOCK_GUARDS and parts[0] != STOCK_GUARDS[parts[1]]:
+            print(red(f"  ✗ 原厂核心守护哈希异常: {parts[1]}"))
+            return False
+    for idx, (_, remote_p, _, exp_sha) in enumerate(stage_entries):
+        out_line = ver_res[2 + idx]
+        if exp_sha and exp_sha not in out_line:
+            print(red(f"    ✗ SHA-256 校验失败: {remote_p}"))
+            return False
+        if "u:object_r:system_file:s0" not in out_line:
+            print(red(f"    ✗ SELinux 标签异常: {remote_p} -> {out_line.strip()}"))
+            return False
 
-    adb.shell("start camera-service; sleep 4; start camera-gui; sleep 3")
-    print(green("  ✓ 所有文件 SHA-256、SELinux 标签与 /system 只读挂载校验通过，相机服务已重启！"))
+    run_priv_cmds(adb, ["start camera-service; start camera-gui; echo STARTED"])
+    print("  已重启相机服务，等待 UI 就绪 (约 15 秒)...")
+    time.sleep(15)
+    for attempt in range(3):
+        _, ures = run_priv_cmds(adb, ["/system/bin/x2d-native-flow ui-ready 2>&1; true"])
+        if "NATIVE_UI_READY_CURRENT_REQUEST" in ures[0]:
+            print(green(f"  ✓ UI 就绪验证通过: {ures[0].strip()}"))
+            break
+        if attempt < 2:
+            time.sleep(5)
+    print(green("  ✓ 全部文件 SHA-256、SELinux 标签、5/5 原厂核心守护与 /system 只读挂载校验通过！"))
     op_diagnose(adb, auto_clean=False)
     return True
 
@@ -1181,10 +1412,10 @@ def op_set_blackbox_pref(adb: AdbClient, filename: str, content: str, label: str
     adb.ensure_connected()
     tmp = f"/blackbox/{filename}.tmp"
     dst = f"/blackbox/{filename}"
-    rc, _, err = adb.shell(
-        f'printf "{content}" > {tmp} && chmod 644 {tmp} && mv {tmp} {dst} && sync && cat {dst}'
-    )
-    if rc != 0:
+    cmd = f'printf "{content}" > {tmp} && chmod 644 {tmp} && mv {tmp} {dst} && sync && cat {dst}'
+    try:
+        run_priv_cmds(adb, [cmd])
+    except Exception as err:
         print(red(f"  ✗ 写入 {label} 失败: {err}"))
         return False
     print(green(f"  ✓ 已更新 {label} ({dst} = {content.strip()})"))
@@ -1195,45 +1426,59 @@ def op_uninstall(adb: AdbClient, assume_yes: bool = False) -> bool:
     print(bold("\n=== 安全卸载扩展并恢复原厂配置 ==="))
     adb.ensure_connected()
     if not assume_yes and sys.stdin.isatty():
-        if not ask_yes_no("  确认移除 /system 下的 x2d 扩展文件并恢复 camera-service.rc / camera-gui.rc?", default=False):
+        if not ask_yes_no("  确认移除 /system 下的 x2d 扩展文件并恢复 camera-service.rc / camera-gui.rc / camera-storage.rc?", default=False):
             print("  已取消卸载。")
             return False
 
-    stage = "/data/local/tmp/x2d_uninstall"
+    stage = "/data/local/tmp/x2d_u"
     adb.shell(f"rm -rf {stage} && mkdir -p {stage}")
-    stock_rc_path = ROOT / "outputs" / "camera-service.rc.stock.tmp"
-    stock_rc_path.parent.mkdir(parents=True, exist_ok=True)
-    stock_rc_path.write_text(CAMERA_SERVICE_RC_STOCK, encoding="utf-8", newline="\n")
-    adb.push(stock_rc_path, f"{stage}/camera-service.rc")
-    try:
-        stock_rc_path.unlink(missing_ok=True)
-    except OSError:
-        pass
+    _, rc_reads = run_priv_cmds(adb, [
+        "cat /system/etc/init/camera-gui.rc 2>/dev/null; true",
+        "cat /system/etc/init/camera-storage.rc 2>/dev/null; true",
+    ])
+    cur_gui_rc, cur_stg_rc = rc_reads
 
-    cmd = f"""
-stop camera-gui
-stop camera-service
-sleep 1
-mount -o remount,rw /system
-cp {stage}/camera-service.rc /system/etc/init/camera-service.rc.new && mv /system/etc/init/camera-service.rc.new /system/etc/init/camera-service.rc
-chown root:root /system/etc/init/camera-service.rc && chmod 644 /system/etc/init/camera-service.rc
-sed -i '/LD_PRELOAD.*libx2d_/d; /X2D_NATIVE_UI_FEATURES/d' /system/etc/init/camera-gui.rc
-rm -f /system/lib64/libx2d_*.so /system/bin/x2d-native-flow /system/bin/x2d-native-setup /system/bin/x2d-esflash /system/bin/x2d-quarter-native-check
-rm -rf /system/bin/x2d-pixel-overclock /system/bin/x2d-native-disk400 /system/bin/x2d-multi-resolution /system/bin/x2d-raw-stack /system/bin/x2d-memory-manual-r17
-rm -rf {stage}
-sync
-mount -o remount,ro /system
-start camera-service
-sleep 4
-start camera-gui
-"""
+    tmp_dir = ROOT / "outputs" / "uninstall_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    p_svc = tmp_dir / "camera-service.rc"
+    p_svc.write_text(CAMERA_SERVICE_RC_STOCK, encoding="utf-8", newline="\n")
+    adb.push(p_svc, f"{stage}/s.rc")
+
+    cmds = [
+        "stop camera-gui; stop camera-service; sleep 2; true",
+        "mount -o remount,rw /system",
+        *atomic_install_cmds(f"{stage}/s.rc", "/system/etc/init/camera-service.rc", "644"),
+    ]
+    if cur_gui_rc.strip():
+        p_gui = tmp_dir / "camera-gui.rc"
+        p_gui.write_text(render_camera_gui_rc(cur_gui_rc, enable_native_menu=False), encoding="utf-8", newline="\n")
+        adb.push(p_gui, f"{stage}/g.rc")
+        cmds.extend(atomic_install_cmds(f"{stage}/g.rc", "/system/etc/init/camera-gui.rc", "644"))
+    if cur_stg_rc.strip():
+        p_stg = tmp_dir / "camera-storage.rc"
+        p_stg.write_text(render_camera_storage_rc(cur_stg_rc, enable_quarter=False), encoding="utf-8", newline="\n")
+        adb.push(p_stg, f"{stage}/t.rc")
+        cmds.extend(atomic_install_cmds(f"{stage}/t.rc", "/system/etc/init/camera-storage.rc", "644"))
+
+    cmds.extend([
+        "rm -f /system/lib64/libx2d_*.so /system/bin/x2d-native-flow /system/bin/x2d-native-setup /system/bin/x2d-esflash /system/bin/x2d-quarter-native-check",
+        "rm -f /system/etc/x2d-feature-mask /system/etc/init/x2d-shutter-audio.rc /system/etc/init/x2d-esflash.rc",
+        "rm -rf /system/bin/x2d-pixel-overclock /system/bin/x2d-native-disk400 /system/bin/x2d-multi-resolution /system/bin/x2d-raw-stack /system/bin/x2d-memory-manual-r17",
+        "rm -rf /system/etc/x2d-pixel-overclock /system/etc/x2d-multi-resolution /system/etc/x2d-raw-stack",
+        f"rm -rf {stage} && sync && mount -o remount,ro /system && echo UNINSTALL_OK",
+        "start camera-service; start camera-gui; true",
+    ])
     try:
-        rc, out, err = adb.shell(cmd, timeout=60)
-        if rc != 0:
-            print(red(f"  ✗ 卸载过程返回错误 ({rc}): {out} {err}"))
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _, res = run_priv_cmds(adb, cmds)
+        if "UNINSTALL_OK" not in res[-2]:
+            print(red(f"  ✗ 卸载未完成: {res[-2]}"))
             return False
     finally:
-        adb.shell(f"rm -rf {stage}; sync; mount -o remount,ro /system 2>/dev/null; true")
+        try:
+            run_priv_cmds(adb, [f"rm -rf {stage}; sync; mount -o remount,ro /system 2>/dev/null; true"])
+        except Exception:
+            adb.shell(f"rm -rf {stage}; sync; mount -o remount,ro /system 2>/dev/null; true")
 
     print(green("  ✓ 已安全移除扩展并重新挂载 /system 为只读，建议随后重启相机一次使 init 配置彻底生效。"))
     return True
@@ -1459,6 +1704,42 @@ def run_self_test() -> int:
         struct.pack_into("<H", hdr, 18, 62)
         bad.write_bytes(bytes(hdr))
         assert verify_aarch64_elf(bad)[0] is False
+
+    # 6. Dynamic camera-service.rc / camera-gui.rc / camera-storage.rc generation & uninstall
+    full_rc = render_camera_service_rc([
+        "libx2d_esflash_hotshoe.so", "libx2d_afc_phase.so", "libx2d_afc_roi.so",
+        "libx2d_afc_settle.so", "libx2d_af_probe.so", "libx2d_face_lock.so",
+        "libx2d_face_continuity.so", "libx2d_face_publication.so", "libx2d_afc_track.so",
+    ])
+    assert "libx2d_afc_track.so" in full_rc and "setenv X2D_AFC_TRACKING 1" in full_rc
+    assert "setenv X2D_AFC_PHASE_PRIORITY 1" in full_rc
+    min_rc = render_camera_service_rc(["libx2d_afc_phase.so", "libx2d_afc_settle.so", "libx2d_af_probe.so", "libx2d_face_lock.so", "libx2d_afc_track.so"])
+    assert "libx2d_esflash_hotshoe.so" not in min_rc and "libx2d_afc_roi.so" not in min_rc
+    assert "libx2d_afc_track.so" in min_rc and "setenv X2D_AFC_TRACKING 1" in min_rc
+    assert render_camera_service_rc([]) == CAMERA_SERVICE_RC_STOCK
+
+    stock_gui = "service camera-gui /system/bin/camera-gui -platform wayland-egl --fullscreen\n    setenv XDG_RUNTIME_DIR /tmp\n    class core\n"
+    patched_gui = render_camera_gui_rc(stock_gui, enable_native_menu=True)
+    assert "libx2d_native_menu.so" in patched_gui and "X2D_NATIVE_UI_FEATURES 255" in patched_gui
+    assert render_camera_gui_rc(patched_gui, enable_native_menu=True) == patched_gui
+    assert render_camera_gui_rc(patched_gui, enable_native_menu=False) == stock_gui
+
+    stock_stg = "service camera-storage /system/bin/camera-storage\n    class core\n"
+    patched_stg = render_camera_storage_rc(stock_stg, enable_quarter=True)
+    assert "libx2d_quarter_native.so" in patched_stg and "X2D_QUARTER_NATIVE 1" in patched_stg
+    assert render_camera_storage_rc(patched_stg, enable_quarter=False) == stock_stg
+
+    # 7. Every atomic install command fits well inside USB Interface 3's 231-byte ASCII shell limit
+    longest_paths = list({v[0] for v in KNOWN_PAYLOAD_FILES.values()} | set(UI_SVG_ASSETS.values()) | {
+        "/system/etc/init/camera-service.rc",
+        "/system/etc/init/camera-gui.rc",
+        "/system/etc/init/camera-storage.rc",
+        "/system/etc/init/x2d-shutter-audio.rc",
+    })
+    for rp in longest_paths:
+        for c in atomic_install_cmds("/data/local/tmp/x2d_s/f_99", rp, "755"):
+            req_frame = build_shell_request(c, 7)
+            assert len(req_frame) == 257 and len(c) < 180, f"Command too long ({len(c)}): {c}"
 
     print("X2D_ADB_TUI_SELF_TEST_PASS")
     return 0
