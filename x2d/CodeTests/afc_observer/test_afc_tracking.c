@@ -266,25 +266,147 @@ static void test_lowlight_clutter_stability(void) {
     printf("  [PASS] lowlight_clutter_stability (dim noisy + bright clutter distractor, max_err=%.2f px)\n", max_err);
 }
 
+static void test_roi_sharpness_invariance_and_blur(void) {
+    /* Synthetic 1944x1248 native-res Y-plane ROI tests:
+     * 1. Crisp edges -> high HF/LF
+     * 2. 0.6x AE darkened crisp edges -> nearly identical HF/LF (exposure-invariant!)
+     * 3. 3-pass box-blurred edges (~defocus) -> sharp drop in HF/LF (>40% drop!)
+     * 4. Blank uniform wall -> valid == 0 */
+    const int W = 320, H = 240;
+    static uint8_t img_sharp[320 * 240];
+    static uint8_t img_dark[320 * 240];
+    static uint8_t img_blur[320 * 240];
+    static uint8_t img_tmp[320 * 240];
+    static uint8_t img_flat[320 * 240];
+
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            int bar = (((x / 16) + (y / 16)) & 1) ? 200 : 60;
+            img_sharp[y * W + x] = (uint8_t)bar;
+            img_dark[y * W + x] = (uint8_t)((bar * 60) / 100);
+            img_blur[y * W + x] = (uint8_t)bar;
+            img_flat[y * W + x] = 128;
+        }
+    }
+    /* Apply 3 passes of 3x3 box blur to simulate optical defocus */
+    for (int pass = 0; pass < 3; ++pass) {
+        memcpy(img_tmp, img_blur, sizeof(img_blur));
+        for (int y = 1; y < H - 1; ++y) {
+            for (int x = 1; x < W - 1; ++x) {
+                int s = 0;
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx)
+                        s += img_tmp[(y + dy) * W + (x + dx)];
+                img_blur[y * W + x] = (uint8_t)(s / 9);
+            }
+        }
+    }
+
+    struct X2dRoiSharpness r_sharp, r_dark, r_blur, r_flat;
+    assert(afc_compute_roi_sharpness(img_sharp, W, W, H, 5000, 5000, 2000, 2000, 1000000ULL, &r_sharp) == 1);
+    assert(afc_compute_roi_sharpness(img_dark,  W, W, H, 5000, 5000, 2000, 2000, 1000000ULL, &r_dark) == 1);
+    assert(afc_compute_roi_sharpness(img_blur,  W, W, H, 5000, 5000, 2000, 2000, 1000000ULL, &r_blur) == 1);
+    assert(afc_compute_roi_sharpness(img_flat,  W, W, H, 5000, 5000, 2000, 2000, 1000000ULL, &r_flat) == 1);
+
+    assert(r_sharp.valid == 1 && r_sharp.hf_lf_milli > 150u);
+    assert(r_dark.valid == 1);
+    /* Exposure invariance: 40% brightness drop keeps HF/LF within +/-10%! */
+    assert(r_dark.hf_lf_milli * 100u >= r_sharp.hf_lf_milli * 90u &&
+           r_dark.hf_lf_milli * 100u <= r_sharp.hf_lf_milli * 110u);
+    /* Optical defocus crushes HF/LF by >45%! */
+    assert(r_blur.valid == 1 && r_blur.hf_lf_milli * 100u < r_sharp.hf_lf_milli * 55u);
+    /* Flat blank wall rejected cleanly */
+    assert(r_flat.valid == 0);
+    printf("  [PASS] roi_sharpness_invariance_and_blur (sharp=%u dark=%u blur=%u)\n",
+           r_sharp.hf_lf_milli, r_dark.hf_lf_milli, r_blur.hf_lf_milli);
+}
+
 static void test_plan_a_cooperation(void) {
     struct AfcPhaseState st;
     memset(&st, 0, sizeof(st));
     st.locked_fv = 1000;
     /* In Steady mode (2), post_lock_ms is 360ms when static, 170ms when 3D tracking is actively moving */
-    afc_phase_on_pdaf(&st, 2, 1000000ULL, 100, 2, 40, 0, 0, 2.5f, 0, 1, 980, 600, 0, 3290, 0);
+    afc_phase_on_pdaf(&st, 2, 1000000ULL, 100, 2, 40, 0, 0, 2.5f, 0, 1, 980, 600, 0, 3290, 0, NULL);
     assert(afc_phase_filter_ready(&st, 2, 1, 1000000ULL, 220, 0) == 0); /* static -> held */
     assert(afc_phase_filter_ready(&st, 2, 1, 1000000ULL, 220, 1) == 1); /* 3D moving -> responsive! */
-    /* Flat lateral pan at constant distance (sharp FV=980, fdelta=1.0 < 1.85) keeps deadband intact! */
-    afc_phase_on_pdaf(&st, 2, 1030000ULL, 30, 2, 40, 0, 0, 1.0f, 1, 1, 980, 600, 0, 3290, 1);
+    /* Flat lateral pan at constant distance (sharp FV=980, fdelta=1.0 < 1.60) keeps deadband intact! */
+    afc_phase_on_pdaf(&st, 2, 1030000ULL, 30, 2, 40, 0, 0, 1.0f, 1, 1, 980, 600, 0, 3290, 1, NULL);
     assert(afc_phase_filter_score(&st, 2, 1, 4, 1030000ULL, 220, 1) == 0);
     assert(afc_phase_filter_score(&st, 2, 0, 4, 1030000ULL, 220, 1) == 0);
     /* Low-info protection still active when FV is sharp */
-    afc_phase_on_pdaf(&st, 2, 1050000ULL, 100, 1, 8, 0, 0, 2.5f, 0, 1, 980, 600, 0, 3290, 1);
+    afc_phase_on_pdaf(&st, 2, 1050000ULL, 100, 1, 8, 0, 0, 2.5f, 0, 1, 980, 600, 0, 3290, 1, NULL);
     assert(afc_phase_filter_score(&st, 2, 1, 4, 1050000ULL, 220, 1) == 0);
-    /* If FV drops > 22% (subject moved blurry), even low-info PDAF passes unblocked! */
-    afc_phase_on_pdaf(&st, 2, 1070000ULL, 100, 1, 8, 0, 0, 2.5f, 0, 1, 720, 600, 0, 3290, 1);
-    assert(afc_phase_filter_score(&st, 2, 1, 4, 1070000ULL, 220, 1) == 4);
+    /* If FV drops > 22% (subject moved blurry) and PDAF is low-info (cannot rescue), CDAF unmutes for fallback! */
+    afc_phase_on_pdaf(&st, 2, 1070000ULL, 100, 1, 8, 0, 0, 2.5f, 0, 1, 720, 600, 0, 3290, 1, NULL);
+    assert(afc_phase_filter_score(&st, 2, 0, 4, 1070000ULL, 220, 1) == 5);
     printf("  [PASS] plan_a_cooperation\n");
+}
+
+/* Rev 15: Render scene with global horizontal camera pan offset (bg_pan_x) to test whip panning! */
+static void render_pan_scene(struct X2dTrackFrame *f, uint64_t ts_us,
+                             float obj_x, float obj_y, int bg_pan_x, int noise_amp) {
+    f->timestamp_us = ts_us;
+    f->src_w = 640;
+    f->src_h = 480;
+    for (int y = 0; y < X2D_TRK_H; ++y) {
+        for (int x = 0; x < X2D_TRK_W; ++x) {
+            int wx = x - bg_pan_x;
+            int bg_y = 95 + (int)(26.0f * sinf(wx * 0.14f) * cosf(y * 0.11f)) +
+                       (((wx & 15) < 4) ? 20 : -10);
+            int n = noise_amp ? ((int)(xorshift32() % (unsigned)(2 * noise_amp + 1)) - noise_amp) : 0;
+            f->y[y * X2D_TRK_W + x]  = clamp_u8(bg_y + n);
+            f->cb[y * X2D_TRK_W + x] = 108;
+            f->cr[y * X2D_TRK_W + x] = 110;
+        }
+    }
+    int hw = 10, hh = 9;
+    int icx = (int)(obj_x + 0.5f), icy = (int)(obj_y + 0.5f);
+    for (int dy = -hh; dy <= hh; ++dy) {
+        int py = icy + dy;
+        if (py < 0 || py >= X2D_TRK_H) continue;
+        for (int dx = -hw; dx <= hw; ++dx) {
+            int px = icx + dx;
+            if (px < 0 || px >= X2D_TRK_W) continue;
+            int pat = ((dx >= -2 && dx <= 2) ? 55 : 0) + ((dy < 0) ? 28 : -18) + (((dx + dy) & 4) ? 24 : -14);
+            f->y[py * X2D_TRK_W + px]  = clamp_u8(140 + pat);
+            f->cb[py * X2D_TRK_W + px] = 92;
+            f->cr[py * X2D_TRK_W + px] = 196;
+        }
+    }
+}
+
+static void test_whip_horizontal_pan_and_60hz_lead(void) {
+    struct X2dTracker trk;
+    struct X2dTrackFrame f;
+    float x = 50.0f, y = 60.0f;
+    int bg_pan = 0;
+    render_pan_scene(&f, 1000000ULL, x, y, bg_pan, 2);
+    assert(afc_tracker_init(&trk, &f, (int32_t)(x * 10000 / 160), (int32_t)(y * 10000 / 120), 1250, 1500) == 1);
+
+    /* Sudden horizontal whip pan: +18 px in 1 single frame (from zero initial velocity!) */
+    x += 18.0f;
+    bg_pan += 18;
+    render_pan_scene(&f, 1016667ULL, x, y, bg_pan, 2);
+    struct X2dTrackResult r = afc_tracker_update(&trk, &f);
+    assert(r.state == X2D_TRK_LOCKED);
+    assert(r.pan_dx >= 14 && r.pan_dx <= 22);
+    assert(fabsf(r.raw_x - x) < 2.5f);
+
+    /* Continue fast 60Hz pan (+4 px per 16.67ms frame = +8 px per 33ms):
+     * verify locked tracking AND bounded predictive ROI lead pushes norm_x slightly ahead of raw_x! */
+    int saw_lead = 0;
+    for (int i = 2; i <= 14; ++i) {
+        x += 4.0f;
+        bg_pan += 4;
+        render_pan_scene(&f, 1000000ULL + (uint64_t)i * 16667ULL, x, y, bg_pan, 2);
+        r = afc_tracker_update(&trk, &f);
+        assert(r.state == X2D_TRK_LOCKED);
+        assert(fabsf(r.raw_x - x) < 3.0f);
+        float out_x_px = (float)r.norm_x * ((float)X2D_TRK_W / 10000.0f);
+        if (i >= 5 && out_x_px > r.raw_x + 1.0f) saw_lead = 1;
+    }
+    assert(saw_lead == 1);
+    printf("  [PASS] whip_horizontal_pan_and_60hz_lead (instant +18px pan + 60Hz predictive ROI lead)\n");
 }
 
 int main(void) {
@@ -297,7 +419,9 @@ int main(void) {
     test_monochrome_and_exposure_shift();
     test_occlusion_hold_and_reacquire();
     test_lowlight_clutter_stability();
+    test_roi_sharpness_invariance_and_blur();
     test_plan_a_cooperation();
+    test_whip_horizontal_pan_and_60hz_lead();
     printf("ALL_AFC_3D_TRACKING_HOST_TESTS_PASS\n");
     return 0;
 }

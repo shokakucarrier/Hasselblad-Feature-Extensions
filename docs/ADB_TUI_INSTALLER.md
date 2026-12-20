@@ -5,7 +5,7 @@
 1. **[scripts/build_x2d_payload.py](../scripts/build_x2d_payload.py)**：运行 11 项主机 C/C++ 回归测试，使用 Android NDK LLVM 交叉编译并 ELF 校验全部 12 个机内 AArch64 扩展产物，输出到 `outputs/deploy/`（附带可移植 `deploy_manifest.json` 与 UI SVG 图标）。
 2. **[scripts/x2d_adb_tui.py](../scripts/x2d_adb_tui.py)**（根目录快捷入口 `install_adb_tui.sh` / `install_adb_tui.bat`）：零第三方 Python 依赖的跨平台 TUI/CLI 工具：
    - **无需 Phocus**：经 USB Vendor Interface 3 自动开启机内 USB ADB（Linux/macOS 通过 `ctypes` 调用 `libusb-1.0`；Windows 直接调用系统内置 `setupapi.dll` + `kernel32.dll` + `winusb.dll`，自动回退 `libusb-1.0.dll`）。
-   - **混合高速通道**：利用 `adb push` 高速推送大体积产物至 `/data/local/tmp`，并通过 USB Interface 3 特权通道（自动回退至 root ADB）执行原子替换、SELinux 标签修复、`/system` 只读重挂、`ui-ready` 验证与 Rev 10 深度遥测读取。
+   - **混合高速通道**：利用 `adb push` 高速推送大体积产物至 `/data/local/tmp`，并通过 USB Interface 3 特权通道（自动回退至 root ADB）执行原子替换、SELinux 标签修复、`/system` 只读重挂、`ui-ready` 验证与 Rev 16 深度遥测读取。
    - **完整复刻机内配置**：根据实机 `/system/lib64/libx2d_*.so` 自动生成准确顺序的 `camera-service.rc`（含 `libx2d_afc_track.so` 与 `X2D_AFC_TRACKING 1`），自动配置 `camera-gui.rc`（`libx2d_native_menu.so` + `X2D_NATIVE_UI_FEATURES 255`）、`camera-storage.rc`（若存在 `libx2d_quarter_native.so`）、`/system/etc/x2d-feature-mask` 及驱动模式 SVG 图标，兼容**全新原厂 4.2.0 机器首次安装**与**旧版扩展直接升级**。
 
 ---
@@ -62,8 +62,8 @@ python3 scripts/build_x2d_payload.py --sysroot /path/to/sysroot_420
 | 产物 | 机内安装路径 | 功能 |
 | --- | --- | --- |
 | `libx2d_native_menu.so` | `/system/lib64/libx2d_native_menu.so` | 原生 Qt/QML 菜单扩展（连续对焦响应、3D 追踪、人脸/人眼、MultiShot、堆栈、显示超时等） |
-| `libx2d_afc_phase.so` | `/system/lib64/libx2d_afc_phase.so` | **Rev 10** PDAF 主导 AF-C 引擎（独立 `+6`/`+12` 触发、热态 1 帧追踪、速度前馈、3D 感知 FV 评分、`CMD_ABS` 防漂移） |
-| `libx2d_afc_track.so` | `/system/lib64/libx2d_afc_track.so` | 类尼康 3D-Tracking 实时目标追踪后端（NV12 + YCbCr 颜色融合） |
+| `libx2d_afc_phase.so` | `/system/lib64/libx2d_afc_phase.so` | **Rev 16** 连续伺服 PDAF 主导 AF-C 引擎（飞行中实时改道、60Hz 滑动窗口 Z 轴预测追焦 + Lock-On 遮挡滑行、超界快跳、零移动被动锐度门控、EV 中性取景快门下限、动态模糊软降权） |
+| `libx2d_afc_track.so` | `/system/lib64/libx2d_afc_track.so` | 类尼康 3D-Tracking 全速 60Hz 实时目标追踪后端（NV12 + YCbCr 颜色融合 + 全局摇拍预对齐 + 预测 ROI 提前量 + 1944×1248 被动锐度计算） |
 | `libx2d_afc_settle.so` | `/system/lib64/libx2d_afc_settle.so` | AF-C 33 ms 沉降控制 |
 | `libx2d_af_base0.so` | `/system/lib64/libx2d_af_base0.so` | AF 速度倍率优化（1.6x / 2.0x / 2.8x，AF-C 2.4x）与探针基座 |
 | `libx2d_af_probe.so` | `/system/lib64/libx2d_af_probe.so` | 快门桥接与显影路由 |
@@ -87,7 +87,7 @@ python3 scripts/build_x2d_payload.py --sysroot /path/to/sysroot_420
    - `连续对焦响应`：快速 (`0`) / 中等 (`1`) / 稳健 (`2`) -> `/blackbox/x2d-afc-response.txt`
    - `3D 追踪对焦`：关闭 (`0`) / 开启 (`1`) -> `/blackbox/x2d-afc-tracking.txt`
    - `取景超时`：永不 (`0`) / `10` / `20` / `30` / `60` / `120` / `300` 秒 -> `/blackbox/x2d-liveview-timeout.txt`
-4. **相机健康诊断与垃圾清理**：检查 `/system` 只读挂载、5/5 原厂核心守护、SELinux 标签、AF-C Rev 10 遥测（`gateRevision`、`pdafIndepTriggers`、`pdafFeedforwardApplied`、`pdafDirectPromotions`、`pdafScanCmdSanitized`）与 3D 追踪遥测（`sessions`、`framesOk`、`mapFail`、`maxUs`），并可安全清理 `/data/local/tmp` 与旧 `odindb-send` 转储残留（绝不触碰 `/mnt/media_rw/ssd/DCIM`）。
+4. **相机健康诊断与垃圾清理**：检查 `/system` 只读挂载、5/5 原厂核心守护、SELinux 标签、AF-C Rev 16 遥测（`gateRevision`、`pdafInflightRetargets`、`zPursuitTriggers`、`zLeadApplied`、`pdafOorFastJumps`、`pdafDirectPromotions`、`pdafFvPasses/Rejects`、`pdafTrust`、`lvShutterUs`、`lvAeBoosted`）与 3D 追踪遥测（`sessions`、`framesOk`、`framesDrop`、`panEvents`、`scoreMilli`、`lastUs`、`mapFail`），并可安全清理 `/data/local/tmp` 与旧 `odindb-send` 转储残留（绝不触碰 `/mnt/media_rw/ssd/DCIM`）。
 5. **安全卸载扩展 / 恢复原厂**：移除所有 `libx2d_*.so`、`/system/bin/x2d-*`、`/system/etc/x2d-*` 与配套 `.rc`，并还原 `camera-service.rc`、`camera-gui.rc`、`camera-storage.rc`。
 6. **查看帮助与环境信息**。
 

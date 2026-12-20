@@ -28,6 +28,7 @@
 
 #include "afc_track_config.h"
 #include "afc_tracker_core.h"
+#include "afc_roi_sharpness.h"
 
 typedef uintptr_t U;
 
@@ -145,10 +146,17 @@ static int (*fn_mem_sync)(void *, int);
 /* Shared runtime state */
 static int g_config_enabled = X2D_AFC_TRACK_DEFAULT;
 static int g_track_active = 0;        /* 1 while AF-C 3D-Tracking session is active */
+static int g_afc_session_active = 0;  /* 1 during ANY AF-C half-press session (for passive ROI sharpness) */
 static int g_exposing = 0;            /* 1 while shutter full-press exposure is in flight */
 static uint32_t g_session_gen = 0;    /* Increments on every session start/stop */
 static uint64_t g_last_move_us = 0;   /* Exported to libx2d_afc_phase.so */
 static int g_face_active = 0;         /* Exported to libx2d_afc_phase.so for Face/Eye AF precision */
+
+/* Active AF ROI (0..10000) & lock-free seqlock passive ROI sharpness snapshot */
+static int32_t g_cur_roi_nx = 5000, g_cur_roi_ny = 5000, g_cur_roi_nw = 1000, g_cur_roi_nh = 1000;
+static uint32_t g_sharp_seq = 0;
+static struct X2dRoiSharpness g_roi_sharp;
+static uint64_t g_last_sharp_us = 0;
 
 /* Qt-main-thread session bookkeeping */
 static pthread_mutex_t g_session_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -173,6 +181,10 @@ static void *g_ml_stream = NULL;
 static uint64_t g_ml_last_us = 0;
 static void *g_lv_stream = NULL;
 static uint64_t g_last_grab_us = 0;
+static uint8_t g_motion_grid[X2D_MOTION_GRID_N];
+static int g_motion_grid_valid = 0;
+static int32_t g_motion_grid_w = 0;
+static int32_t g_motion_grid_h = 0;
 
 /* Dedicated tracker state (owned exclusively by worker thread) */
 static struct X2dTracker g_tracker;
@@ -187,6 +199,7 @@ static uint32_t g_tel_face_defers = 0;
 static uint32_t g_tel_frames_ok = 0;
 static uint32_t g_tel_frames_drop = 0;
 static uint32_t g_tel_updates_sent = 0;
+static uint32_t g_tel_pan_events = 0;
 static uint32_t g_tel_map_fail = 0;
 static uint32_t g_tel_last_us = 0;
 static uint32_t g_tel_max_us = 0;
@@ -213,6 +226,56 @@ uint64_t x2d_afc_track_last_move_us(void) {
 __attribute__((visibility("default")))
 int x2d_afc_track_face_active(void) {
     return __atomic_load_n(&g_face_active, __ATOMIC_ACQUIRE);
+}
+
+__attribute__((visibility("default")))
+int x2d_afc_track_session_active(void) {
+    return __atomic_load_n(&g_afc_session_active, __ATOMIC_ACQUIRE);
+}
+
+static inline void publish_roi_sharpness(const struct X2dRoiSharpness *s) {
+    uint32_t seq = __atomic_load_n(&g_sharp_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sharp_seq, seq + 1u, __ATOMIC_RELEASE);
+    g_roi_sharp = *s;
+    __atomic_store_n(&g_sharp_seq, seq + 2u, __ATOMIC_RELEASE);
+}
+
+static inline void compute_and_publish_sharpness(const uint8_t *y_plane, int y_stride,
+                                                 int w, int h, uint64_t ts) {
+    struct X2dRoiSharpness sh;
+    if (!afc_compute_roi_sharpness(y_plane, y_stride, w, h,
+                                   __atomic_load_n(&g_cur_roi_nx, __ATOMIC_RELAXED),
+                                   __atomic_load_n(&g_cur_roi_ny, __ATOMIC_RELAXED),
+                                   __atomic_load_n(&g_cur_roi_nw, __ATOMIC_RELAXED),
+                                   __atomic_load_n(&g_cur_roi_nh, __ATOMIC_RELAXED),
+                                   ts, &sh)) {
+        return;
+    }
+    if (w != g_motion_grid_w || h != g_motion_grid_h) {
+        g_motion_grid_valid = 0;
+        g_motion_grid_w = w;
+        g_motion_grid_h = h;
+    }
+    sh.frame_motion_milli = afc_compute_frame_motion_milli(
+        y_plane, y_stride, w, h, g_motion_grid, &g_motion_grid_valid);
+    publish_roi_sharpness(&sh);
+    __atomic_store_n(&g_last_sharp_us, ts, __ATOMIC_RELAXED);
+}
+
+__attribute__((visibility("default")))
+int x2d_afc_track_get_sharpness(struct X2dRoiSharpness *out) {
+    if (!out) return 0;
+    for (int tries = 0; tries < 4; ++tries) {
+        uint32_t s1 = __atomic_load_n(&g_sharp_seq, __ATOMIC_ACQUIRE);
+        if (s1 == 0u || (s1 & 1u) != 0u) continue;
+        struct X2dRoiSharpness snap = g_roi_sharp;
+        uint32_t s2 = __atomic_load_n(&g_sharp_seq, __ATOMIC_ACQUIRE);
+        if (s1 == s2) {
+            *out = snap;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static int cam_focus_mode(void *cam) {
@@ -262,11 +325,30 @@ static void session_begin_on_main(void *fsm) {
     if (!cam) return;
     if (cam_focus_mode(cam) != 2) {
         __atomic_store_n(&g_face_active, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_afc_session_active, 0, __ATOMIC_RELEASE);
         return; /* AF-C ONLY */
     }
 
     int face_owns = cam_face_owns_roi(cam);
     __atomic_store_n(&g_face_active, face_owns ? 1 : 0, __ATOMIC_RELEASE);
+
+    /* Always capture active AF ROI & enable zero-motion passive ROI sharpness during AF-C */
+    unsigned int init_pt = cam_focus_point(cam);
+    unsigned int init_sz = cam_focus_size(cam);
+    int32_t inx = (int32_t)(init_pt & 0xffffu);
+    int32_t iny = (int32_t)((init_pt >> 16) & 0xffffu);
+    int32_t inw = (int32_t)(init_sz & 0xffffu);
+    int32_t inh = (int32_t)((init_sz >> 16) & 0xffffu);
+    if (inx > 10000) inx = 5000;
+    if (iny > 10000) iny = 5000;
+    if (inw < 200 || inw > 5000) inw = 1000;
+    if (inh < 200 || inh > 5000) inh = 1000;
+    __atomic_store_n(&g_cur_roi_nx, inx, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_cur_roi_ny, iny, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_cur_roi_nw, inw, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_cur_roi_nh, inh, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_afc_session_active, 1, __ATOMIC_RELEASE);
+
     if (!__atomic_load_n(&g_config_enabled, __ATOMIC_ACQUIRE)) return;
 
     if (face_owns) {
@@ -276,16 +358,8 @@ static void session_begin_on_main(void *fsm) {
 
     pthread_mutex_lock(&g_session_mtx);
     if (!__atomic_load_n(&g_track_active, __ATOMIC_ACQUIRE)) {
-        unsigned int pt = cam_focus_point(cam);
-        unsigned int sz = cam_focus_size(cam);
-        int32_t nx = (int32_t)(pt & 0xffffu);
-        int32_t ny = (int32_t)((pt >> 16) & 0xffffu);
-        int32_t nw = (int32_t)(sz & 0xffffu);
-        int32_t nh = (int32_t)((sz >> 16) & 0xffffu);
-        if (nx > 10000) nx = 5000;
-        if (ny > 10000) ny = 5000;
-        if (nw < 200 || nw > 5000) nw = 1000;
-        if (nh < 200 || nh > 5000) nh = 1000;
+        unsigned int pt = init_pt;
+        int32_t nx = inx, ny = iny, nw = inw, nh = inh;
 
         g_active_cam = cam;
         g_saved_initial_point = pt;
@@ -313,6 +387,8 @@ static void session_end_and_restore_on_main(void *fsm) {
     uint32_t restore_pt = 0;
     int do_restore = 0;
     __atomic_store_n(&g_face_active, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_afc_session_active, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_motion_grid_valid, 0, __ATOMIC_RELEASE);
 
     pthread_mutex_lock(&g_session_mtx);
     if (__atomic_load_n(&g_track_active, __ATOMIC_ACQUIRE)) {
@@ -442,12 +518,14 @@ static uint8_t hook_cam_event(void *cam, void *ev) {
             int32_t ny = (int32_t)((pt >> 16) & 0xffffu);
             int32_t dx = nx - g_last_pushed_nx; if (dx < 0) dx = -dx;
             int32_t dy = ny - g_last_pushed_ny; if (dy < 0) dy = -dy;
-            if (dx >= 150 || dy >= 150) {
+            if (dx >= 90 || dy >= 90) {
                 __atomic_store_n(&g_last_move_us, now_us(), __ATOMIC_RELEASE);
                 g_last_pushed_nx = nx;
                 g_last_pushed_ny = ny;
             }
             fn_set_focus_point(cam, pt);
+            __atomic_store_n(&g_cur_roi_nx, nx, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_cur_roi_ny, ny, __ATOMIC_RELAXED);
             __atomic_add_fetch(&g_tel_updates_sent, 1, __ATOMIC_RELAXED);
             __atomic_store_n(&g_tel_out_x, nx, __ATOMIC_RELAXED);
             __atomic_store_n(&g_tel_out_y, ny, __ATOMIC_RELAXED);
@@ -491,8 +569,10 @@ static int hook_dcam_dequeue(void *cam_handle, void *stream_handle, void **out_f
     int rc = orig_dcam_dequeue(cam_handle, stream_handle, out_frame);
     if (rc != 0 || !out_frame || !*out_frame) return rc;
 
-    /* Ultra-fast idle path: 2 atomic loads (~2 ns) */
-    if (!__atomic_load_n(&g_track_active, __ATOMIC_ACQUIRE)) return rc;
+    /* Ultra-fast idle path: 3 atomic loads (~3 ns) */
+    int trk_active = __atomic_load_n(&g_track_active, __ATOMIC_ACQUIRE);
+    int afc_active = __atomic_load_n(&g_afc_session_active, __ATOMIC_ACQUIRE);
+    if (!trk_active && !afc_active) return rc;
     if (__atomic_load_n(&g_exposing, __ATOMIC_ACQUIRE)) return rc;
 
     const uint8_t *fb = (const uint8_t *)(*out_frame);
@@ -515,6 +595,26 @@ static int hook_dcam_dequeue(void *cam_handle, void *stream_handle, void **out_f
 
     uint64_t ts = now_us();
 
+    /* Passive ROI sharpness path when 3D-Tracking is inactive (e.g., 3D-Tracking OFF):
+     * compute <0.12 ms native-res sharpness directly on high-res liveview without waking worker. */
+    if (!trk_active) {
+        if (__atomic_load_n(&g_face_active, __ATOMIC_ACQUIRE)) return rc;
+        if (w < 1000) {
+            uint64_t last_s = __atomic_load_n(&g_last_sharp_us, __ATOMIC_RELAXED);
+            if (last_s != 0 && ts >= last_s && (ts - last_s) < 90000ULL) return rc;
+        }
+        uint64_t last_s = __atomic_load_n(&g_last_sharp_us, __ATOMIC_RELAXED);
+        if (last_s != 0 && ts >= last_s && (ts - last_s) < 11000ULL) return rc;
+        void *va = NULL;
+        if (!fn_mem_map || !fn_mem_sync ||
+            fn_mem_map(mem_handle, &va) != 0 || !va ||
+            fn_mem_sync(mem_handle, 1) != 0) {
+            return rc;
+        }
+        compute_and_publish_sharpness((const uint8_t *)va + y_offset, y_stride, w, h, ts);
+        return rc;
+    }
+
     /* Stream deduplication: prefer 640x480 liveview_ml; fallback to main liveview NV12 */
     if (w <= 800) {
         __atomic_store_n(&g_ml_stream, stream_handle, __ATOMIC_RELAXED);
@@ -522,7 +622,19 @@ static int hook_dcam_dequeue(void *cam_handle, void *stream_handle, void **out_f
     } else {
         uint64_t ml_ts = __atomic_load_n(&g_ml_last_us, __ATOMIC_RELAXED);
         if (ml_ts != 0 && ts >= ml_ts && (ts - ml_ts) < 120000ULL) {
-            return rc; /* liveview_ml is active; skip larger stream */
+            /* Even when 3D-Tracking uses 640x480 ml stream, grab <0.12ms high-res ROI sharpness here! */
+            if (!__atomic_load_n(&g_face_active, __ATOMIC_ACQUIRE)) {
+                uint64_t last_s = __atomic_load_n(&g_last_sharp_us, __ATOMIC_RELAXED);
+                if (last_s == 0 || ts < last_s || (ts - last_s) >= 12000ULL) {
+                    void *va_hi = NULL;
+                    if (fn_mem_map && fn_mem_sync &&
+                        fn_mem_map(mem_handle, &va_hi) == 0 && va_hi &&
+                        fn_mem_sync(mem_handle, 1) == 0) {
+                        compute_and_publish_sharpness((const uint8_t *)va_hi + y_offset, y_stride, w, h, ts);
+                    }
+                }
+            }
+            return rc; /* liveview_ml is active; skip larger stream for 3D-Tracking */
         }
         void *lv = __atomic_load_n(&g_lv_stream, __ATOMIC_RELAXED);
         if (lv && lv != stream_handle) {
@@ -534,9 +646,9 @@ static int hook_dcam_dequeue(void *cam_handle, void *stream_handle, void **out_f
         __atomic_store_n(&g_lv_stream, stream_handle, __ATOMIC_RELAXED);
     }
 
-    /* Rate-limit frame grabs to <= ~45 fps (min 20ms interval) */
+    /* Rev 15: Full native 60fps grab floor (min 11ms interval; was 20ms which halved 60fps->30fps!) */
     uint64_t last_g = __atomic_load_n(&g_last_grab_us, __ATOMIC_RELAXED);
-    if (last_g != 0 && ts >= last_g && (ts - last_g) < 20000ULL) return rc;
+    if (last_g != 0 && ts >= last_g && (ts - last_g) < 11000ULL) return rc;
 
     /* Non-blocking try-acquire of single handoff slot; if worker busy, drop frame immediately */
     if (__atomic_exchange_n(&g_slot_busy, 1, __ATOMIC_ACQUIRE) != 0) {
@@ -554,6 +666,13 @@ static int hook_dcam_dequeue(void *cam_handle, void *stream_handle, void **out_f
     }
 
     const uint8_t *base_va = (const uint8_t *)va;
+    /* Compute zero-motion passive ROI sharpness on native Y-plane before downsampling */
+    if (!__atomic_load_n(&g_face_active, __ATOMIC_ACQUIRE)) {
+        uint64_t last_s = __atomic_load_n(&g_last_sharp_us, __ATOMIC_RELAXED);
+        if (w >= 1000 || last_s == 0 || ts < last_s || (ts - last_s) >= 90000ULL) {
+            compute_and_publish_sharpness(base_va + y_offset, y_stride, w, h, ts);
+        }
+    }
     int ok = afc_downsample_nv12(base_va + y_offset, y_stride,
                                  base_va + uv_offset, uv_stride,
                                  w, h, &g_slot_frame);
@@ -623,6 +742,9 @@ static void *tracker_worker_thread(void *unused) {
                 __atomic_store_n(&g_tel_state, r.state, __ATOMIC_RELAXED);
                 __atomic_store_n(&g_tel_score_milli, (int32_t)(r.score * 1000.0f), __ATOMIC_RELAXED);
                 __atomic_store_n(&g_tel_psr_centi, (int32_t)(r.psr * 100.0f), __ATOMIC_RELAXED);
+                if (r.pan_dx != 0 || r.pan_dy != 0) {
+                    __atomic_add_fetch(&g_tel_pan_events, 1, __ATOMIC_RELAXED);
+                }
                 if (r.moved) {
                     post_tracked_point(r.norm_x, r.norm_y, fgen);
                 }
@@ -679,13 +801,18 @@ static int find_modules_cb(struct dl_phdr_info *info, size_t size, void *data) {
 }
 
 static void publish_telemetry(int rc, int enabled) {
-    char text[512];
+    char text[640];
+    struct X2dRoiSharpness sh;
+    memset(&sh, 0, sizeof(sh));
+    x2d_afc_track_get_sharpness(&sh);
     int len = snprintf(text, sizeof(text),
         "{\"protocol\":1,\"ready\":%s,\"reason\":%d,\"pid\":%d,\"enabled\":%d,"
         "\"active\":%d,\"state\":%d,\"sessions\":%u,\"afcEntries\":%u,\"resets\":%u,\"faceDefers\":%u,"
         "\"framesOk\":%u,\"framesDrop\":%u,\"mapFail\":%u,\"updatesSent\":%u,"
         "\"srcW\":%d,\"srcH\":%d,\"lastUs\":%u,\"maxUs\":%u,"
-        "\"scoreMilli\":%d,\"psrCenti\":%d,\"outX\":%d,\"outY\":%d}\n",
+        "\"scoreMilli\":%d,\"psrCenti\":%d,\"outX\":%d,\"outY\":%d,"
+        "\"roiHfLf\":%u,\"roiSml\":%u,\"roiLuma\":%u,\"roiValid\":%d,\"roiHiRes\":%d,"
+        "\"roiAniso\":%u,\"roiMotion\":%u,\"panEvents\":%u}\n",
         rc == 0 ? "true" : "false", rc, getpid(), enabled,
         __atomic_load_n(&g_track_active, __ATOMIC_RELAXED),
         __atomic_load_n(&g_tel_state, __ATOMIC_RELAXED),
@@ -704,7 +831,10 @@ static void publish_telemetry(int rc, int enabled) {
         __atomic_load_n(&g_tel_score_milli, __ATOMIC_RELAXED),
         __atomic_load_n(&g_tel_psr_centi, __ATOMIC_RELAXED),
         __atomic_load_n(&g_tel_out_x, __ATOMIC_RELAXED),
-        __atomic_load_n(&g_tel_out_y, __ATOMIC_RELAXED));
+        __atomic_load_n(&g_tel_out_y, __ATOMIC_RELAXED),
+        sh.hf_lf_milli, sh.norm_sml_milli, sh.mean_luma, sh.valid, sh.high_res,
+        sh.anisotropy_milli, sh.frame_motion_milli,
+        __atomic_load_n(&g_tel_pan_events, __ATOMIC_RELAXED));
     if (len <= 0 || (size_t)len >= sizeof(text)) return;
     int fd = open("/tmp/x2d-afc-track.next", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
     if (fd >= 0) {
@@ -848,7 +978,8 @@ static void *startup_thread(void *unused) {
                        __atomic_load_n(&g_tel_frames_ok, __ATOMIC_RELAXED) +
                        __atomic_load_n(&g_tel_updates_sent, __ATOMIC_RELAXED) +
                        __atomic_load_n(&g_tel_face_defers, __ATOMIC_RELAXED) +
-                       __atomic_load_n(&g_tel_map_fail, __ATOMIC_RELAXED);
+                       __atomic_load_n(&g_tel_map_fail, __ATOMIC_RELAXED) +
+                       (__atomic_load_n(&g_sharp_seq, __ATOMIC_RELAXED) >> 1);
         if (latest != last_enabled || sig != last_sig) {
             publish_telemetry(0, latest);
             last_enabled = latest;

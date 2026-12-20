@@ -1190,14 +1190,19 @@ def op_diagnose(adb: AdbClient, auto_clean: bool = False) -> bool:
                     if key == "track":
                         extra = (
                             f" enabled={j.get('enabled')} sessions={j.get('sessions')}"
-                            f" frames={j.get('framesOk')} mapFail={j.get('mapFail')} maxUs={j.get('maxUs')}"
+                            f" frames={j.get('framesOk')} drops={j.get('framesDrop', 0)}"
+                            f" pan={j.get('panEvents', 0)} score={j.get('scoreMilli', 0)}"
+                            f" lastUs={j.get('lastUs', 0)} mapFail={j.get('mapFail')}"
                         )
                     elif key == "phase":
                         extra = (
                             f" rev={j.get('gateRevision')} mode={j.get('mode')}"
-                            f" pdafIndep={j.get('pdafActiveIndep')} indepTrig={j.get('pdafIndepTriggers', 0)}"
-                            f" ff={j.get('pdafFeedforwardApplied', 0)} promo={j.get('pdafDirectPromotions', 0)}"
-                            f" san={j.get('pdafScanCmdSanitized', 0)} dbSup={j.get('suppressedDeadband', 0)}"
+                            f" inFlight={j.get('pdafInflightRetargets', 0)}"
+                            f" zPursuit={j.get('zPursuitTriggers', 0)} zLead={j.get('zLeadApplied', 0)}"
+                            f" oor={j.get('pdafOorFastJumps', 0)} promo={j.get('pdafDirectPromotions', 0)}"
+                            f" fv={j.get('pdafFvPasses', 0)}/{j.get('pdafFvRejects', 0)}"
+                            f" trust={j.get('pdafTrust', 0)} lvShu={j.get('lvShutterUs', 0)}us"
+                            f" aeBoost={j.get('lvAeBoosted', 0)}"
                         )
                     print(f"  模块[{label}]: {st}{extra}")
                 except ValueError:
