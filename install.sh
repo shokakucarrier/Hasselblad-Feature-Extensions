@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Hasselblad X2D 100C (Firmware 4.2.0) One-Click ADB Installer (Linux / macOS / WSL2)
 # Usage:
-#   ./install.sh                  # One-click full install (4.2.0 check + stock baseline check + confirm)
+#   ./install.sh                  # Launch interactive TUI (default: install, dry-run, diagnose, settings, uninstall)
+#   ./install.sh --install        # One-click full install (4.2.0 check + stock baseline check + confirm)
 #   ./install.sh --dry-run        # Read-only dry-run against connected camera (zero writes)
 #   ./install.sh --simulate-stock # Offline dry-run simulating a pure stock 4.2.0 camera
-#   ./install.sh --tui            # Launch interactive TUI (diagnostics, quick settings, uninstall)
 #   ./install.sh --diagnose       # Read-only health diagnostics
-#   ./install.sh --uninstall      # Safely uninstall extensions & restore stock init configs
+#   ./install.sh --uninstall      # Safely uninstall extensions & restore 100% stock 4.2.0 (supports --dry-run)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -130,26 +130,16 @@ if [ "$NEED_ADB" -eq 1 ]; then
     fi
 fi
 
-# 3. Default to one-click --install when called with no arguments; support --tui for interactive menu
+# 3. Default to interactive TUI when called with no mode flag; pass through all CLI flags
 PASS_ARGS=()
-HAS_MODE=0
 for arg in "$@"; do
     case "$arg" in
         --tui)
-            HAS_MODE=1
-            ;;
-        --install|--dry-run|--simulate-stock|--diagnose|--cleanup|--uninstall|--enable-adb|--self-test|-h|--help|--set-afc-response|--set-3d-tracking|--set-liveview-timeout)
-            HAS_MODE=1
-            PASS_ARGS+=("$arg")
             ;;
         *)
             PASS_ARGS+=("$arg")
             ;;
     esac
 done
-
-if [ "$HAS_MODE" -eq 0 ]; then
-    PASS_ARGS=(--install ${PASS_ARGS[@]+"${PASS_ARGS[@]}"})
-fi
 
 exec "$PYTHON_BIN" "$TUI_SCRIPT" ${ADB_ARGS[@]+"${ADB_ARGS[@]}"} ${PASS_ARGS[@]+"${PASS_ARGS[@]}"}

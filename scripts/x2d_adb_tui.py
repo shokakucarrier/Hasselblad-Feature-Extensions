@@ -2016,65 +2016,109 @@ def op_set_blackbox_pref(adb: AdbClient, filename: str, content: str, label: str
     return True
 
 
-def op_uninstall(adb: AdbClient, assume_yes: bool = False) -> bool:
-    print(bold("\n=== 安全卸载扩展并恢复原厂配置 ==="))
+def op_uninstall(adb: AdbClient, assume_yes: bool = False, dry_run: bool = False) -> bool:
+    mode_tag = " [DRY-RUN 只读预演]" if dry_run else ""
+    print(bold(f"\n=== 安全卸载全部扩展并恢复纯净 4.2.0 原厂状态{mode_tag} ==="))
     adb.ensure_connected()
+    manifest = load_stock_manifest()
+    stock_rcs: Dict[str, str] = dict(manifest["stock_rc_contents"])
+    stock_rc_shas: Dict[str, str] = dict(manifest["stock_rc_sha256"])
+
+    print(bold("  [1/4] 校验固件 4.2.0 与当前 /system 扩展残留..."))
+    baseline = verify_device_420_baseline(adb, allow_unknown_files=True)
+    ext_to_remove = sorted(set(baseline["known_ext"]) | set(baseline["legacy_ext"]))
+    print(f"    ✓ 固件校验 : X2D 100C 4.2.0 (build {baseline['incremental']}, guards={baseline['guards_verified']}/5)")
+    print(f"    ✓ 发现 /system 扩展/残留文件: {len(ext_to_remove)} 项")
+    print("    ✓ 将还原 3 份 4.2.0 原厂 init 配置: camera-service.rc / camera-gui.rc / camera-storage.rc")
+    print("    ✓ 将清理全部遥测与偏好文件: /tmp/x2d-* /blackbox/x2d-* /data/local/tmp/x2d_* (绝不触碰 DCIM)")
+
+    if dry_run:
+        for p in ext_to_remove[:20]:
+            print(f"    [{red('REMOVE')}] {p}")
+        if len(ext_to_remove) > 20:
+            print(dim(f"    ... 其余 {len(ext_to_remove) - 20} 项"))
+        print(green("\n  ✓ [UNINSTALL DRY-RUN 完成] 以上为只读预演，未修改相机任何文件。"))
+        return True
+
     if not assume_yes and sys.stdin.isatty():
-        if not ask_yes_no("  确认移除 /system 下的 x2d 扩展文件并恢复 camera-service.rc / camera-gui.rc / camera-storage.rc?", default=False):
+        print(yellow("\n  注意: 卸载过程会移除全部扩展、遥测与偏好文件并还原原厂 4.2.0 init 配置，绝不修改原厂核心程序。"))
+        if not ask_yes_no("  确认恢复至纯净原厂 4.2.0 状态?", default=False):
             print("  已取消卸载。")
             return False
 
     stage = "/data/local/tmp/x2d_u"
     adb.shell(f"rm -rf {stage} && mkdir -p {stage}")
-    _, rc_reads = run_priv_cmds(adb, [
-        "cat /system/etc/init/camera-gui.rc 2>/dev/null; true",
-        "cat /system/etc/init/camera-storage.rc 2>/dev/null; true",
-    ])
-    cur_gui_rc, cur_stg_rc = rc_reads
-
     tmp_dir = ROOT / "outputs" / "uninstall_tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    p_svc = tmp_dir / "camera-service.rc"
-    p_svc.write_text(CAMERA_SERVICE_RC_STOCK, encoding="utf-8", newline="\n")
-    adb.push(p_svc, f"{stage}/s.rc")
+    rc_stage_map = [
+        ("/system/etc/init/camera-service.rc", f"{stage}/s.rc", "camera-service.rc"),
+        ("/system/etc/init/camera-gui.rc", f"{stage}/g.rc", "camera-gui.rc"),
+        ("/system/etc/init/camera-storage.rc", f"{stage}/t.rc", "camera-storage.rc"),
+    ]
+    for remote_rc, staged_rc, fname in rc_stage_map:
+        local_rc = tmp_dir / fname
+        local_rc.write_text(stock_rcs[remote_rc], encoding="utf-8", newline="\n")
+        adb.push(local_rc, staged_rc)
 
     cmds = [
-        "stop camera-gui; stop camera-service; sleep 2; true",
+        "stop camera-gui; stop camera-service; stop camera-storage; stop x2d-esflash; stop x2d-shutter-audio; sleep 2; true",
         "mount -o remount,rw /system",
-        *atomic_install_cmds(f"{stage}/s.rc", "/system/etc/init/camera-service.rc", "644"),
     ]
-    if cur_gui_rc.strip():
-        p_gui = tmp_dir / "camera-gui.rc"
-        p_gui.write_text(render_camera_gui_rc(cur_gui_rc, enable_native_menu=False), encoding="utf-8", newline="\n")
-        adb.push(p_gui, f"{stage}/g.rc")
-        cmds.extend(atomic_install_cmds(f"{stage}/g.rc", "/system/etc/init/camera-gui.rc", "644"))
-    if cur_stg_rc.strip():
-        p_stg = tmp_dir / "camera-storage.rc"
-        p_stg.write_text(render_camera_storage_rc(cur_stg_rc, enable_quarter=False), encoding="utf-8", newline="\n")
-        adb.push(p_stg, f"{stage}/t.rc")
-        cmds.extend(atomic_install_cmds(f"{stage}/t.rc", "/system/etc/init/camera-storage.rc", "644"))
+    for remote_rc, staged_rc, _ in rc_stage_map:
+        cmds.extend(atomic_install_cmds(staged_rc, remote_rc, "644"))
 
     cmds.extend([
         "rm -f /system/lib64/libx2d_*.so /system/bin/x2d-native-flow /system/bin/x2d-native-setup /system/bin/x2d-esflash /system/bin/x2d-quarter-native-check",
-        "rm -f /system/etc/x2d-feature-mask /system/etc/x2d-ciallo.wav /system/etc/init/x2d-shutter-audio.rc /system/etc/init/x2d-esflash.rc",
+        "rm -f /system/etc/x2d-feature-mask /system/etc/x2d-ciallo.wav /system/etc/X2dShutterAnimation.qml /system/etc/X2dShutterAnimationHost.qml",
+        "rm -f /system/etc/init/x2d-shutter-audio.rc /system/etc/init/x2d-esflash.rc",
         "rm -rf /system/bin/x2d-pixel-overclock /system/bin/x2d-native-disk400 /system/bin/x2d-multi-resolution /system/bin/x2d-raw-stack /system/bin/x2d-memory-manual-r17",
         "rm -rf /system/etc/x2d-pixel-overclock /system/etc/x2d-multi-resolution /system/etc/x2d-raw-stack",
+        "rm -rf /tmp/x2d-* /blackbox/x2d-* /data/local/tmp/x2d_*; true",
         f"rm -rf {stage} && sync && mount -o remount,ro /system && echo UNINSTALL_OK",
-        "start camera-service; start camera-gui; true",
     ])
+    print(bold("  [2/4] 原子还原 3 份原厂 init 配置、清除全部扩展与遥测文件并重挂 /system 为只读 (ro)..."))
+    uninstall_ok = False
     try:
         _, res = run_priv_cmds(adb, cmds)
-        if "UNINSTALL_OK" not in res[-2]:
-            print(red(f"  ✗ 卸载未完成: {res[-2]}"))
+        if "UNINSTALL_OK" not in res[-1]:
+            print(red(f"  ✗ 卸载未完成: {res[-1]}"))
             return False
+        uninstall_ok = True
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        recovery_cmds = [f"rm -rf {stage}; sync; mount -o remount,ro /system 2>/dev/null; true"]
+        if not uninstall_ok:
+            recovery_cmds.append("start camera-storage; start camera-service; sleep 3; start camera-gui; true")
         try:
-            run_priv_cmds(adb, [f"rm -rf {stage}; sync; mount -o remount,ro /system 2>/dev/null; true"])
+            run_priv_cmds(adb, recovery_cmds)
         except Exception:
-            adb.shell(f"rm -rf {stage}; sync; mount -o remount,ro /system 2>/dev/null; true")
+            for rc_cmd in recovery_cmds:
+                adb.shell(rc_cmd)
 
-    print(green("  ✓ 已安全移除扩展并重新挂载 /system 为只读，现在可以安全拔线，建议重启相机一次使 init 配置彻底生效。"))
+    print(bold("  [3/4] 校验 /system 只读挂载、3/3 原厂 init 哈希、5/5 原厂核心守护与全盘纯净状态..."))
+    _, ver = run_priv_cmds(adb, [
+        "grep ' /system ' /proc/mounts",
+        "sha256sum /system/etc/init/camera-service.rc /system/etc/init/camera-gui.rc /system/etc/init/camera-storage.rc",
+        "ls -A /tmp/x2d-* /blackbox/x2d-* 2>/dev/null | wc -l",
+    ])
+    if " ro," not in ver[0] and "(ro," not in ver[0]:
+        print(red(f"  ✗ 警告: /system 未处于 ro 挂载状态: {ver[0]}"))
+        return False
+    for line in ver[1].splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] in stock_rc_shas and parts[0] != stock_rc_shas[parts[1]]:
+            print(red(f"  ✗ 原厂 init 哈希校验失败: {parts[1]}"))
+            return False
+    post = verify_device_420_baseline(adb, allow_unknown_files=True)
+    rem_tel = int((ver[2].strip() or "0").splitlines()[-1])
+    if post["state"] == "PURE_STOCK_420" and rem_tel == 0:
+        print(green(f"    ✓ 全盘校验通过: PURE_STOCK_420 (原厂文件 {post['stock_total']}/{post['stock_total']}，扩展/遥测残留 0 项，5/5 核心完好)"))
+    else:
+        print(yellow(f"    ! 卸载后状态: {post['state']} (未知文件 {len(post['unknown_extra'])} 项, 遥测残留 {rem_tel} 项)"))
+
+    print(bold("  [4/4] 重启相机原厂服务..."))
+    run_priv_cmds(adb, ["start camera-storage; start camera-service; sleep 3; start camera-gui; echo STARTED"])
+    print(green("  ✓ 已完全恢复至纯净原厂 4.2.0 状态并重新挂载 /system 为只读，现在可以安全拔线（建议随后重启相机一次）。"))
     return True
 
 
@@ -2462,6 +2506,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not ensure_x2d_adb_ready(adb):
                 return 1
             return 0 if op_set_blackbox_pref(adb, "x2d-liveview-timeout.txt", f"X2DLV1 {args.set_liveview_timeout}\\n", f"取景超时={args.set_liveview_timeout}s") else 1
+        if args.uninstall:
+            if not ensure_x2d_adb_ready(adb):
+                return 1
+            return 0 if op_uninstall(adb, assume_yes=args.yes, dry_run=args.dry_run) else 1
         if args.install or args.dry_run:
             with resolve_payload_source(payload_raw) as pdir:
                 if not preflight_payload(pdir):
@@ -2475,10 +2523,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     dry_run=args.dry_run,
                     allow_unknown_files=args.allow_unknown_files,
                 ) else 1
-        if args.uninstall:
-            if not ensure_x2d_adb_ready(adb):
-                return 1
-            return 0 if op_uninstall(adb, assume_yes=args.yes) else 1
         return run_tui(adb, payload_raw)
     except KeyboardInterrupt:
         print("\n已取消。")

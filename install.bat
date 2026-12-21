@@ -5,12 +5,12 @@ setlocal EnableExtensions
 REM Hasselblad X2D 100C (Firmware 4.2.0) One-Click ADB Installer (Windows)
 REM Supports double-click, CMD, and PowerShell without ExecutionPolicy restrictions.
 REM Usage:
-REM   install.bat                  # One-click full install (4.2.0 check + stock baseline check + confirm)
+REM   install.bat                  # Launch interactive TUI (default: install, dry-run, diagnose, settings, uninstall)
+REM   install.bat --install        # One-click full install (4.2.0 check + stock baseline check + confirm)
 REM   install.bat --dry-run        # Read-only dry-run against connected camera (zero writes)
 REM   install.bat --simulate-stock # Offline dry-run simulating a pure stock 4.2.0 camera
-REM   install.bat --tui            # Launch interactive TUI (diagnostics, quick settings, uninstall)
 REM   install.bat --diagnose       # Read-only health diagnostics
-REM   install.bat --uninstall      # Safely uninstall extensions & restore stock init configs
+REM   install.bat --uninstall      # Safely uninstall extensions & restore 100% stock 4.2.0 (supports --dry-run)
 
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
@@ -54,7 +54,7 @@ set "RC=1"
 goto :maybe_pause
 
 :found_python
-"%PY_CMD%" %PY_ARG% "%TUI_SCRIPT%" --default-install --auto-adb %*
+"%PY_CMD%" %PY_ARG% "%TUI_SCRIPT%" --auto-adb %*
 set "RC=%ERRORLEVEL%"
 
 :maybe_pause
