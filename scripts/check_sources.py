@@ -8,7 +8,7 @@ import sys
 from urllib.parse import unquote
 
 ROOT=Path(__file__).resolve().parents[1]
-IGNORED={'outputs','.git','__pycache__','.venv','node_modules','.zig-cache','zig-cache'}
+IGNORED={'outputs','.git','__pycache__','.venv','node_modules','.zig-cache','zig-cache','.tools'}
 BINARY_ASSETS={'.jpg','.jpeg','.png'}
 
 def files(root):

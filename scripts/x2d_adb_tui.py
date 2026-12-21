@@ -51,6 +51,22 @@ STOCK_GUARDS: Dict[str, str] = {
     "/system/lib64/librcam.so": "72ebc8deebce4a29047c475e77ab4edbf2860abb1f572fea45260fe17ad0bda5",
 }
 
+STOCK_MANIFEST_PATH = ROOT / "scripts" / "x2d_420_stock_manifest.json"
+LEGACY_SHUTTER_FILES: Tuple[str, ...] = (
+    "/system/etc/init/x2d-shutter-audio.rc",
+    "/system/lib64/libx2d_audio_preview.so",
+    "/system/etc/x2d-ciallo.wav",
+    "/system/etc/X2dShutterAnimation.qml",
+    "/system/etc/X2dShutterAnimationHost.qml",
+)
+
+
+def load_stock_manifest() -> Dict[str, object]:
+    """Load authoritative X2D 100C 4.2.0 stock /system baseline manifest."""
+    if not STOCK_MANIFEST_PATH.is_file():
+        raise RuntimeError(f"缺少 4.2.0 原厂基线清单: {STOCK_MANIFEST_PATH}")
+    return json.loads(STOCK_MANIFEST_PATH.read_text(encoding="utf-8"))
+
 # Standard extension file map: local filename (in payload dir) -> (remote path, chmod mode)
 KNOWN_PAYLOAD_FILES: Dict[str, Tuple[str, str]] = {
     "libx2d_native_menu.so": ("/system/lib64/libx2d_native_menu.so", "644"),
@@ -988,22 +1004,29 @@ def discover_payload_items(payload_dir: Path) -> List[Dict[str, str]]:
     if manifest_file.is_file():
         data = json.loads(manifest_file.read_text(encoding="utf-8"))
         for entry in data:
-            local = Path(entry["local"])
+            rel = Path(entry["local"])
+            local = rel if rel.is_absolute() and rel.is_file() else (payload_dir / rel)
             if not local.is_file():
-                local = payload_dir / local.name
+                local = payload_dir / rel.name
             remote = entry["remote"]
             mode = str(entry.get("mode", "644"))
             if remote in STOCK_GUARDS:
                 raise RuntimeError(f"安全拦截：禁止覆盖原厂核心文件 {remote}")
             if not local.is_file():
                 raise RuntimeError(f"清单中缺少本地文件: {local}")
-            items.append({"local": str(local), "remote": remote, "mode": mode, "name": local.name})
+            items.append({
+                "local": str(local),
+                "remote": remote,
+                "mode": mode,
+                "name": local.name,
+                "source": str(entry.get("source", "manifest")),
+            })
         return items
 
     for name, (remote, mode) in KNOWN_PAYLOAD_FILES.items():
         candidate = payload_dir / name
         if candidate.is_file():
-            items.append({"local": str(candidate), "remote": remote, "mode": mode, "name": name})
+            items.append({"local": str(candidate), "remote": remote, "mode": mode, "name": name, "source": "scan"})
     return items
 
 
@@ -1065,10 +1088,13 @@ def op_enable_adb(adb: AdbClient, wait_seconds: int = 25) -> bool:
 
 
 def atomic_install_cmds(staged_p: str, remote_p: str, mode: str) -> List[str]:
-    """Generate short (<160 byte) ASCII atomic install commands safe for USB Interface 3 (231B limit)."""
+    """Generate short (<160 byte) ASCII atomic install commands safe for USB Interface 3 (231B limit).
+    Note: cp into /system/* automatically inherits u:object_r:system_file:s0 (verified post-install via ls -Z);
+    calling chcon is unnecessary and denied by SELinux relabelfrom/relabelto on X2D 4.2.0.
+    """
     return [
         f"p={remote_p}; cp {staged_p} $p.new && chmod {mode} $p.new && chown 0:0 $p.new",
-        f"p={remote_p}; chcon u:object_r:system_file:s0 $p.new && mv $p.new $p",
+        f"p={remote_p}; mv $p.new $p",
     ]
 
 
@@ -1077,7 +1103,13 @@ def _usb_batch(cmds: Sequence[str]) -> Optional[List[str]]:
     try:
         with open_x2d_usb_wire() as wire:
             proto = X2dUsbProtocol(wire)
-            proto.handshake()
+            for attempt in range(3):
+                try:
+                    proto.handshake()
+                    break
+                except Exception:
+                    if attempt == 2:
+                        raise
             return [proto.shell(c) for c in cmds]
     except Exception:
         return None
@@ -1218,8 +1250,368 @@ def op_diagnose(adb: AdbClient, auto_clean: bool = False) -> bool:
     return is_ro and aaa_ok and rcam_ok
 
 
-def op_install(adb: AdbClient, payload_dir: Path, ensure_rc: bool = True, assume_yes: bool = False) -> bool:
-    print(bold(f"\n=== 通过 ADB + 特权通道安全安装 / 更新 X2D 扩展 ===\n  产物目录: {payload_dir}"))
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def verify_device_420_baseline(adb: AdbClient, allow_unknown_files: bool = False) -> Dict[str, object]:
+    """
+    Strictly verify target camera is X2D 100C firmware 4.2.0 and audit the entire /system
+    file tree against the authoritative 4.2.0 stock manifest (1069 stock files).
+    100% read-only on /system.
+    """
+    manifest = load_stock_manifest()
+    stock_set = set(manifest["stock_system_files"])
+    target_ext_set = set(manifest["target_extension_files"])
+    legacy_set = set(manifest["legacy_removed_files"])
+
+    # 1. Firmware identity check (NEVER bypassable)
+    _, prop_out, _ = adb.shell(
+        'echo "FP=$(getprop ro.build.fingerprint)"; '
+        'echo "INC=$(getprop ro.build.version.incremental)"; '
+        'echo "DEV=$(getprop ro.product.device)"; '
+        'echo "UTC=$(getprop ro.build.date.utc)"; '
+        'echo "MODEL=$(getprop ro.product.model)"; '
+        'df -k /system | tail -n 1'
+    )
+    props: Dict[str, str] = {}
+    df_line = ""
+    for line in prop_out.splitlines():
+        if "=" in line and not line.startswith("/dev/"):
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip()
+        elif line.strip():
+            df_line = line.strip()
+
+    exp_fp = str(manifest["build_fingerprint"])
+    exp_inc = str(manifest["build_incremental"])
+    exp_dev = str(manifest["product_device"])
+    exp_utc = str(manifest["build_date_utc"])
+    fw_errors: List[str] = []
+    if props.get("FP") != exp_fp:
+        fw_errors.append(f"ro.build.fingerprint={props.get('FP')!r} (期望 {exp_fp!r})")
+    if props.get("INC") != exp_inc:
+        fw_errors.append(f"ro.build.version.incremental={props.get('INC')!r} (期望 {exp_inc!r})")
+    if props.get("DEV") != exp_dev:
+        fw_errors.append(f"ro.product.device={props.get('DEV')!r} (期望 {exp_dev!r})")
+    if props.get("UTC") and props.get("UTC") != exp_utc:
+        fw_errors.append(f"ro.build.date.utc={props.get('UTC')!r} (期望 {exp_utc!r})")
+    if fw_errors:
+        raise RuntimeError(
+            "固件版本不匹配！本补丁仅支持第一代 Hasselblad X2D 100C 固件 4.2.0:\n  - "
+            + "\n  - ".join(fw_errors)
+        )
+
+    # 2. 5/5 Stock core binary SHA-256 guards (NEVER bypassable)
+    guard_paths = list(STOCK_GUARDS.keys())
+    priv_ok = True
+    try:
+        chan, res = run_priv_cmds(adb, [
+            "sha256sum " + " ".join(guard_paths) + "; true",
+            "find /system -xdev \\( -type f -o -type l \\) 2>/dev/null | sort > /data/local/tmp/x2d_syslist.txt && chmod 644 /data/local/tmp/x2d_syslist.txt && echo LIST_OK",
+        ])
+        guard_out = res[0]
+        list_ok = "LIST_OK" in res[1]
+    except Exception:
+        priv_ok = False
+        chan = "adb"
+        _, guard_out, _ = adb.shell("sha256sum /system/lib64/libaaa.so /system/lib64/librcam.so 2>/dev/null")
+        list_ok = False
+
+    observed_guards: Dict[str, str] = {}
+    for line in guard_out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] in STOCK_GUARDS:
+            observed_guards[parts[1]] = parts[0]
+
+    required_guards = guard_paths if (priv_ok and chan == "usb-if3") else ["/system/lib64/libaaa.so", "/system/lib64/librcam.so"]
+    for gp in required_guards:
+        if observed_guards.get(gp) != STOCK_GUARDS[gp]:
+            raise RuntimeError(
+                f"原厂核心文件哈希校验失败: {gp}\n"
+                f"  期望: {STOCK_GUARDS[gp]}\n"
+                f"  实测: {observed_guards.get(gp, 'MISSING')}"
+            )
+
+    # 3. Full /system file inventory comparison against 1069 stock 4.2.0 files
+    if list_ok:
+        _, syslist_raw, _ = adb.shell("cat /data/local/tmp/x2d_syslist.txt && rm -f /data/local/tmp/x2d_syslist.txt")
+        full_root_scan = True
+    else:
+        _, syslist_raw, _ = adb.shell(r"find /system -xdev \( -type f -o -type l \) 2>/dev/null | sort")
+        full_root_scan = False
+
+    cam_files = {l.strip() for l in syslist_raw.splitlines() if l.strip().startswith("/system/")}
+    hidden_runtime = set(manifest.get("runtime_hidden_stock_paths", []))
+    extra_files = sorted(cam_files - stock_set)
+    missing_stock = sorted((stock_set - hidden_runtime) - cam_files) if full_root_scan else []
+    known_ext = sorted(p for p in extra_files if p in target_ext_set)
+    legacy_ext = sorted(p for p in extra_files if p in legacy_set)
+    unknown_extra = sorted(p for p in extra_files if p not in target_ext_set and p not in legacy_set)
+
+    if not extra_files and not missing_stock:
+        state = "PURE_STOCK_420"
+    elif not unknown_extra and not missing_stock:
+        state = "KNOWN_PATCHED_420"
+    else:
+        state = "NON_STOCK_OR_UNKNOWN"
+
+    # Parse free KB on /system from `df -k /system`
+    free_kb = 0
+    df_parts = df_line.split()
+    if len(df_parts) >= 4 and df_parts[3].isdigit():
+        free_kb = int(df_parts[3])
+
+    if state == "NON_STOCK_OR_UNKNOWN" and not allow_unknown_files:
+        detail = []
+        if missing_stock:
+            detail.append(f"缺失原厂文件 ({len(missing_stock)} 项): " + ", ".join(missing_stock[:10]))
+        if unknown_extra:
+            detail.append(f"发现未知/第三方文件 ({len(unknown_extra)} 项): " + ", ".join(unknown_extra[:10]))
+        raise RuntimeError(
+            "相机 /system 全盘文件名校验未通过 (非纯净 4.2.0 原厂或已知扩展状态):\n  - "
+            + "\n  - ".join(detail)
+            + "\n  如确认安全，可附加 --allow-unknown-files 跳过未知文件拦截。"
+        )
+
+    return {
+        "state": state,
+        "fingerprint": props.get("FP", ""),
+        "incremental": props.get("INC", ""),
+        "guards_verified": len(observed_guards),
+        "full_root_scan": full_root_scan,
+        "stock_total": len(stock_set),
+        "cam_total": len(cam_files),
+        "cam_files": cam_files,
+        "known_ext": known_ext,
+        "legacy_ext": legacy_ext,
+        "unknown_extra": unknown_extra,
+        "missing_stock": missing_stock,
+        "system_free_kb": free_kb,
+    }
+
+
+def plan_install_operations(
+    payload_dir: Path,
+    items: Sequence[Dict[str, str]],
+    existing_files: set,
+    remote_shas: Dict[str, str],
+    cur_svc_rc: str,
+    cur_gui_rc: str,
+    cur_stg_rc: str,
+    ensure_rc: bool = True,
+) -> Dict[str, object]:
+    """
+    Pure deterministic install planner shared by live install, live --dry-run,
+    and offline --dry-run --simulate-stock. Produces exact file writes, removals,
+    rendered init .rc files, and projected post-install /system file set.
+    """
+    existing_libs = {
+        Path(p).name for p in existing_files
+        if p.startswith("/system/lib64/libx2d_") and p.endswith(".so") and p not in LEGACY_SHUTTER_FILES
+    }
+    new_libs = {Path(it["remote"]).name for it in items if it["remote"].startswith("/system/lib64/")}
+    final_libs = existing_libs | new_libs
+    installed_remotes = {it["remote"] for it in items}
+
+    # Planned entries: list of dicts {remote, mode, sha256, size, local or content_bytes, action}
+    writes: List[Dict[str, object]] = []
+    for it in items:
+        rp = it["remote"]
+        sha = it["sha256"]
+        sz = int(it["size"])
+        if rp not in existing_files:
+            act = "CREATE"
+        elif remote_shas.get(rp) == sha:
+            act = "UNCHANGED"
+        else:
+            act = "UPDATE"
+        writes.append({
+            "remote": rp,
+            "mode": it["mode"],
+            "sha256": sha,
+            "size": sz,
+            "local": it["local"],
+            "content_bytes": None,
+            "action": act,
+        })
+
+    def add_virtual(remote_p: str, mode: str, data: bytes, local_src: Optional[Path] = None) -> None:
+        sha = _sha256_bytes(data)
+        if remote_p not in existing_files:
+            act = "CREATE"
+        elif remote_shas.get(remote_p) == sha:
+            act = "UNCHANGED"
+        else:
+            act = "UPDATE"
+        writes.append({
+            "remote": remote_p,
+            "mode": mode,
+            "sha256": sha,
+            "size": len(data),
+            "local": str(local_src) if local_src else None,
+            "content_bytes": data,
+            "action": act,
+        })
+
+    rendered_rcs: Dict[str, str] = {}
+    if ensure_rc:
+        desired_svc_rc = render_camera_service_rc(sorted(final_libs))
+        rendered_rcs["/system/etc/init/camera-service.rc"] = desired_svc_rc
+        if desired_svc_rc != cur_svc_rc:
+            add_virtual("/system/etc/init/camera-service.rc", "644", desired_svc_rc.encode("utf-8"))
+
+        if "libx2d_native_menu.so" in final_libs and cur_gui_rc.strip():
+            desired_gui_rc = render_camera_gui_rc(cur_gui_rc, enable_native_menu=True, feature_mask=255)
+            rendered_rcs["/system/etc/init/camera-gui.rc"] = desired_gui_rc
+            if desired_gui_rc != cur_gui_rc:
+                add_virtual("/system/etc/init/camera-gui.rc", "644", desired_gui_rc.encode("utf-8"))
+            add_virtual("/system/etc/x2d-feature-mask", "644", b"255\n")
+            for svg_name, remote_svg in UI_SVG_ASSETS.items():
+                src_svg = payload_dir / "assets" / svg_name
+                if not src_svg.is_file():
+                    src_svg = ROOT / "x2d/assets/ui" / svg_name
+                if src_svg.is_file():
+                    add_virtual(remote_svg, "644", src_svg.read_bytes(), local_src=src_svg)
+
+        if "libx2d_quarter_native.so" in final_libs and cur_stg_rc.strip():
+            desired_stg_rc = render_camera_storage_rc(cur_stg_rc, enable_quarter=True)
+            rendered_rcs["/system/etc/init/camera-storage.rc"] = desired_stg_rc
+            if desired_stg_rc != cur_stg_rc:
+                add_virtual("/system/etc/init/camera-storage.rc", "644", desired_stg_rc.encode("utf-8"))
+
+        if "/system/bin/x2d-esflash" in installed_remotes or "/system/bin/x2d-esflash" in existing_files:
+            add_virtual("/system/etc/init/x2d-esflash.rc", "644", X2D_ESFLASH_RC.encode("utf-8"))
+
+    removals = [p for p in LEGACY_SHUTTER_FILES if p in existing_files]
+    projected_files = (set(existing_files) | {str(w["remote"]) for w in writes}) - set(removals)
+
+    # Verify every atomic install command fits USB Interface 3's 180-byte limit
+    for idx, w in enumerate(writes):
+        for c in atomic_install_cmds(f"/data/local/tmp/x2d_s/f_{idx}", str(w["remote"]), str(w["mode"])):
+            if len(c) >= 180:
+                raise RuntimeError(f"原子安装命令超长 ({len(c)} B >= 180 B): {c}")
+
+    total_write_bytes = sum(int(w["size"]) for w in writes if w["action"] != "UNCHANGED")
+    return {
+        "writes": writes,
+        "removals": removals,
+        "rendered_rcs": rendered_rcs,
+        "projected_files": projected_files,
+        "total_write_bytes": total_write_bytes,
+        "counts": {
+            "CREATE": sum(1 for w in writes if w["action"] == "CREATE"),
+            "UPDATE": sum(1 for w in writes if w["action"] == "UPDATE"),
+            "UNCHANGED": sum(1 for w in writes if w["action"] == "UNCHANGED"),
+            "REMOVE": len(removals),
+        },
+    }
+
+
+def op_simulate_stock_dry_run(payload_dir: Path) -> bool:
+    """
+    Offline dry-run proving that running this installer on ANY pure stock 4.2.0 X2D 100C
+    produces the exact target Rev 16 software state (1069 stock files + 50 extension files
+    + 3 patched init .rc files, 0 shutter-sound/X1D remnants, 5/5 stock guards untouched).
+    """
+    print(bold(f"\n=== [DRY-RUN 离线原厂 4.2.0 模拟验证] ===\n  产物目录: {payload_dir}"))
+    if not payload_dir.is_dir():
+        print(red(f"  ✗ 产物目录不存在: {payload_dir}"))
+        return False
+
+    manifest = load_stock_manifest()
+    items = discover_payload_items(payload_dir)
+    if not items:
+        print(red("  ✗ 产物目录为空"))
+        return False
+
+    print(bold(f"  [1/3] 校验本地 {len(items)} 个 AArch64 ELF 产物..."))
+    for it in items:
+        p = Path(it["local"])
+        ok, msg = verify_aarch64_elf(p)
+        if not ok:
+            print(red(f"    ✗ {p.name}: {msg}"))
+            return False
+        it["sha256"] = sha256_file(p)
+        it["size"] = str(p.stat().st_size)
+    print(green(f"    ✓ 全部 {len(items)} 个 ELF64 AArch64 产物校验通过"))
+
+    print(bold(f"  [2/3] 在虚拟纯净原厂 4.2.0 基线 ({manifest['stock_system_file_count']} 个 /system 文件) 上执行安装规划..."))
+    stock_files = set(manifest["stock_system_files"])
+    stock_rcs = manifest["stock_rc_contents"]
+    plan = plan_install_operations(
+        payload_dir=payload_dir,
+        items=items,
+        existing_files=stock_files,
+        remote_shas=dict(manifest["stock_rc_sha256"]),
+        cur_svc_rc=stock_rcs["/system/etc/init/camera-service.rc"],
+        cur_gui_rc=stock_rcs["/system/etc/init/camera-gui.rc"],
+        cur_stg_rc=stock_rcs["/system/etc/init/camera-storage.rc"],
+        ensure_rc=True,
+    )
+    cnt = plan["counts"]
+    print(f"    计划操作: CREATE={cnt['CREATE']}  UPDATE={cnt['UPDATE']}  UNCHANGED={cnt['UNCHANGED']}  REMOVE={cnt['REMOVE']}")
+    print(f"    预计写入总量: {plan['total_write_bytes'] / (1024 * 1024):.2f} MB (原厂 /system 剩余约 42 MB)")
+
+    print(bold("  [3/3] 校验最终软件状态是否与目标 Rev 16 机身完全一致..."))
+    projected = plan["projected_files"]
+    expected_ext = set(manifest["target_extension_files"])
+    actual_ext = projected - stock_files
+    missing_ext = sorted(expected_ext - actual_ext)
+    unexpected_ext = sorted(actual_ext - expected_ext)
+    missing_stock = sorted(stock_files - projected)
+
+    if missing_stock:
+        print(red(f"    ✗ 异常: 破坏了原厂文件: {missing_stock[:5]}"))
+        return False
+    if unexpected_ext:
+        print(red(f"    ✗ 异常: 出现非预期文件: {unexpected_ext[:5]}"))
+        return False
+    if missing_ext:
+        print(yellow(f"    ! 提示: 当前产物目录缺少 {len(missing_ext)} 个伴随组件 (增量模式可忽略，完整包应为 0):"))
+        for m in missing_ext[:10]:
+            print(yellow(f"      - {m}"))
+        return False
+
+    svc_rc = plan["rendered_rcs"].get("/system/etc/init/camera-service.rc", "")
+    gui_rc = plan["rendered_rcs"].get("/system/etc/init/camera-gui.rc", "")
+    stg_rc = plan["rendered_rcs"].get("/system/etc/init/camera-storage.rc", "")
+    for req_token in (
+        "libx2d_afc_phase.so", "libx2d_afc_settle.so", "libx2d_afc_track.so",
+        "libx2d_af_probe.so", "libx2d_face_lock.so", "X2D_AFC_PHASE_PRIORITY 1", "X2D_AFC_TRACKING 1",
+    ):
+        if req_token not in svc_rc:
+            print(red(f"    ✗ camera-service.rc 缺少关键项: {req_token}"))
+            return False
+    if "libx2d_native_menu.so" not in gui_rc or "X2D_NATIVE_UI_FEATURES 255" not in gui_rc:
+        print(red("    ✗ camera-gui.rc 缺少 libx2d_native_menu.so 或 feature mask 255"))
+        return False
+    if "libx2d_quarter_native.so" not in stg_rc or "X2D_QUARTER_NATIVE 1" not in stg_rc:
+        print(red("    ✗ camera-storage.rc 缺少 libx2d_quarter_native.so"))
+        return False
+    for forbidden in LEGACY_SHUTTER_FILES:
+        if forbidden in projected:
+            print(red(f"    ✗ 最终状态仍含已删除的快门声/动画残留: {forbidden}"))
+            return False
+
+    print(green(f"    ✓ 原厂文件完整度: {len(stock_files)}/{len(stock_files)} (5/5 原厂核心二进制零改动)"))
+    print(green(f"    ✓ 目标扩展文件完整度: {len(actual_ext)}/{len(expected_ext)} (含 Rev 16 AF-C / 3D 追踪 / 人脸人眼 / 400MP 合成 / 完整伴随组件)"))
+    print(green("    ✓ 3 项 init 配置 (camera-service.rc / camera-gui.rc / camera-storage.rc) 渲染准确"))
+    print(green("    ✓ 快门声/快门动画/X1D 残留: 0 项"))
+    print(green("  ✓ [DRY-RUN SIMULATE-STOCK PASS] 任意一台原厂 4.2.0 X2D 100C 均可无损同步至与目标机一致的 Rev 16 软件状态！"))
+    return True
+
+
+def op_install(
+    adb: AdbClient,
+    payload_dir: Path,
+    ensure_rc: bool = True,
+    assume_yes: bool = False,
+    dry_run: bool = False,
+    allow_unknown_files: bool = False,
+) -> bool:
+    mode_tag = " [DRY-RUN 只读预演]" if dry_run else ""
+    print(bold(f"\n=== 通过 ADB + 特权通道安全安装 / 更新 X2D 扩展{mode_tag} ===\n  产物目录: {payload_dir}"))
     if not payload_dir.is_dir():
         print(red(f"  ✗ 产物目录不存在: {payload_dir}"))
         print(yellow("    请先运行 scripts/build_x2d_payload.py 构建产物到 outputs/deploy/，或通过 --payload 指定目录。"))
@@ -1239,104 +1631,131 @@ def op_install(adb: AdbClient, payload_dir: Path, ensure_rc: bool = True, assume
             return False
         it["sha256"] = sha256_file(p)
         it["size"] = str(p.stat().st_size)
-        print(f"    ✓ {p.name:28s} -> {it['remote']} ({p.stat().st_size} B, sha256={it['sha256'][:12]}...)")
+    print(green(f"    ✓ 全部 {len(items)} 个本地 ELF64 AArch64 产物校验通过"))
 
     adb.ensure_connected()
-    print(bold("  [2/5] 校验相机固件版本与原厂核心库哈希..."))
-    _, chk, _ = adb.shell("sha256sum /system/lib64/libaaa.so /system/lib64/librcam.so 2>/dev/null")
-    if STOCK_GUARDS["/system/lib64/libaaa.so"] not in chk or STOCK_GUARDS["/system/lib64/librcam.so"] not in chk:
-        print(red("  ✗ 相机 libaaa.so 或 librcam.so 与第一代 X2D 100C 固件 4.2.0 不一致，已中止安装！"))
-        return False
-    print(green("    ✓ 确认目标设备为第一代 X2D 100C 固件 4.2.0"))
+    print(bold("  [2/5] 校验相机固件 4.2.0、5/5 原厂核心守护与 /system 全盘文件名基线..."))
+    baseline = verify_device_420_baseline(adb, allow_unknown_files=allow_unknown_files)
+    st_label = {
+        "PURE_STOCK_420": green("PURE_STOCK_420 (纯净 4.2.0 原厂系统)"),
+        "KNOWN_PATCHED_420": cyan(f"KNOWN_PATCHED_420 (4.2.0 原厂 + {len(baseline['known_ext'])} 项已知扩展)"),
+        "NON_STOCK_OR_UNKNOWN": yellow("NON_STOCK_OR_UNKNOWN (已由 --allow-unknown-files 放行)"),
+    }[str(baseline["state"])]
+    print(f"    ✓ 固件校验 : X2D 100C 4.2.0 (build {baseline['incremental']}, guards={baseline['guards_verified']}/5)")
+    print(f"    ✓ 基线状态 : {st_label}")
+    print(f"    ✓ /system  : 已扫描 {baseline['cam_total']} 项 (原厂基线 {baseline['stock_total']} 项, 剩余空间 {baseline['system_free_kb'] // 1024} MB)")
+    shutter_remnants = [p for p in baseline["legacy_ext"] if p in LEGACY_SHUTTER_FILES]
+    if shutter_remnants:
+        print(yellow(f"    ! 检测到 {len(shutter_remnants)} 项已移除的快门声/动画残留，将自动清理: {', '.join(shutter_remnants)}"))
 
-    if not assume_yes and sys.stdin.isatty():
-        print(yellow("\n  警告: 修改相机 /system 分区存在风险。安装过程绝不修改 5 个原厂核心程序，并会在完成后强制重新挂载 /system 为只读。"))
-        if not ask_yes_no("  确认开始写入上述文件到相机?", default=False):
-            print("  已取消安装。")
-            return False
-
-    # Backup original init rc files locally & read existing installed libx2d_*.so list
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup_dir = ROOT / "outputs" / f"adb-backup-{stamp}"
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    # Read current init rc files + current remote SHA-256 hashes (100% read-only on /system)
     _, rc_reads = run_priv_cmds(adb, [
         "cat /system/etc/init/camera-service.rc 2>/dev/null; true",
         "cat /system/etc/init/camera-gui.rc 2>/dev/null; true",
         "cat /system/etc/init/camera-storage.rc 2>/dev/null; true",
-        "ls /system/lib64/libx2d_*.so 2>/dev/null; true",
     ])
-    cur_svc_rc, cur_gui_rc, cur_stg_rc, cur_libs_out = rc_reads
+    cur_svc_rc, cur_gui_rc, cur_stg_rc = rc_reads
+
+    # Collect remote SHA-256s of all existing target paths for accurate diff/skip
+    check_paths = sorted(
+        ({it["remote"] for it in items} | set(UI_SVG_ASSETS.values()) | {
+            "/system/etc/x2d-feature-mask",
+            "/system/etc/init/x2d-esflash.rc",
+            "/system/etc/init/camera-service.rc",
+            "/system/etc/init/camera-gui.rc",
+            "/system/etc/init/camera-storage.rc",
+        }) & baseline["cam_files"]
+    )
+    remote_shas: Dict[str, str] = {}
+    if check_paths:
+        # Query in short batches to stay well below USB IF3 180-byte command limit
+        sha_cmds: List[str] = ["rm -f /data/local/tmp/x2d_rsha.txt; true"]
+        batch: List[str] = []
+        for rp in check_paths:
+            cand = " ".join(batch + [rp])
+            if batch and len(cand) > 110:
+                sha_cmds.append(f"sha256sum {' '.join(batch)} >> /data/local/tmp/x2d_rsha.txt 2>/dev/null; true")
+                batch = [rp]
+            else:
+                batch.append(rp)
+        if batch:
+            sha_cmds.append(f"sha256sum {' '.join(batch)} >> /data/local/tmp/x2d_rsha.txt 2>/dev/null; true")
+        sha_cmds.append("chmod 644 /data/local/tmp/x2d_rsha.txt 2>/dev/null; true")
+        run_priv_cmds(adb, sha_cmds)
+        _, rsha_out, _ = adb.shell("cat /data/local/tmp/x2d_rsha.txt 2>/dev/null; rm -f /data/local/tmp/x2d_rsha.txt")
+        for line in rsha_out.splitlines():
+            parts = line.split()
+            if len(parts) == 2:
+                remote_shas[parts[1]] = parts[0]
+
+    plan = plan_install_operations(
+        payload_dir=payload_dir,
+        items=items,
+        existing_files=baseline["cam_files"],
+        remote_shas=remote_shas,
+        cur_svc_rc=cur_svc_rc,
+        cur_gui_rc=cur_gui_rc,
+        cur_stg_rc=cur_stg_rc,
+        ensure_rc=ensure_rc,
+    )
+    cnt = plan["counts"]
+    writes_to_apply = [w for w in plan["writes"] if w["action"] != "UNCHANGED"]
+    removals: List[str] = plan["removals"]
+    need_kb = (plan["total_write_bytes"] // 1024) + 8192
+    if baseline["system_free_kb"] and baseline["system_free_kb"] < need_kb:
+        print(red(f"  ✗ /system 可用空间不足: 剩余 {baseline['system_free_kb'] // 1024} MB, 至少需要 {need_kb // 1024} MB"))
+        return False
+
+    print(bold(f"  [3/5] 安装计划: CREATE={cnt['CREATE']}  UPDATE={cnt['UPDATE']}  UNCHANGED={cnt['UNCHANGED']}  REMOVE={cnt['REMOVE']}"))
+    for w in writes_to_apply:
+        tag = green("CREATE") if w["action"] == "CREATE" else yellow("UPDATE")
+        print(f"    [{tag}] {w['remote']} (mode={w['mode']}, {w['size']} B, sha256={str(w['sha256'])[:12]}...)")
+    for rem in removals:
+        print(f"    [{red('REMOVE')}] {rem}")
+    if not writes_to_apply and not removals:
+        print(green("    ✓ 相机当前软件状态已与目标补丁完全一致，无需写入任何文件！"))
+        return True
+
+    if dry_run:
+        print(green("\n  ✓ [DRY-RUN 完成] 以上为完整预演结果：未挂载 /system 为读写、未修改相机任何文件、未重启服务。"))
+        return True
+
+    if not assume_yes and sys.stdin.isatty():
+        print(yellow("\n  警告: 修改相机 /system 分区存在风险。安装过程绝不修改 5 个原厂核心程序，并会在完成后强制重新挂载 /system 为只读。"))
+        if not ask_yes_no("  确认开始写入上述变更到相机?", default=False):
+            print("  已取消安装。")
+            return False
+
+    # Backup original init rc files locally
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_dir = ROOT / "outputs" / f"adb-backup-{stamp}"
+    backup_dir.mkdir(parents=True, exist_ok=True)
     (backup_dir / "camera-service.rc").write_text(cur_svc_rc, encoding="utf-8")
     (backup_dir / "camera-gui.rc").write_text(cur_gui_rc, encoding="utf-8")
     (backup_dir / "camera-storage.rc").write_text(cur_stg_rc, encoding="utf-8")
-    print(f"  [3/5] 已备份当前 init 配置到: {backup_dir}")
+    print(f"  已备份当前 init 配置到: {backup_dir}")
 
-    # Stage all binaries + optional config/SVG assets to /data/local/tmp/x2d_s via fast ADB push
+    # Stage only changed/new files to /data/local/tmp/x2d_s via fast ADB push
     stage = "/data/local/tmp/x2d_s"
     adb.shell(f"rm -rf {stage} && mkdir -p {stage}")
-    stage_entries: List[Tuple[str, str, str, Optional[str]]] = []  # (staged_path, remote_path, mode, expected_sha)
-    stage_idx = 0
-
-    def push_stage(local_p: Path, remote_p: str, mode: str, expected_sha: Optional[str]) -> None:
-        nonlocal stage_idx
-        remote_tmp = f"{stage}/f_{stage_idx}"
-        stage_idx += 1
+    stage_entries: List[Tuple[str, str, str, str]] = []  # (staged_path, remote_path, mode, expected_sha)
+    for idx, w in enumerate(writes_to_apply):
+        remote_tmp = f"{stage}/f_{idx}"
+        if w["local"]:
+            local_p = Path(str(w["local"]))
+        else:
+            local_p = backup_dir / f"gen_{idx}_{Path(str(w['remote'])).name}"
+            local_p.write_bytes(bytes(w["content_bytes"]))
         adb.push(local_p, remote_tmp)
-        stage_entries.append((remote_tmp, remote_p, mode, expected_sha))
-
-    for it in items:
-        push_stage(Path(it["local"]), it["remote"], it["mode"], it["sha256"])
-
-    existing_libs = {Path(l.strip()).name for l in cur_libs_out.splitlines() if l.strip()}
-    new_libs = {Path(it["remote"]).name for it in items if it["remote"].startswith("/system/lib64/")}
-    final_libs = existing_libs | new_libs
-    installed_remotes = {it["remote"] for it in items}
-
-    if ensure_rc:
-        # 1. Dynamically render camera-service.rc with exact present libx2d_*.so chain (incl. libx2d_afc_track.so)
-        desired_svc_rc = render_camera_service_rc(sorted(final_libs))
-        if desired_svc_rc != cur_svc_rc:
-            p_rc = backup_dir / "camera-service.rc.new"
-            p_rc.write_text(desired_svc_rc, encoding="utf-8", newline="\n")
-            push_stage(p_rc, "/system/etc/init/camera-service.rc", "644", sha256_file(p_rc))
-
-        # 2. Ensure camera-gui.rc preloads libx2d_native_menu.so & installs feature-mask + Drive Mode SVG icons
-        if "libx2d_native_menu.so" in final_libs and cur_gui_rc.strip():
-            desired_gui_rc = render_camera_gui_rc(cur_gui_rc, enable_native_menu=True, feature_mask=255)
-            if desired_gui_rc != cur_gui_rc:
-                p_gui = backup_dir / "camera-gui.rc.new"
-                p_gui.write_text(desired_gui_rc, encoding="utf-8", newline="\n")
-                push_stage(p_gui, "/system/etc/init/camera-gui.rc", "644", sha256_file(p_gui))
-            p_mask = backup_dir / "x2d-feature-mask"
-            p_mask.write_text("255\n", encoding="utf-8", newline="\n")
-            push_stage(p_mask, "/system/etc/x2d-feature-mask", "644", sha256_file(p_mask))
-            for svg_name, remote_svg in UI_SVG_ASSETS.items():
-                src_svg = payload_dir / "assets" / svg_name
-                if not src_svg.is_file():
-                    src_svg = ROOT / "x2d/assets/ui" / svg_name
-                if src_svg.is_file():
-                    push_stage(src_svg, remote_svg, "644", sha256_file(src_svg))
-
-        # 3. Ensure camera-storage.rc preloads libx2d_quarter_native.so when present
-        if "libx2d_quarter_native.so" in final_libs and cur_stg_rc.strip():
-            desired_stg_rc = render_camera_storage_rc(cur_stg_rc, enable_quarter=True)
-            if desired_stg_rc != cur_stg_rc:
-                p_stg = backup_dir / "camera-storage.rc.new"
-                p_stg.write_text(desired_stg_rc, encoding="utf-8", newline="\n")
-                push_stage(p_stg, "/system/etc/init/camera-storage.rc", "644", sha256_file(p_stg))
-
-        # 4. Companion init service for x2d-esflash
-        if "/system/bin/x2d-esflash" in installed_remotes:
-            p_esf = backup_dir / "x2d-esflash.rc"
-            p_esf.write_text(X2D_ESFLASH_RC, encoding="utf-8", newline="\n")
-            push_stage(p_esf, "/system/etc/init/x2d-esflash.rc", "644", sha256_file(p_esf))
+        stage_entries.append((remote_tmp, str(w["remote"]), str(w["mode"]), str(w["sha256"])))
 
     # Build short (<160 char) atomic privileged install commands compatible with both USB IF3 and ADB
     priv_cmds: List[str] = [
         "stop camera-gui; stop camera-service; stop x2d-shutter-audio; sleep 2; true",
         "mount -o remount,rw /system",
-        "rm -f /system/etc/init/x2d-shutter-audio.rc /system/lib64/libx2d_audio_preview.so /system/etc/X2dShutterAnimation.qml /system/etc/X2dShutterAnimationHost.qml",
     ]
+    for rem in removals:
+        priv_cmds.append(f"rm -f {rem}")
     made_dirs = set()
     for staged_p, remote_p, mode, _ in stage_entries:
         rdir = remote_p.rsplit("/", 1)[0]
@@ -1346,18 +1765,26 @@ def op_install(adb: AdbClient, payload_dir: Path, ensure_rc: bool = True, assume
         priv_cmds.extend(atomic_install_cmds(staged_p, remote_p, mode))
     priv_cmds.append(f"rm -rf {stage} && sync && mount -o remount,ro /system && echo INSTALL_OK")
 
-    print(bold(f"  [4/5] 原子写入 {len(stage_entries)} 项文件并强制重新挂载 /system 为只读 (ro)..."))
+    print(bold(f"  [4/5] 原子写入 {len(stage_entries)} 项文件、清理 {len(removals)} 项残留并强制重新挂载 /system 为只读 (ro)..."))
+    install_ok = False
     try:
         chan, res_list = run_priv_cmds(adb, priv_cmds)
         if "INSTALL_OK" not in res_list[-1]:
             print(red(f"  ✗ 写入未返回 INSTALL_OK ({chan}): {res_list[-1]}"))
             return False
+        install_ok = True
     finally:
-        # Unconditional safety net: always ensure /system is ro and staging dir removed
+        # Unconditional safety net: always ensure /system is ro, staging dir removed,
+        # and if install aborted after stopping services, bring camera-service & camera-gui back up!
+        cleanup_cmd = f"rm -rf {stage}; sync; mount -o remount,ro /system 2>/dev/null; true"
+        recovery_cmds = [cleanup_cmd]
+        if not install_ok:
+            recovery_cmds.append("start camera-service; sleep 3; start camera-gui; true")
         try:
-            run_priv_cmds(adb, [f"rm -rf {stage}; sync; mount -o remount,ro /system 2>/dev/null; true"])
+            run_priv_cmds(adb, recovery_cmds)
         except Exception:
-            adb.shell(f"rm -rf {stage}; sync; mount -o remount,ro /system 2>/dev/null; true")
+            for rc_cmd in recovery_cmds:
+                adb.shell(rc_cmd)
 
     # Verify /system ro mount, all written SHA-256s, SELinux labels, and 5/5 stock binary guards
     print(bold("  [5/5] 校验只读挂载、SHA-256、SELinux 标签、5/5 原厂核心守护并重启相机服务..."))
@@ -1385,7 +1812,7 @@ def op_install(adb: AdbClient, payload_dir: Path, ensure_rc: bool = True, assume
             print(red(f"    ✗ SELinux 标签异常: {remote_p} -> {out_line.strip()}"))
             return False
 
-    run_priv_cmds(adb, ["start camera-service; start camera-gui; echo STARTED"])
+    run_priv_cmds(adb, ["start camera-service; sleep 3; start camera-gui; echo STARTED"])
     print("  已重启相机服务，等待 UI 就绪 (约 15 秒)...")
     time.sleep(15)
     for attempt in range(3):
@@ -1454,7 +1881,7 @@ def op_uninstall(adb: AdbClient, assume_yes: bool = False) -> bool:
 
     cmds.extend([
         "rm -f /system/lib64/libx2d_*.so /system/bin/x2d-native-flow /system/bin/x2d-native-setup /system/bin/x2d-esflash /system/bin/x2d-quarter-native-check",
-        "rm -f /system/etc/x2d-feature-mask /system/etc/init/x2d-shutter-audio.rc /system/etc/init/x2d-esflash.rc",
+        "rm -f /system/etc/x2d-feature-mask /system/etc/x2d-ciallo.wav /system/etc/init/x2d-shutter-audio.rc /system/etc/init/x2d-esflash.rc",
         "rm -rf /system/bin/x2d-pixel-overclock /system/bin/x2d-native-disk400 /system/bin/x2d-multi-resolution /system/bin/x2d-raw-stack /system/bin/x2d-memory-manual-r17",
         "rm -rf /system/etc/x2d-pixel-overclock /system/etc/x2d-multi-resolution /system/etc/x2d-raw-stack",
         f"rm -rf {stage} && sync && mount -o remount,ro /system && echo UNINSTALL_OK",
@@ -1571,12 +1998,11 @@ def show_help(adb: AdbClient, payload_dir: Path) -> None:
      - 本工具直接调用 Windows 内置 WinUSB (setupapi.dll + winusb.dll) 开启机内 ADB，
        无需安装任何第三方 Python 包，也无需运行 Phocus。
      - 若开启 ADB 后设备管理器中出现未知 Android 设备，安装 Google USB Driver 即可。
-     - 可直接双击仓库根目录的 install_adb_tui.bat 启动。
+     - 在 PowerShell 运行根目录的 .\\install.ps1（或 .\\install.ps1 --tui）。
 
-  3. Linux / WSL2 使用要点:
-     - 依赖系统 libusb-1.0 (Ubuntu/Debian: sudo apt install libusb-1.0-0 android-tools-adb)。
-     - 普通用户访问 USB 可使用 sudo 或添加 udev 规则 (VID=2756, PID=0009)。
-     - 可运行 ./install_adb_tui.sh 启动。
+  3. Linux / macOS / WSL2 使用要点:
+     - 依赖系统 libusb-1.0（Ubuntu/Debian: sudo apt install libusb-1.0-0）；无系统 adb 时由 ./install.sh 自动下载。
+     - 普通用户访问 USB 可使用 sudo -E ./install.sh 或添加 udev 规则 (VID=2756, PID=0009)。
 
   4. 构建产物目录 (默认 {payload_dir}):
      - 支持 deploy_manifest.json 或直接放置已编译好的 libx2d_*.so / x2d-native-flow 等文件。
@@ -1733,6 +2159,14 @@ def run_self_test() -> int:
             req_frame = build_shell_request(c, 7)
             assert len(req_frame) == 257 and len(c) < 180, f"Command too long ({len(c)}): {c}"
 
+    # 8. Authoritative 4.2.0 stock manifest integrity check
+    m = load_stock_manifest()
+    assert m["firmware_version"] == "4.2.0"
+    assert m["stock_system_file_count"] == len(m["stock_system_files"]) >= 1000
+    assert m["stock_guards"] == STOCK_GUARDS
+    for forbidden in LEGACY_SHUTTER_FILES:
+        assert forbidden not in set(m["target_extension_files"])
+
     print("X2D_ADB_TUI_SELF_TEST_PASS")
     return 0
 
@@ -1748,6 +2182,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--diagnose", action="store_true", help="执行非交互式健康诊断")
     ap.add_argument("--cleanup", action="store_true", help="诊断并自动清理调试残留 (不触碰 DCIM)")
     ap.add_argument("--install", action="store_true", help="非交互式通过 ADB 安装/更新 --payload 中的产物")
+    ap.add_argument("--dry-run", action="store_true", help="只读预演安装计划，不修改相机任何文件")
+    ap.add_argument("--simulate-stock", action="store_true", help="离线模拟纯净原厂 4.2.0 相机执行 --dry-run (无需连接相机)")
+    ap.add_argument("--allow-unknown-files", action="store_true", help="允许 /system 存在非基线第三方文件 (仍强制校验 4.2.0 固件与 5/5 原厂核心)")
     ap.add_argument("--uninstall", action="store_true", help="非交互式安全卸载扩展")
     ap.add_argument("--yes", action="store_true", help="跳过交互式确认")
     ap.add_argument("--set-afc-response", type=int, choices=(0, 1, 2), help="设置连续对焦响应: 0=快速 1=中等 2=稳健")
@@ -1759,8 +2196,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.self_test:
         return run_self_test()
 
-    adb = AdbClient(discover_adb(args.adb), serial=args.serial, socket_spec=args.adb_socket)
     payload_dir = Path(args.payload).expanduser()
+    if args.simulate_stock:
+        return 0 if op_simulate_stock_dry_run(payload_dir) else 1
+
+    adb = AdbClient(discover_adb(args.adb), serial=args.serial, socket_spec=args.adb_socket)
 
     try:
         if args.enable_adb:
@@ -1773,11 +2213,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0 if op_set_blackbox_pref(adb, "x2d-afc-tracking.txt", f"X2DTRK1 {args.set_3d_tracking}\\n", f"3D 追踪对焦={args.set_3d_tracking}") else 1
         if args.set_liveview_timeout is not None:
             return 0 if op_set_blackbox_pref(adb, "x2d-liveview-timeout.txt", f"X2DLV1 {args.set_liveview_timeout}\\n", f"取景超时={args.set_liveview_timeout}s") else 1
-        if args.install:
+        if args.install or args.dry_run:
             if not adb.devices():
                 if not op_enable_adb(adb):
                     return 1
-            return 0 if op_install(adb, payload_dir, assume_yes=args.yes) else 1
+            return 0 if op_install(
+                adb,
+                payload_dir,
+                assume_yes=args.yes,
+                dry_run=args.dry_run,
+                allow_unknown_files=args.allow_unknown_files,
+            ) else 1
         if args.uninstall:
             return 0 if op_uninstall(adb, assume_yes=args.yes) else 1
         return run_tui(adb, payload_dir)
