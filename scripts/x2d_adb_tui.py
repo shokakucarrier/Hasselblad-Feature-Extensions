@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 IS_WINDOWS = sys.platform.startswith("win")
+IS_MACOS = sys.platform == "darwin"
 ROOT = Path(__file__).resolve().parents[1]
 
 # X2D 100C 4.2.0 USB identity & WinUSB Vendor Interface 3 GUID
@@ -540,6 +541,7 @@ def find_libusb_library() -> Optional[str]:
             "/usr/lib/libusb-1.0.so.0",
             "/opt/homebrew/lib/libusb-1.0.dylib",
             "/usr/local/lib/libusb-1.0.dylib",
+            "/opt/local/lib/libusb-1.0.dylib",
         ])
     for path in candidates:
         try:
@@ -866,6 +868,8 @@ def open_x2d_usb_wire():
         return
     lib = find_libusb_library()
     if not lib:
+        if IS_MACOS:
+            raise UsbError("未找到 libusb-1.0 动态库 (macOS 请运行: brew install libusb)")
         raise UsbError("未找到 libusb-1.0 动态库 (Linux 请安装 libusb-1.0-0)")
     with LibusbWire(lib) as lw:
         yield lw
@@ -1212,7 +1216,9 @@ def op_enable_adb(adb: AdbClient, wait_seconds: int = 25) -> bool:
                     print("    已发送重枚举指令（USB 短暂断开属正常现象）。")
     except UsbError as e:
         print(red(f"  ✗ USB Interface 3 通信失败: {e}"))
-        if not IS_WINDOWS and os.geteuid() != 0:
+        if IS_MACOS:
+            print(yellow("    提示(macOS): 请先运行 'brew install libusb'，并完全退出 Phocus / 照片(Photos) / 图像捕捉(Image Capture) 后重试。"))
+        elif not IS_WINDOWS and os.geteuid() != 0:
             _print_linux_udev_hint()
         elif IS_WINDOWS:
             print(yellow("    提示(Windows): 请先完全退出 Phocus 并确保相机已开机且数据线直连主板 USB 口；如驱动异常请检查设备管理器中的 Hasselblad 接口。"))

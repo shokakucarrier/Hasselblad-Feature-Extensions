@@ -100,6 +100,9 @@ install_local_adb() {
         return 1
     fi
     chmod +x "$LOCAL_ADB_DIR/adb"
+    if [ "$os_name" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
+        xattr -dr com.apple.quarantine "$LOCAL_ADB_DIR" 2>/dev/null || true
+    fi
     echo "[OK] Installed local adb: $LOCAL_ADB_DIR/adb" >&2
     ADB_BIN="$LOCAL_ADB_DIR/adb"
 }
@@ -146,7 +149,7 @@ for arg in "$@"; do
 done
 
 if [ "$HAS_MODE" -eq 0 ]; then
-    PASS_ARGS=(--install "${PASS_ARGS[@]}")
+    PASS_ARGS=(--install ${PASS_ARGS[@]+"${PASS_ARGS[@]}"})
 fi
 
-exec "$PYTHON_BIN" "$TUI_SCRIPT" "${ADB_ARGS[@]}" "${PASS_ARGS[@]}"
+exec "$PYTHON_BIN" "$TUI_SCRIPT" ${ADB_ARGS[@]+"${ADB_ARGS[@]}"} ${PASS_ARGS[@]+"${PASS_ARGS[@]}"}
