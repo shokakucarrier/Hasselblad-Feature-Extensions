@@ -29,7 +29,9 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
+import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -223,6 +225,13 @@ ANSI_ENABLED = True
 
 def init_terminal() -> None:
     global ANSI_ENABLED
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     if IS_WINDOWS:
         try:
             k32 = C.windll.kernel32
@@ -574,7 +583,10 @@ class LibusbWire:
     @staticmethod
     def _check(rc: int, stage: str) -> None:
         if rc < 0:
-            hint = "请检查 USB 权限(Linux 可用 sudo 或 udev 规则)并关闭 Phocus"
+            if sys.platform.startswith("linux"):
+                hint = "请检查 USB 权限 (配置 udev 规则或使用 sudo) 并确认无其他程序占用相机"
+            else:
+                hint = "请检查 USB 权限并完全退出 Phocus"
             raise UsbError(f"{stage} (libusb={rc}) — {hint}")
 
     def __enter__(self) -> "LibusbWire":
@@ -611,7 +623,8 @@ class LibusbWire:
                 self._check(self.lib.libusb_open(matches[0], C.byref(self.handle)), "USB_OPEN")
                 drv = self.lib.libusb_kernel_driver_active(self.handle, 3)
                 if drv == 1:
-                    raise UsbError("USB_INTERFACE_BUSY: 请先关闭 Phocus")
+                    busy_hint = "请关闭占用相机的进程 (Linux 下如 ModemManager 等)" if sys.platform.startswith("linux") else "请先完全退出 Phocus"
+                    raise UsbError(f"USB_INTERFACE_BUSY: {busy_hint}")
                 self._check(self.lib.libusb_claim_interface(self.handle, 3), "USB_CLAIM")
                 self.claimed = True
             finally:
@@ -876,6 +889,7 @@ def discover_adb(explicit: Optional[str] = None) -> Optional[str]:
             candidates.append(str(Path(val) / "platform-tools" / exe))
     home = Path.home()
     candidates.extend([
+        str(ROOT / ".tools" / "platform-tools" / exe),
         str(ROOT / "platform-tools" / exe),
         str(home / "Android" / "Sdk" / "platform-tools" / exe),
     ])
@@ -887,6 +901,53 @@ def discover_adb(explicit: Optional[str] = None) -> Optional[str]:
         if c and Path(c).is_file():
             return str(Path(c))
     return None
+
+
+def install_local_adb() -> str:
+    """Download official Google Android platform-tools into .tools/platform-tools/ using stdlib only."""
+    import urllib.request
+
+    sys_name = platform.system()
+    if IS_WINDOWS:
+        url = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
+        exe = "adb.exe"
+    elif sys_name == "Linux":
+        url = "https://dl.google.com/android/repository/platform-tools-latest-linux.zip"
+        exe = "adb"
+    elif sys_name == "Darwin":
+        url = "https://dl.google.com/android/repository/platform-tools-latest-darwin.zip"
+        exe = "adb"
+    else:
+        raise RuntimeError(f"不支持自动下载 adb 的系统: {sys_name}，请手动安装 Android platform-tools")
+
+    tools_dir = ROOT / ".tools"
+    local_dir = tools_dir / "platform-tools"
+    local_adb = local_dir / exe
+    tools_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = tools_dir / "platform-tools.zip"
+    print(cyan(f"[INFO] 未检测到系统 {exe}，正在从 Google 官方源下载 Android platform-tools 到 {local_dir} ..."))
+    try:
+        with urllib.request.urlopen(url, timeout=180) as resp, zip_path.open("wb") as out:
+            shutil.copyfileobj(resp, out)
+    except Exception as e:
+        zip_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"下载 Android platform-tools 失败: {e}\n"
+            f"  请检查网络或代理 (HTTPS_PROXY)，也可手动下载解压 platform-tools 到: {local_dir}"
+        ) from None
+    try:
+        if local_dir.exists():
+            shutil.rmtree(local_dir)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(tools_dir)
+    finally:
+        zip_path.unlink(missing_ok=True)
+    if not local_adb.is_file():
+        raise RuntimeError(f"解压后的 platform-tools 中未找到 {exe}")
+    if not IS_WINDOWS:
+        local_adb.chmod(local_adb.stat().st_mode | 0o111)
+    print(green(f"[OK] 已自动安装本地 adb: {local_adb}"))
+    return str(local_adb)
 
 
 class AdbClient:
@@ -941,15 +1002,42 @@ class AdbClient:
                 out.append((parts[0], parts[1]))
         return out
 
+    def get_device_prop(self, serial: str, prop: str) -> str:
+        if not self.adb_bin:
+            return ""
+        cmd = [self.adb_bin]
+        if self.socket_spec:
+            cmd.extend(["-L", self.socket_spec])
+        cmd.extend(["-s", serial, "shell", "getprop", prop])
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=5, errors="replace")
+            return r.stdout.strip() if r.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    def find_x2d_device(self) -> Tuple[Optional[str], List[Tuple[str, str]]]:
+        """Return (x2d_serial_or_None, all_adb_devices). Avoids hijacking unrelated phones/emulators."""
+        all_devs = self.devices()
+        online = [s for s, st in all_devs if st == "device"]
+        if self.serial:
+            return (self.serial if self.serial in online else None), all_devs
+        for ser in online:
+            dev = self.get_device_prop(ser, "ro.product.device")
+            if dev == "eagle2_ec1706_native":
+                return ser, all_devs
+        return None, all_devs
+
     def ensure_connected(self) -> str:
-        devs = [(s, st) for s, st in self.devices() if st == "device"]
-        if not devs:
+        x2d_ser, all_devs = self.find_x2d_device()
+        if x2d_ser:
+            self.serial = x2d_ser
+            return self.serial
+        online = [(s, st) for s, st in all_devs if st == "device"]
+        if not online:
             raise RuntimeError("未检测到在线的 ADB 设备，请先执行「开启机内 ADB」或检查 USB 线连接。")
         if self.serial:
-            if not any(s == self.serial for s, _ in devs):
-                raise RuntimeError(f"指定的 ADB 序列号 {self.serial} 未在线。")
-            return self.serial
-        self.serial = devs[0][0]
+            raise RuntimeError(f"指定的 ADB 序列号 {self.serial} 未在线。")
+        self.serial = online[0][0]
         return self.serial
 
     def shell(self, command: str, timeout: int = 30) -> Tuple[int, str, str]:
@@ -1029,6 +1117,64 @@ def discover_payload_items(payload_dir: Path) -> List[Dict[str, str]]:
             items.append({"local": str(candidate), "remote": remote, "mode": mode, "name": name, "source": "scan"})
     return items
 
+@contextmanager
+def resolve_payload_source(raw_path: Path):
+    """
+    Resolve a payload directory or .zip release bundle into a local directory.
+    Also falls back to ./deploy or ./payload if the default outputs/deploy is absent.
+    """
+    default_dir = ROOT / "outputs" / "deploy"
+    p = raw_path
+    if not p.exists() and p == default_dir:
+        for alt in (ROOT / "deploy", ROOT / "payload"):
+            if alt.is_dir():
+                p = alt
+                break
+    if p.is_file() and p.suffix.lower() == ".zip":
+        with tempfile.TemporaryDirectory(prefix="x2d_payload_") as td:
+            td_path = Path(td)
+            with zipfile.ZipFile(p, "r") as zf:
+                zf.extractall(td_path)
+            resolved = td_path
+            manifests = sorted(td_path.rglob("deploy_manifest.json"))
+            if manifests:
+                resolved = manifests[0].parent
+            else:
+                so_hits = sorted(td_path.rglob("libx2d_*.so"))
+                if so_hits:
+                    resolved = so_hits[0].parent
+            yield resolved
+            return
+    yield p
+
+
+def preflight_payload(payload_dir: Path) -> bool:
+    """Fail-fast check before touching camera USB so users don't trigger ADB only to fail on missing payload."""
+    if not payload_dir.is_dir():
+        print(red(f"\n  ✗ 产物目录不存在: {payload_dir}"))
+        print(yellow("    - 普通用户: 请从 GitHub Releases 下载预编译包，解压后使用，或直接指定 --payload <bundle.zip>"))
+        print(yellow("    - 开发者: 请先运行 python3 scripts/build_x2d_payload.py 编译产物到 outputs/deploy/"))
+        return False
+    items = discover_payload_items(payload_dir)
+    if not items:
+        print(red(f"\n  ✗ 产物目录中未发现可安装的 X2D 扩展二进制: {payload_dir}"))
+        print(yellow("    请确认目录内包含 deploy_manifest.json 或编译好的 libx2d_*.so，或通过 --payload 指定正确路径。"))
+        return False
+    return True
+
+
+def _print_linux_udev_hint() -> None:
+    rule = 'SUBSYSTEM=="usb", ATTR{idVendor}=="2756", ATTR{idProduct}=="0009", MODE="0666"'
+    print(yellow("    提示(Linux): 推荐配置 udev 规则免 sudo 访问相机 (复制以下一行到终端执行):"))
+    print(dim(f"      echo '{rule}' | sudo tee /etc/udev/rules.d/51-hasselblad-x2d.rules && sudo udevadm control --reload-rules && sudo udevadm trigger"))
+    print(dim("      依赖库: Ubuntu/Debian: libusb-1.0-0 | Fedora: libusb1 | Arch: libusb"))
+
+
+def _print_windows_adb_driver_hint() -> None:
+    print(yellow("    Windows 驱动提示: 相机 VID=2756 不在默认 inf 白名单内，若设备管理器出现带黄叹号的未知设备:"))
+    print(dim("      右键未知设备 -> 更新驱动程序 -> 浏览我的电脑 -> 让我从计算机上的可用驱动程序列表中选取"))
+    print(dim("      -> Android Device -> Android Composite ADB Interface (需先安装 Google USB Driver)"))
+
 
 # ---------------------------------------------------------------------------
 # Core Operations: Enable ADB, Diagnose, Install, Quick Settings, Uninstall
@@ -1036,11 +1182,16 @@ def discover_payload_items(payload_dir: Path) -> List[Dict[str, str]]:
 
 def op_enable_adb(adb: AdbClient, wait_seconds: int = 25) -> bool:
     print(bold("\n[1] 检查现有 ADB 连接..."))
-    devs = [(s, st) for s, st in adb.devices() if st == "device"]
-    if devs:
-        print(green(f"  ✓ ADB 已在线: {devs[0][0]}"))
-        adb.serial = devs[0][0]
+    x2d_ser, all_devs = adb.find_x2d_device()
+    if x2d_ser:
+        print(green(f"  ✓ X2D 100C ADB 已在线: {x2d_ser}"))
+        adb.serial = x2d_ser
         return True
+    other_online = [s for s, st in all_devs if st == "device"]
+    if other_online:
+        print(dim(f"  (检测到其他非 X2D 的 ADB 设备: {', '.join(other_online)}，将忽略并继续尝试开启 X2D 机内 ADB)"))
+    if any(st == "no permissions" for _, st in all_devs):
+        print(yellow("  ! 检测到无权限的 ADB 设备 (no permissions)，请检查 udev 规则或使用 sudo。"))
 
     print(bold("[2] 通过 X2D USB Interface 3 开启机内 ADB..."))
     try:
@@ -1062,26 +1213,36 @@ def op_enable_adb(adb: AdbClient, wait_seconds: int = 25) -> bool:
     except UsbError as e:
         print(red(f"  ✗ USB Interface 3 通信失败: {e}"))
         if not IS_WINDOWS and os.geteuid() != 0:
-            print(yellow("    提示(Linux): 尝试使用 sudo 运行本脚本，或配置 udev 规则:"))
-            print(dim('      SUBSYSTEM=="usb", ATTR{idVendor}=="2756", ATTR{idProduct}=="0009", MODE="0666"'))
+            _print_linux_udev_hint()
         elif IS_WINDOWS:
-            print(yellow("    提示(Windows): 请先关闭 Phocus 并确保相机处于开机状态；如驱动异常请确认设备管理器中的 Hasselblad 接口。"))
+            print(yellow("    提示(Windows): 请先完全退出 Phocus 并确保相机已开机且数据线直连主板 USB 口；如驱动异常请检查设备管理器中的 Hasselblad 接口。"))
         return False
 
-    print(bold(f"[3] 等待 ADB 设备上线 (最多 {wait_seconds} 秒)..."))
+    print(bold(f"[3] 等待 X2D ADB 设备上线 (最多 {wait_seconds} 秒)..."))
+    warned_states = set()
     for sec in range(1, wait_seconds + 1):
         time.sleep(1.0)
-        devs = [(s, st) for s, st in adb.devices() if st == "device"]
-        if devs:
-            adb.serial = devs[0][0]
-            print(green(f"  ✓ ADB 已上线: {adb.serial} (耗时 {sec}s)"))
+        x2d_ser, cur_devs = adb.find_x2d_device()
+        if x2d_ser:
+            adb.serial = x2d_ser
+            print(green(f"  ✓ X2D ADB 已上线: {adb.serial} (耗时 {sec}s)"))
             return True
+        for ser, st in cur_devs:
+            if st == "no permissions" and "no permissions" not in warned_states:
+                warned_states.add("no permissions")
+                print(red(f"  ✗ 检测到 ADB 设备但无访问权限 ({ser}: no permissions)！"))
+                if not IS_WINDOWS:
+                    _print_linux_udev_hint()
+                return False
+            if st in ("unauthorized", "offline") and st not in warned_states:
+                warned_states.add(st)
+                print(yellow(f"    发现 ADB 设备状态为 {st} ({ser})，继续等待就绪..."))
         if sec % 5 == 0:
             print(dim(f"    等待中... ({sec}/{wait_seconds}s)"))
 
-    print(red("  ✗ 超时未检测到 ADB 设备。"))
+    print(red("  ✗ 超时未检测到 X2D ADB 设备。"))
     if IS_WINDOWS:
-        print(yellow("    Windows 提示: 请在设备管理器检查「Android Composite ADB Interface」是否已安装 Google USB Driver。"))
+        _print_windows_adb_driver_hint()
     else:
         print(yellow("    Linux/WSL2 提示: 若在 WSL2 下，重枚举后可能需要在 Windows 端重新 usbipd attach。"))
     return False
@@ -1722,6 +1883,7 @@ def op_install(
 
     if not assume_yes and sys.stdin.isatty():
         print(yellow("\n  警告: 修改相机 /system 分区存在风险。安装过程绝不修改 5 个原厂核心程序，并会在完成后强制重新挂载 /system 为只读。"))
+        print(yellow("  注意: 请确保相机电量充足，写入期间切勿断电或拔掉 USB 数据线。"))
         if not ask_yes_no("  确认开始写入上述变更到相机?", default=False):
             print("  已取消安装。")
             return False
@@ -1815,15 +1977,22 @@ def op_install(
     run_priv_cmds(adb, ["start camera-service; sleep 3; start camera-gui; echo STARTED"])
     print("  已重启相机服务，等待 UI 就绪 (约 15 秒)...")
     time.sleep(15)
+    ui_ready_ok = False
+    last_ui_msg = ""
     for attempt in range(3):
         _, ures = run_priv_cmds(adb, ["/system/bin/x2d-native-flow ui-ready 2>&1; true"])
-        if "NATIVE_UI_READY_CURRENT_REQUEST" in ures[0]:
-            print(green(f"  ✓ UI 就绪验证通过: {ures[0].strip()}"))
+        last_ui_msg = ures[0].strip()
+        if "NATIVE_UI_READY_CURRENT_REQUEST" in last_ui_msg:
+            print(green(f"  ✓ UI 就绪验证通过: {last_ui_msg}"))
+            ui_ready_ok = True
             break
         if attempt < 2:
             time.sleep(5)
+    if not ui_ready_ok:
+        print(yellow(f"  ! 警告: UI 就绪探针未在预期时间内返回就绪 ({last_ui_msg or '无输出'})，建议关机重启相机后检查屏幕显示。"))
     print(green("  ✓ 全部文件 SHA-256、SELinux 标签、5/5 原厂核心守护与 /system 只读挂载校验通过！"))
     op_diagnose(adb, auto_clean=False)
+    print(green("\n  ✓ 安装完成！现在可以安全拔掉 USB 数据线；建议关机并重新开机一次使全部扩展（含存储扩展）彻底生效（重启后机内 ADB 会自动关闭）。"))
     return True
 
 
@@ -1888,18 +2057,18 @@ def op_uninstall(adb: AdbClient, assume_yes: bool = False) -> bool:
         "start camera-service; start camera-gui; true",
     ])
     try:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
         _, res = run_priv_cmds(adb, cmds)
         if "UNINSTALL_OK" not in res[-2]:
             print(red(f"  ✗ 卸载未完成: {res[-2]}"))
             return False
     finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
         try:
             run_priv_cmds(adb, [f"rm -rf {stage}; sync; mount -o remount,ro /system 2>/dev/null; true"])
         except Exception:
             adb.shell(f"rm -rf {stage}; sync; mount -o remount,ro /system 2>/dev/null; true")
 
-    print(green("  ✓ 已安全移除扩展并重新挂载 /system 为只读，建议随后重启相机一次使 init 配置彻底生效。"))
+    print(green("  ✓ 已安全移除扩展并重新挂载 /system 为只读，现在可以安全拔线，建议重启相机一次使 init 配置彻底生效。"))
     return True
 
 
@@ -1907,18 +2076,30 @@ def op_uninstall(adb: AdbClient, assume_yes: bool = False) -> bool:
 # Interactive Cross-Platform TUI
 # ---------------------------------------------------------------------------
 
-def render_menu(adb: AdbClient, payload_dir: Path, selected: int, status_note: str) -> None:
+def _query_conn_label(adb: AdbClient) -> str:
+    x2d_ser, all_devs = adb.find_x2d_device()
+    if x2d_ser:
+        adb.serial = x2d_ser
+        return green(f"在线 ({x2d_ser})")
+    if any(st == "no permissions" for _, st in all_devs):
+        return red("无权限 (no permissions，请检查 udev 规则或 sudo)")
+    others = [s for s, st in all_devs if st == "device"]
+    if others:
+        return yellow(f"未检测到 X2D (已忽略其他设备: {others[0]}，请选 1 开启 ADB)")
+    return yellow("未连接 (请先选 1 开启 ADB，或按 R 刷新)")
+
+
+def render_menu(adb: AdbClient, payload_dir: Path, selected: int, status_note: str, conn_label: str) -> None:
     clear_screen()
-    devs = [(s, st) for s, st in adb.devices() if st == "device"]
-    conn = green(f"在线 ({devs[0][0]})") if devs else yellow("未连接 (请先选 1 开启 ADB)")
     os_name = f"{platform.system()} {platform.machine()}"
+    payload_ok = payload_dir.is_dir() or (payload_dir.is_file() and payload_dir.suffix.lower() == ".zip")
 
     print(bold(cyan("╔══════════════════════════════════════════════════════════════╗")))
     print(bold(cyan("║  Hasselblad X2D 100C (4.2.0) — 跨平台 ADB 扩展管理终端 (TUI) ║")))
     print(bold(cyan("╚══════════════════════════════════════════════════════════════╝")))
     print(f"  主机环境 : {os_name}   |  ADB 工具 : {adb.adb_bin or red('未找到')}")
-    print(f"  相机 ADB : {conn}")
-    print(f"  产物目录 : {payload_dir} ({green('存在') if payload_dir.is_dir() else dim('未就绪')})")
+    print(f"  相机 ADB : {conn_label}")
+    print(f"  产物路径 : {payload_dir} ({green('就绪') if payload_ok else dim('未就绪')})")
     if status_note:
         print(f"  最近状态 : {status_note}")
     print(dim("────────────────────────────────────────────────────────────────"))
@@ -1943,7 +2124,7 @@ def render_menu(adb: AdbClient, payload_dir: Path, selected: int, status_note: s
             if desc:
                 print(dim(f"       {desc}"))
     print(dim("────────────────────────────────────────────────────────────────"))
-    print(dim("  操作: ↑/↓ 选择, Enter 确认, 或直接按 1-6 / Q 退出"))
+    print(dim("  操作: ↑/↓ 选择, Enter 确认, R 刷新连接状态, 或直接按 1-6 / Q 退出"))
 
 
 def submenu_quick_settings(adb: AdbClient) -> None:
@@ -1997,8 +2178,8 @@ def show_help(adb: AdbClient, payload_dir: Path) -> None:
   2. Windows 使用要点:
      - 本工具直接调用 Windows 内置 WinUSB (setupapi.dll + winusb.dll) 开启机内 ADB，
        无需安装任何第三方 Python 包，也无需运行 Phocus。
-     - 若开启 ADB 后设备管理器中出现未知 Android 设备，安装 Google USB Driver 即可。
-     - 在 PowerShell 运行根目录的 .\\install.ps1（或 .\\install.ps1 --tui）。
+     - 若开启 ADB 后设备管理器中出现未知 Android 设备，安装 Google USB Driver 后手动选 Android Composite ADB Interface。
+     - 直接双击根目录 install.bat，或在终端运行 .\\install.bat（或 .\\install.bat --tui）。
 
   3. Linux / macOS / WSL2 使用要点:
      - 依赖系统 libusb-1.0（Ubuntu/Debian: sudo apt install libusb-1.0-0）；无系统 adb 时由 ./install.sh 自动下载。
@@ -2016,11 +2197,21 @@ def show_help(adb: AdbClient, payload_dir: Path) -> None:
     pause_prompt()
 
 
+def ensure_x2d_adb_ready(adb: AdbClient) -> bool:
+    """Ensure X2D ADB is online, automatically enabling it via USB Interface 3 if needed."""
+    x2d_ser, _ = adb.find_x2d_device()
+    if x2d_ser:
+        adb.serial = x2d_ser
+        return True
+    return op_enable_adb(adb)
+
+
 def run_tui(adb: AdbClient, payload_dir: Path) -> int:
     selected = 0
     note = ""
+    conn_label = _query_conn_label(adb)
     while True:
-        render_menu(adb, payload_dir, selected, note)
+        render_menu(adb, payload_dir, selected, note, conn_label)
         try:
             key = read_key()
         except KeyboardInterrupt:
@@ -2031,6 +2222,10 @@ def run_tui(adb: AdbClient, payload_dir: Path) -> int:
             continue
         if key == "DOWN":
             selected = (selected + 1) % 7
+            continue
+        if key == "r":
+            conn_label = _query_conn_label(adb)
+            note = cyan("已刷新 ADB 连接状态")
             continue
         if key in ("1", "2", "3", "4", "5", "6"):
             selected = int(key) - 1
@@ -2047,27 +2242,39 @@ def run_tui(adb: AdbClient, payload_dir: Path) -> int:
                 note = green("ADB 已就绪") if ok else red("开启 ADB 失败")
                 pause_prompt()
             elif selected == 1:
-                if not adb.devices():
-                    print(yellow("\nADB 尚未在线，先自动尝试开启机内 ADB..."))
-                    if not op_enable_adb(adb):
+                custom = input(f"\n产物目录或 .zip 包 [回车使用 {payload_dir}]: ").strip() if sys.stdin.isatty() else ""
+                raw_p = Path(custom).expanduser() if custom else payload_dir
+                with resolve_payload_source(raw_p) as resolved_dir:
+                    if not preflight_payload(resolved_dir):
+                        note = red("产物未就绪")
+                        pause_prompt()
+                    elif not ensure_x2d_adb_ready(adb):
                         note = red("ADB 未连接")
                         pause_prompt()
-                        continue
-                custom = input(f"\n产物目录 [回车使用 {payload_dir}]: ").strip() if sys.stdin.isatty() else ""
-                pdir = Path(custom).expanduser() if custom else payload_dir
-                ok = op_install(adb, pdir)
-                note = green("安装/更新成功") if ok else red("安装未完成")
-                pause_prompt()
+                    else:
+                        ok = op_install(adb, resolved_dir)
+                        note = green("安装/更新成功") if ok else red("安装未完成")
+                        pause_prompt()
             elif selected == 2:
-                submenu_quick_settings(adb)
-                note = cyan("已访问参数设置")
+                if ensure_x2d_adb_ready(adb):
+                    submenu_quick_settings(adb)
+                    note = cyan("已访问参数设置")
+                else:
+                    note = red("ADB 未连接")
+                    pause_prompt()
             elif selected == 3:
-                ok = op_diagnose(adb, auto_clean=False)
-                note = green("诊断通过") if ok else yellow("诊断发现告警")
+                if ensure_x2d_adb_ready(adb):
+                    ok = op_diagnose(adb, auto_clean=False)
+                    note = green("诊断通过") if ok else yellow("诊断发现告警")
+                else:
+                    note = red("ADB 未连接")
                 pause_prompt()
             elif selected == 4:
-                ok = op_uninstall(adb)
-                note = green("卸载完成") if ok else yellow("卸载取消或失败")
+                if ensure_x2d_adb_ready(adb):
+                    ok = op_uninstall(adb)
+                    note = green("卸载完成") if ok else yellow("卸载取消或失败")
+                else:
+                    note = red("ADB 未连接")
                 pause_prompt()
             elif selected == 5:
                 show_help(adb, payload_dir)
@@ -2078,6 +2285,7 @@ def run_tui(adb: AdbClient, payload_dir: Path) -> int:
             print(red(f"\n发生错误: {e}"))
             note = red(str(e)[:60])
             pause_prompt()
+        conn_label = _query_conn_label(adb)
 
 
 # ---------------------------------------------------------------------------
@@ -2167,6 +2375,14 @@ def run_self_test() -> int:
     for forbidden in LEGACY_SHUTTER_FILES:
         assert forbidden not in set(m["target_extension_files"])
 
+    # 9. .zip payload bundle resolution check
+    with tempfile.TemporaryDirectory() as td:
+        zp = Path(td) / "bundle.zip"
+        with zipfile.ZipFile(zp, "w") as zf:
+            zf.writestr("outputs/deploy/libx2d_afc_track.so", b"\x7fELF" + b"\x00" * 60)
+        with resolve_payload_source(zp) as rdir:
+            assert (rdir / "libx2d_afc_track.so").is_file()
+
     print("X2D_ADB_TUI_SELF_TEST_PASS")
     return 0
 
@@ -2177,7 +2393,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--adb", help="显式指定 adb / adb.exe 路径")
     ap.add_argument("--adb-socket", help="可选 ADB server socket (例如 WSL2 下的 localabstract:adb-server)")
     ap.add_argument("--serial", help="指定 ADB 设备序列号")
-    ap.add_argument("--payload", default=str(ROOT / "outputs" / "deploy"), help="编译产物目录 (默认 outputs/deploy)")
+    ap.add_argument("--payload", default=str(ROOT / "outputs" / "deploy"), help="编译产物目录或 .zip 发布包 (默认 outputs/deploy)")
+    ap.add_argument("--tui", action="store_true", help="打开交互式菜单 (诊断、快捷调参、安全卸载)")
     ap.add_argument("--enable-adb", action="store_true", help="仅开启机内 USB ADB 并等待上线")
     ap.add_argument("--diagnose", action="store_true", help="执行非交互式健康诊断")
     ap.add_argument("--cleanup", action="store_true", help="诊断并自动清理调试残留 (不触碰 DCIM)")
@@ -2191,42 +2408,72 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--set-3d-tracking", type=int, choices=(0, 1), help="设置 3D 追踪对焦: 0=关闭 1=开启")
     ap.add_argument("--set-liveview-timeout", type=int, choices=(0, 10, 20, 30, 60, 120, 300), help="设置取景超时秒数 (0=永不)")
     ap.add_argument("--self-test", action="store_true", help="运行离线自检 (不连接相机)")
+    ap.add_argument("--default-install", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--auto-adb", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
 
     if args.self_test:
         return run_self_test()
 
-    payload_dir = Path(args.payload).expanduser()
+    payload_raw = Path(args.payload).expanduser()
     if args.simulate_stock:
-        return 0 if op_simulate_stock_dry_run(payload_dir) else 1
+        with resolve_payload_source(payload_raw) as pdir:
+            return 0 if op_simulate_stock_dry_run(pdir) else 1
 
-    adb = AdbClient(discover_adb(args.adb), serial=args.serial, socket_spec=args.adb_socket)
+    has_explicit_mode = any([
+        args.tui, args.enable_adb, args.diagnose, args.cleanup, args.install,
+        args.dry_run, args.uninstall, args.set_afc_response is not None,
+        args.set_3d_tracking is not None, args.set_liveview_timeout is not None,
+    ])
+    if args.default_install and not has_explicit_mode:
+        args.install = True
+
+    adb_bin = discover_adb(args.adb)
+    if not adb_bin and args.auto_adb:
+        try:
+            adb_bin = install_local_adb()
+        except RuntimeError as e:
+            print(red(f"\n错误: {e}"))
+            return 1
+    adb = AdbClient(adb_bin, serial=args.serial, socket_spec=args.adb_socket)
 
     try:
         if args.enable_adb:
             return 0 if op_enable_adb(adb) else 1
         if args.diagnose or args.cleanup:
+            if not ensure_x2d_adb_ready(adb):
+                return 1
             return 0 if op_diagnose(adb, auto_clean=args.cleanup) else 1
         if args.set_afc_response is not None:
+            if not ensure_x2d_adb_ready(adb):
+                return 1
             return 0 if op_set_blackbox_pref(adb, "x2d-afc-response.txt", f"X2DAFC1 {args.set_afc_response}\\n", f"连续对焦响应={args.set_afc_response}") else 1
         if args.set_3d_tracking is not None:
+            if not ensure_x2d_adb_ready(adb):
+                return 1
             return 0 if op_set_blackbox_pref(adb, "x2d-afc-tracking.txt", f"X2DTRK1 {args.set_3d_tracking}\\n", f"3D 追踪对焦={args.set_3d_tracking}") else 1
         if args.set_liveview_timeout is not None:
+            if not ensure_x2d_adb_ready(adb):
+                return 1
             return 0 if op_set_blackbox_pref(adb, "x2d-liveview-timeout.txt", f"X2DLV1 {args.set_liveview_timeout}\\n", f"取景超时={args.set_liveview_timeout}s") else 1
         if args.install or args.dry_run:
-            if not adb.devices():
-                if not op_enable_adb(adb):
+            with resolve_payload_source(payload_raw) as pdir:
+                if not preflight_payload(pdir):
                     return 1
-            return 0 if op_install(
-                adb,
-                payload_dir,
-                assume_yes=args.yes,
-                dry_run=args.dry_run,
-                allow_unknown_files=args.allow_unknown_files,
-            ) else 1
+                if not ensure_x2d_adb_ready(adb):
+                    return 1
+                return 0 if op_install(
+                    adb,
+                    pdir,
+                    assume_yes=args.yes,
+                    dry_run=args.dry_run,
+                    allow_unknown_files=args.allow_unknown_files,
+                ) else 1
         if args.uninstall:
+            if not ensure_x2d_adb_ready(adb):
+                return 1
             return 0 if op_uninstall(adb, assume_yes=args.yes) else 1
-        return run_tui(adb, payload_dir)
+        return run_tui(adb, payload_raw)
     except KeyboardInterrupt:
         print("\n已取消。")
         return 130

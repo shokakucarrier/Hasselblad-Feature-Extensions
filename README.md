@@ -6,7 +6,7 @@
 
 ## 文档导航
 
-1. **[安装、构建与使用指南](docs/INSTALL.md)**：单文件一键安装（`install.sh` / `install.ps1`）、自动安装本地 `adb`、4.2.0 原厂全盘基线校验、`--dry-run` / `--simulate-stock` 预演、源码编译与安全卸载。
+1. **[安装、构建与使用指南](docs/INSTALL.md)**：单文件一键安装（`install.sh` / `install.bat`）、自动安装本地 `adb`、4.2.0 原厂全盘基线校验、`--dry-run` / `--simulate-stock` 预演、源码编译与安全卸载。
 2. **[AF-C Rev 16 技术架构与参考资料](docs/AFC_TUNING.md)**：7 路 `libaaa.so` 连续伺服钩子、60Hz 3D 追踪、零镜组移动被动锐度、EV 中性取景快门下限的设计思路与实证来源。
 
 ---
@@ -26,11 +26,13 @@
 
 ## 快速开始（Quick Start）
 
-仅需 **Python 3.9+**；优先使用系统 `adb`，若未安装 `adb` 则自动下载 Google 官方 `platform-tools` 到本地 `.tools/`：
+仅需 **Python 3.9+**；优先使用系统 `adb`，若未安装 `adb` 则自动下载 Google 官方 `platform-tools` 到本地 `.tools/`。
+
+> **产物准备**：源码仓库默认不包含编译后的二进制（`outputs/deploy/`）。普通用户请从 Releases 下载预编译发布包（解压后直接运行，或用 `--payload <bundle.zip>` 指定）；开发者可先按下方命令从源码构建。
 
 ```bash
-# Linux / macOS / WSL2（Windows PowerShell 请使用 .\install.ps1）
-./install.sh                   # 一键安装（自动开 ADB + 4.2.0 与 1069 项原厂全盘基线校验 + 确认写入）
+# Linux / macOS / WSL2（Windows 请直接双击 install.bat 或在终端运行 .\install.bat）
+./install.sh                   # 一键安装（自动校验产物 -> 开 ADB -> 4.2.0 与 1069 项原厂基线校验 -> 确认写入）
 ./install.sh --dry-run         # 连接相机执行只读预演（零写入，输出精确变更清单）
 ./install.sh --simulate-stock  # 离线模拟纯净 4.2.0 原厂相机完整安装，验证目标状态 100% 一致
 ./install.sh --tui             # 打开交互式菜单（诊断、快捷调参、安全卸载）
@@ -49,6 +51,6 @@ python3 scripts/check_sources.py                                         # 校�
 ## English Summary
 
 - **Target**: First-generation **Hasselblad X2D 100C (Firmware 4.2.0)** only. AF-S and still-photo exposure remain 100% stock untouched.
-- **One-Click Single-File Installer**: Run `./install.sh` (Linux/macOS/WSL2) or `.\install.ps1` (Windows PowerShell). Requires only **Python 3.9+**; uses system `adb` or auto-downloads official Android `platform-tools` into `.tools/`.
+- **One-Click Single-File Installer**: Run `./install.sh` (Linux/macOS/WSL2) or double-click / run `install.bat` (Windows). Requires only **Python 3.9+**; uses system `adb` or auto-downloads official Android `platform-tools` into `.tools/`.
 - **Strict Safety & Dry-Run**: Enforces firmware 4.2.0 identity, 5/5 immutable stock core binary SHA-256 guards, and full `/system` (1,069-file) stock baseline verification against [scripts/x2d_420_stock_manifest.json](scripts/x2d_420_stock_manifest.json). Use `--dry-run` (live read-only) or `--simulate-stock` (offline pure-stock simulation) to verify the exact target state before writing.
 - **Docs**: See [docs/INSTALL.md](docs/INSTALL.md) for full build/install/uninstall instructions and [docs/AFC_TUNING.md](docs/AFC_TUNING.md) for Rev 16 AF-C & 3D-Tracking technical architecture.

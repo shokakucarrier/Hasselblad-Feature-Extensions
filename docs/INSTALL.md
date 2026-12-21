@@ -8,23 +8,28 @@
 
 ### 1. 准备工作
 - **必备依赖**：本机安装 **Python 3.9+**（Windows 安装时勾选 `Add python.exe to PATH`）。
-- **ADB 工具**：优先使用系统 `adb`；若本机未安装 `adb`，`install.sh` / `install.ps1` 会自动从 Google 官方源下载对应平台的 `platform-tools` 到 `.tools/platform-tools/`。
-- **相机准备**：关闭 Phocus，用 USB 数据线直连 X2D 100C 并保持开机（建议先将息屏时间设为永不）。
-  - **Linux**：需安装 `libusb-1.0-0`（如 `sudo apt install -y libusb-1.0-0`），并用 `sudo` 运行或添加 udev 规则：
-    `SUBSYSTEM=="usb", ATTR{idVendor}=="2756", ATTR{idProduct}=="0009", MODE="0666"`
+- **产物包**：源码仓库默认不含预编译产物（`outputs/deploy/`）。普通用户请下载 Release 预编译包并解压（或直接通过 `--payload <bundle.zip>` 传入压缩包）；开发者可先按第三节从源码编译。
+- **ADB 工具**：优先使用系统 `adb`；若本机未安装 `adb`，`install.sh` / `install.bat` 会自动从 Google 官方源下载对应平台的 `platform-tools` 到 `.tools/platform-tools/`（如遇网络超时可配置代理 `HTTPS_PROXY` 或手动解压到该目录）。
+- **相机准备**：关闭 Phocus，确保相机电量充足，用 USB 数据线直连 X2D 100C 并保持开机（建议先将息屏时间设为永不）。
+  - **Linux**：需安装 `libusb`（Ubuntu/Debian: `sudo apt install -y libusb-1.0-0`；Fedora: `sudo dnf install -y libusb1`；Arch: `sudo pacman -S libusb`）。推荐配置 udev 规则免 `sudo` 访问：
+    ```bash
+    echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="2756", ATTR{idProduct}=="0009", MODE="0666"' | sudo tee /etc/udev/rules.d/51-hasselblad-x2d.rules && sudo udevadm control --reload-rules && sudo udevadm trigger
+    ```
   - **WSL2**：在 Windows 端 `usbipd attach --wsl --busid <BUSID>`；首次开启 ADB 重枚举后如被 Windows 接管需再次 attach。
-  - **Windows**：直接通过系统内置 WinUSB 与相机通信；首次开启 ADB 若设备管理器出现未知设备，安装官方 Google USB Driver 即可。
+  - **Windows**：直接双击根目录 **`install.bat`**，或在终端（CMD / PowerShell）运行 `.\install.bat`。本工具直接通过系统内置 WinUSB 与相机通信；首次开启 ADB 若设备管理器出现带黄叹号的未知设备，需先安装 Google USB Driver，再在设备管理器右键该设备 ->「更新驱动程序」->「浏览我的电脑」->「让我从计算机上的可用驱动程序列表中选取」-> 选择 `Android Device` -> `Android Composite ADB Interface`。
 
 ### 2. 运行命令
 
 ```bash
-# Linux / macOS / WSL2（Windows PowerShell 将 ./install.sh 替换为 .\install.ps1）
+# Linux / macOS / WSL2（Windows 请直接双击 install.bat 或在终端运行 .\install.bat）
 
 # 1) 推荐先运行只读预演：不改任何文件，检查 4.2.0 基线并列出精确变更计划
 ./install.sh --dry-run
 
-# 2) 一键安装全部 Rev 16 补丁（自动开 ADB -> 4.2.0 & 全盘基线校验 -> 确认写入 -> 校验重启）
+# 2) 一键安装全部 Rev 16 补丁（预检产物 -> 自动开 ADB -> 4.2.0 & 全盘基线校验 -> 确认写入 -> 校验重启）
 ./install.sh
+# 也可直接指定预编译 zip 发布包：
+./install.sh --payload /path/to/x2d-100c-4.2.0-rev16-adb-bundle.zip
 
 # 3) 离线验证（无需连接相机）：在虚拟纯净原厂 4.2.0 上模拟安装，确认可完整复刻目标状态
 ./install.sh --simulate-stock

@@ -27,6 +27,8 @@ done
 if [ -z "$PYTHON_BIN" ]; then
     echo "[ERROR] Python 3.9+ is required. Please install Python 3 first:" >&2
     echo "  Ubuntu/Debian: sudo apt-get install python3" >&2
+    echo "  Fedora:        sudo dnf install python3" >&2
+    echo "  Arch:          sudo pacman -S python" >&2
     echo "  macOS:         brew install python3" >&2
     exit 1
 fi
@@ -67,21 +69,39 @@ install_local_adb() {
 
     mkdir -p "$SCRIPT_DIR/.tools"
     zip_path="$SCRIPT_DIR/.tools/platform-tools.zip"
-    echo "[INFO] System 'adb' not found. Downloading official Android platform-tools to $LOCAL_ADB_DIR ..."
+    echo "[INFO] System 'adb' not found. Downloading official Android platform-tools to $LOCAL_ADB_DIR ..." >&2
+    local dl_ok=0
     if command -v curl >/dev/null 2>&1; then
-        curl -fSL --progress-bar "$url" -o "$zip_path"
+        if curl -fSL --connect-timeout 15 --max-time 180 --progress-bar "$url" -o "$zip_path" >&2; then
+            dl_ok=1
+        fi
     elif command -v wget >/dev/null 2>&1; then
-        wget -O "$zip_path" "$url"
+        if wget --timeout=15 --tries=2 -O "$zip_path" "$url" >&2; then
+            dl_ok=1
+        fi
     else
-        "$PYTHON_BIN" -c "import urllib.request, sys; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])" "$url" "$zip_path"
+        if "$PYTHON_BIN" -c "import urllib.request, sys; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])" "$url" "$zip_path" >&2; then
+            dl_ok=1
+        fi
+    fi
+
+    if [ "$dl_ok" -ne 1 ] || [ ! -s "$zip_path" ]; then
+        rm -f "$zip_path"
+        echo "[ERROR] 下载 Android platform-tools 失败。请检查网络或代理 (HTTPS_PROXY)，" >&2
+        echo "        也可手动安装系统 adb，或解压 platform-tools 到: $LOCAL_ADB_DIR" >&2
+        return 1
     fi
 
     rm -rf "$LOCAL_ADB_DIR"
-    "$PYTHON_BIN" -m zipfile -e "$zip_path" "$SCRIPT_DIR/.tools"
+    "$PYTHON_BIN" -m zipfile -e "$zip_path" "$SCRIPT_DIR/.tools" >&2
     rm -f "$zip_path"
+    if [ ! -f "$LOCAL_ADB_DIR/adb" ]; then
+        echo "[ERROR] 解压后的 platform-tools 中未找到 adb。" >&2
+        return 1
+    fi
     chmod +x "$LOCAL_ADB_DIR/adb"
-    echo "[OK] Installed local adb: $LOCAL_ADB_DIR/adb"
-    echo "$LOCAL_ADB_DIR/adb"
+    echo "[OK] Installed local adb: $LOCAL_ADB_DIR/adb" >&2
+    ADB_BIN="$LOCAL_ADB_DIR/adb"
 }
 
 # Only require adb when not running offline modes (--simulate-stock / --self-test / --help)
@@ -93,12 +113,13 @@ for arg in "$@"; do
 done
 
 ADB_ARGS=()
+ADB_BIN=""
 if [ "$NEED_ADB" -eq 1 ]; then
     if ADB_BIN="$(find_adb)"; then
         ADB_ARGS=(--adb "$ADB_BIN")
     else
-        ADB_BIN="$(install_local_adb | tail -n 1)"
-        if [ ! -x "$ADB_BIN" ]; then
+        install_local_adb
+        if [ -z "$ADB_BIN" ] || [ ! -x "$ADB_BIN" ]; then
             echo "[ERROR] Failed to install local adb. Please install Android platform-tools manually." >&2
             exit 1
         fi
@@ -108,12 +129,10 @@ fi
 
 # 3. Default to one-click --install when called with no arguments; support --tui for interactive menu
 PASS_ARGS=()
-USE_TUI=0
 HAS_MODE=0
 for arg in "$@"; do
     case "$arg" in
         --tui)
-            USE_TUI=1
             HAS_MODE=1
             ;;
         --install|--dry-run|--simulate-stock|--diagnose|--cleanup|--uninstall|--enable-adb|--self-test|-h|--help|--set-afc-response|--set-3d-tracking|--set-liveview-timeout)
