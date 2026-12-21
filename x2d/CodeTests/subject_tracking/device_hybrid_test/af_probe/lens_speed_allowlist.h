@@ -1,7 +1,7 @@
 #ifndef X2D_LENS_SPEED_ALLOWLIST_H
 #define X2D_LENS_SPEED_ALLOWLIST_H
 #include <stdint.h>
-/* X1D 八镜头身份目录为参考，不复用其速度值或地址。
+/* 仅作镜头身份白名单参考，不复用其他机型速度值或地址。
  * X2D 4.2.0 lens_ctrl_get_lens_model_id 读取 lens+0x30。
  * 同版 init_lens_parameters 同时识别 90V 的 0x14f4f / 0x24f4f。
  * 未知身份、旧镜头、手动镜头拒绝增益；每次选速重新检查。 */

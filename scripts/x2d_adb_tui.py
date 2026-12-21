@@ -64,7 +64,6 @@ KNOWN_PAYLOAD_FILES: Dict[str, Tuple[str, str]] = {
     "libx2d_afc_roi.so": ("/system/lib64/libx2d_afc_roi.so", "644"),
     "libx2d_afc_track.so": ("/system/lib64/libx2d_afc_track.so", "644"),
     "libx2d_esflash_hotshoe.so": ("/system/lib64/libx2d_esflash_hotshoe.so", "644"),
-    "libx2d_audio_preview.so": ("/system/lib64/libx2d_audio_preview.so", "644"),
     "libx2d_quarter_native.so": ("/system/lib64/libx2d_quarter_native.so", "644"),
     "x2d-native-flow": ("/system/bin/x2d-native-flow", "755"),
     "x2d-esflash": ("/system/bin/x2d-esflash", "755"),
@@ -93,15 +92,6 @@ CAMERA_SERVICE_RC_STOCK = """service camera-service /system/bin/camera-service
     class core
     user root
     group root
-"""
-
-X2D_SHUTTER_AUDIO_RC = """# 本项目效果设置与音频服务；非 critical，失败不循环重启。
-service x2d-shutter-audio /system/bin/x2d-native-flow audio
-    class core
-    user root
-    group root
-    seclabel u:r:shell:s0
-    oneshot
 """
 
 X2D_ESFLASH_RC = """# The fixed component is started by camera-service; no init security-domain override.
@@ -1335,11 +1325,7 @@ def op_install(adb: AdbClient, payload_dir: Path, ensure_rc: bool = True, assume
                 p_stg.write_text(desired_stg_rc, encoding="utf-8", newline="\n")
                 push_stage(p_stg, "/system/etc/init/camera-storage.rc", "644", sha256_file(p_stg))
 
-        # 4. Companion init services for x2d-native-flow audio & x2d-esflash
-        if "/system/bin/x2d-native-flow" in installed_remotes:
-            p_aud = backup_dir / "x2d-shutter-audio.rc"
-            p_aud.write_text(X2D_SHUTTER_AUDIO_RC, encoding="utf-8", newline="\n")
-            push_stage(p_aud, "/system/etc/init/x2d-shutter-audio.rc", "644", sha256_file(p_aud))
+        # 4. Companion init service for x2d-esflash
         if "/system/bin/x2d-esflash" in installed_remotes:
             p_esf = backup_dir / "x2d-esflash.rc"
             p_esf.write_text(X2D_ESFLASH_RC, encoding="utf-8", newline="\n")
@@ -1347,8 +1333,9 @@ def op_install(adb: AdbClient, payload_dir: Path, ensure_rc: bool = True, assume
 
     # Build short (<160 char) atomic privileged install commands compatible with both USB IF3 and ADB
     priv_cmds: List[str] = [
-        "stop camera-gui; stop camera-service; sleep 2; true",
+        "stop camera-gui; stop camera-service; stop x2d-shutter-audio; sleep 2; true",
         "mount -o remount,rw /system",
+        "rm -f /system/etc/init/x2d-shutter-audio.rc /system/lib64/libx2d_audio_preview.so /system/etc/X2dShutterAnimation.qml /system/etc/X2dShutterAnimationHost.qml",
     ]
     made_dirs = set()
     for staged_p, remote_p, mode, _ in stage_entries:
@@ -1739,7 +1726,7 @@ def run_self_test() -> int:
         "/system/etc/init/camera-service.rc",
         "/system/etc/init/camera-gui.rc",
         "/system/etc/init/camera-storage.rc",
-        "/system/etc/init/x2d-shutter-audio.rc",
+        "/system/etc/init/x2d-esflash.rc",
     })
     for rp in longest_paths:
         for c in atomic_install_cmds("/data/local/tmp/x2d_s/f_99", rp, "755"):

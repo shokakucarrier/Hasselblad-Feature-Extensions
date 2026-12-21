@@ -82,7 +82,7 @@ def main():
     rev=sha(json.dumps(identity,sort_keys=True).encode())[:20];out=ROOT/'x2d/outputs/4.2.0/installer-hardening-r7/esflash'/rev
     assert not (out/'report.json').exists();src=out/'source';src.mkdir(parents=True,exist_ok=True)
     for n,b in {**files,**libs}.items():(src/n).write_bytes(b)
-    zig=ROOT/'.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+    zig=ROOT/'.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
     env=dict(os.environ,TEMP=str(out),TMP=str(out),ZIG_LOCAL_CACHE_DIR=str(out/'zig-local'),ZIG_GLOBAL_CACHE_DIR=str(out/'zig-global'))
     def run(args):
         p=subprocess.run([str(x) for x in args],env=env,capture_output=True,text=True,encoding='utf8',errors='replace',timeout=180)

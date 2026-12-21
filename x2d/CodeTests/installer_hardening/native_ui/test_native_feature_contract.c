@@ -5,7 +5,7 @@
 static unsigned checks;
 static void check(int x){++checks;if(!x){fprintf(stderr,"FEATURE_CONTRACT_FAIL %u\n",checks);exit(1);}}
 int main(void){
- check(x2d_native_feature_mask("248")==248);check(x2d_native_feature_mask("255")==255);check(!x2d_native_features_advanced(248));check(x2d_native_features_advanced(255));check(x2d_native_required_capabilities(248)==4081);check(x2d_native_required_capabilities(255)==4095);check(!x2d_native_required_capabilities(7));
+ check(x2d_native_feature_mask("248")==248);check(x2d_native_feature_mask("255")==255);check(!x2d_native_features_advanced(248));check(x2d_native_features_advanced(255));check(x2d_native_required_capabilities(248)==3952);check(x2d_native_required_capabilities(255)==3966);check(!x2d_native_required_capabilities(7));
  check(!x2d_native_features_valid(NULL));check(!x2d_native_features_valid(""));
  for(unsigned n=0;n<4096;n++){char s[20];snprintf(s,sizeof s,"%u",n);check(x2d_native_features_valid(s)==(n==248||n==255));}
  const char*bad[]={" 255","255 ","255\n","255\r","255\t","0255","+255","-255","0xff","255.0","2","25","2555","ALL","true"};

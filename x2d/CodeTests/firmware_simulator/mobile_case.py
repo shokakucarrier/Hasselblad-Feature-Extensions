@@ -6,7 +6,7 @@ import struct
 
 ROOT = Path(__file__).resolve().parents[3]
 PIX = ROOT / 'x2d/CodeTests/pixel_shift_rgb'
-ZIG = ROOT / '.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+ZIG = ROOT / '.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
 
 
 def raw_header():

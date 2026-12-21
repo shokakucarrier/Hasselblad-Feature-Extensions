@@ -1230,7 +1230,6 @@ def build_native_menu() -> Path:
     from generate_screen_profile import generate as generate_screen
     from generate_screen_key_profile import generate as generate_screen_key
     from generate_screen_live_profile import generate as generate_screen_live
-    from generate_animation_image_profile import generate as generate_animation
     from face_generate_factory import generate as generate_face_factory
     from face_popup_profile import generate as generate_face_popup
     from generate_focus_profile import generate as generate_focus
@@ -1264,12 +1263,11 @@ def build_native_menu() -> Path:
 
     files = {n: (SRC / n).read_bytes() for n in ["bridge_core.h", "slot_core.h", "native_ui_arm_bridge.c", "receipt_sha256.h", "arm_view_entry.cpp", "native_ui_bootstrap.c"]}
     for n in [
-        "effect_view_core.hpp","effect_view_core.cpp","abi_view_api.hpp","abi_view_api.cpp","local_heap.hpp","menu_discovery.hpp","menu_discovery.cpp","effect_menu_attachment.hpp","effect_menu_attachment.cpp","effect_service.h","effect_service.c","signal_bridge.hpp","signal_bridge.cpp","tree_observer.hpp","tree_observer.cpp","stock_factory.hpp","stock_factory.cpp","key_filter.hpp","key_filter.cpp","key_mapping.hpp","processing_stock_view.hpp","processing_stock_view.cpp","processing_presentation.hpp","processing_presentation.cpp","processing_host.hpp","exposure_model_provider.hpp","processing_host.cpp","exposure_model_provider.cpp",
+        "effect_view_core.hpp","abi_view_api.hpp","abi_view_api.cpp","local_heap.hpp","menu_discovery.hpp","menu_discovery.cpp","signal_bridge.hpp","signal_bridge.cpp","tree_observer.hpp","tree_observer.cpp","stock_factory.hpp","stock_factory.cpp","key_filter.hpp","key_filter.cpp","key_mapping.hpp","processing_stock_view.hpp","processing_stock_view.cpp","processing_presentation.hpp","processing_presentation.cpp","processing_host.hpp","exposure_model_provider.hpp","processing_host.cpp","exposure_model_provider.cpp",
         "pixel_gui_runtime.hpp","pixel_gui_runtime.cpp","pixel_io_pump.hpp","pixel_io_pump.cpp","pixel_host_state.hpp","pixel_host_state.cpp","pixel_controller.hpp","pixel_controller.cpp","protocol_status.hpp","protocol_status.cpp","protocol_text.hpp","pixel_file_io.h","pixel_file_io.c","factory_proxy.hpp","factory_proxy.cpp","pixel_viewport_core.hpp","pixel_viewport_core.cpp","pixel_viewport_view.hpp","pixel_viewport_view.cpp","binding_lease.hpp","binding_lease.cpp","playback_attachment.hpp","playback_attachment.cpp","album_adapter.hpp","album_adapter.cpp","pixel_runtime_service.hpp","pixel_runtime_service.cpp","stock_metrics.hpp","stock_metrics.cpp","multishot_settings.hpp","multishot_settings_view.hpp","drive_popup.hpp","drive_popup_view.hpp",
         "passive_output.h","passive_output.c","playback_sampler.hpp","playback_sampler.cpp","playback_diagnostics.hpp","playback_diagnostics.cpp","about_attachment.hpp","about_attachment.cpp","about_row.hpp","about_row.cpp","about_display.hpp","about_display.cpp","factory_formatter.hpp","factory_formatter.cpp",
         "drive_attachment.hpp","drive_attachment.cpp","drive_settings_session.hpp","drive_settings_session.cpp","drive_proxy_adapter.hpp","drive_proxy_adapter.cpp","drive_popup.cpp","drive_popup_view.cpp","multishot_settings.cpp","multishot_settings_view.cpp",
         "liveview_preferences.hpp","afc_preferences.hpp","afc_tracking_preferences.hpp","screen_attachment.hpp","screen_attachment.cpp","screen_mode_attachment.hpp","screen_mode_attachment.cpp","screen_mode_session.hpp","screen_mode_session.cpp","screen_notice_view.hpp","screen_notice_view.cpp","screen_factory_profile.hpp","screen_factory_profile.cpp","screen_key_profile.hpp","screen_key_profile.cpp","screen_controls.hpp","screen_controls.cpp","screen_controls_view.hpp","screen_controls_view.cpp","screen_policy.hpp","screen_policy.cpp",
-        "animation_attachment.hpp","animation_attachment.cpp","native_animation_view.hpp","native_animation_view.cpp","shutter_animation_core.hpp","shutter_animation_core.cpp","sound_service.h","sound_service.c",
         "factory_translation.hpp","factory_translation.cpp","native_startup_guard.h","native_startup_guard.c","native_feature_contract.h","ui_receipt.h","ui_receipt.c","ui_receipt_worker.c","loaded_module_identity.h","loaded_module_identity.c",
         "face_popup_attachment.hpp","face_popup_attachment.cpp","face_factory.hpp","face_factory.cpp","face_popup_view.hpp","face_popup_view.cpp","face_model.hpp","face_model.cpp",
         "dashboard_icons.hpp","focus_attachment.hpp","focus_attachment.cpp","focus_factory.hpp","focus_factory.cpp","focus_popup_view.hpp","focus_popup_view.cpp","focus_model.hpp","focus_model.cpp",
@@ -1290,7 +1288,6 @@ def build_native_menu() -> Path:
     files["screen_profile.hpp"], _ = generate_screen(b)
     files["screen_keys.hpp"], _ = generate_screen_key(b)
     files["screen_live.hpp"], _ = generate_screen_live(b)
-    files["animation_profile.hpp"], _ = generate_animation(b, res_map)
     files["face_factory_profile.hpp"], _ = generate_face_factory(b)
     files["face_popup_profile.hpp"], _ = generate_face_popup(b)
     files["focus_profile.hpp"], _ = generate_focus(b, res_map)
@@ -1311,7 +1308,7 @@ def build_native_menu() -> Path:
     (wdir / "selection_policies.hpp").write_bytes(files["selection_policies.hpp"])
 
     sources = [
-        "native_ui_bootstrap.c","esflash_client.c","native_ui_arm_bridge.c","effect_view_core.cpp","abi_view_api.cpp","menu_discovery.cpp","effect_menu_attachment.cpp","effect_service.c","signal_bridge.cpp","tree_observer.cpp","stock_factory.cpp","key_filter.cpp","processing_stock_view.cpp","processing_presentation.cpp","processing_host.cpp","exposure_model_provider.cpp","pixel_gui_runtime.cpp","pixel_io_pump.cpp","pixel_host_state.cpp","pixel_controller.cpp","protocol_status.cpp","pixel_file_io.c","factory_proxy.cpp","pixel_viewport_core.cpp","pixel_viewport_view.cpp","binding_lease.cpp","playback_attachment.cpp","album_adapter.cpp","pixel_runtime_service.cpp","stock_metrics.cpp","passive_output.c","playback_sampler.cpp","playback_diagnostics.cpp","about_attachment.cpp","about_row.cpp","about_display.cpp","factory_formatter.cpp","drive_attachment.cpp","drive_settings_session.cpp","drive_proxy_adapter.cpp","drive_popup.cpp","drive_popup_view.cpp","multishot_settings.cpp","multishot_settings_view.cpp","screen_attachment.cpp","screen_mode_attachment.cpp","screen_mode_session.cpp","screen_notice_view.cpp","screen_factory_profile.cpp","screen_key_profile.cpp","screen_controls.cpp","screen_controls_view.cpp","screen_policy.cpp","animation_attachment.cpp","native_animation_view.cpp","shutter_animation_core.cpp","sound_service.c","ui_receipt.c","ui_receipt_worker.c","loaded_module_identity.c","native_startup_guard.c","factory_translation.cpp","face_popup_attachment.cpp","face_factory.cpp","face_popup_view.cpp","face_model.cpp","focus_attachment.cpp","focus_factory.cpp","focus_popup_view.cpp","focus_model.cpp","face_live_attachment.cpp","face_live_profile.cpp","face_session.cpp","face_draw_pool.cpp","face_view.cpp","face_io.c","face_live_route.cpp","arm_view_entry.cpp"
+        "native_ui_bootstrap.c","esflash_client.c","native_ui_arm_bridge.c","abi_view_api.cpp","menu_discovery.cpp","signal_bridge.cpp","tree_observer.cpp","stock_factory.cpp","key_filter.cpp","processing_stock_view.cpp","processing_presentation.cpp","processing_host.cpp","exposure_model_provider.cpp","pixel_gui_runtime.cpp","pixel_io_pump.cpp","pixel_host_state.cpp","pixel_controller.cpp","protocol_status.cpp","pixel_file_io.c","factory_proxy.cpp","pixel_viewport_core.cpp","pixel_viewport_view.cpp","binding_lease.cpp","playback_attachment.cpp","album_adapter.cpp","pixel_runtime_service.cpp","stock_metrics.cpp","passive_output.c","playback_sampler.cpp","playback_diagnostics.cpp","about_attachment.cpp","about_row.cpp","about_display.cpp","factory_formatter.cpp","drive_attachment.cpp","drive_settings_session.cpp","drive_proxy_adapter.cpp","drive_popup.cpp","drive_popup_view.cpp","multishot_settings.cpp","multishot_settings_view.cpp","screen_attachment.cpp","screen_mode_attachment.cpp","screen_mode_session.cpp","screen_notice_view.cpp","screen_factory_profile.cpp","screen_key_profile.cpp","screen_controls.cpp","screen_controls_view.cpp","screen_policy.cpp","ui_receipt.c","ui_receipt_worker.c","loaded_module_identity.c","native_startup_guard.c","factory_translation.cpp","face_popup_attachment.cpp","face_factory.cpp","face_popup_view.cpp","face_model.cpp","focus_attachment.cpp","focus_factory.cpp","focus_popup_view.cpp","focus_model.cpp","face_live_attachment.cpp","face_live_profile.cpp","face_session.cpp","face_draw_pool.cpp","face_view.cpp","face_io.c","face_live_route.cpp","arm_view_entry.cpp"
     ]
     objects = []
     for n in sources:
@@ -1716,7 +1713,7 @@ def update_runtime_tables_and_build_flow(native_menu: Path, inp_pixel: Path, mer
         "#define CN_NATIVE_UI_ENABLED 1\n"
         f'#define CN_NATIVE_UI_SHA256 "{menu_sha}"\n'
         f'#define CN_NATIVE_GUI_SHA256 "{GUI_SHA}"\n'
-        "#define CN_NATIVE_UI_CAPABILITIES 4095ULL\n"
+        "#define CN_NATIVE_UI_CAPABILITIES 3966ULL\n"
     ).encode()
 
     for n in NAMES:
@@ -2268,7 +2265,6 @@ def main():
             "libx2d_face_continuity.so": ("/system/lib64/libx2d_face_continuity.so", "644"),
             "libx2d_face_publication.so": ("/system/lib64/libx2d_face_publication.so", "644"),
             "libx2d_esflash_hotshoe.so": ("/system/lib64/libx2d_esflash_hotshoe.so", "644"),
-            "libx2d_audio_preview.so": ("/system/lib64/libx2d_audio_preview.so", "644"),
             "libx2d_quarter_native.so": ("/system/lib64/libx2d_quarter_native.so", "644"),
             "x2d-esflash": ("/system/bin/x2d-esflash", "755"),
         }

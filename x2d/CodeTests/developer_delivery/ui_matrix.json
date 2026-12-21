@@ -102,11 +102,6 @@
       "result": "NOT_RUN"
     },
     {
-      "id": "U1",
-      "description": "设置→曝光：动画行可完整滑入屏幕；弹窗打开/选择/取消/退出重入，字号与原厂比较",
-      "result": "NOT_RUN"
-    },
-    {
       "id": "U2",
       "description": "设置→显示：屏幕调参、息屏选择和自适应说明；验证两层Loader坐标与弹窗边界",
       "result": "NOT_RUN"

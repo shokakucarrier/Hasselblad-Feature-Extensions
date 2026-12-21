@@ -8,7 +8,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT/'x2d/CodeTests/subject_tracking/device_hybrid_test/af_probe'),
-               str(ROOT/'.research-cache/x1d-1.25.0/python')]
+               str(ROOT/'.research-cache/x2d-4.2.0/python')]
 import inspect_control_paths as paths
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE
 from unicorn.arm64_const import *

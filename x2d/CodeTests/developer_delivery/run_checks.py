@@ -13,7 +13,6 @@ CASES = {
     "stack-admission": "x2d/CodeTests/raw_stack_continuous/check_runner.py",
     "stack-publication": "x2d/CodeTests/raw_stack_continuous/check_publication.py",
     "stack-startup": "x2d/CodeTests/raw_stack_continuous/check_publish_startup.py",
-    "ui-menu": "x2d/CodeTests/installer_hardening/native_ui/build_menu_discovery.py",
 }
 
 

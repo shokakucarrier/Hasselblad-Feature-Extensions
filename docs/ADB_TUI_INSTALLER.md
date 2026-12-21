@@ -68,7 +68,7 @@ python3 scripts/build_x2d_payload.py --sysroot /path/to/sysroot_420
 | `libx2d_af_base0.so` | `/system/lib64/libx2d_af_base0.so` | AF 速度倍率优化（1.6x / 2.0x / 2.8x，AF-C 2.4x）与探针基座 |
 | `libx2d_af_probe.so` | `/system/lib64/libx2d_af_probe.so` | 快门桥接与显影路由 |
 | `libx2d_face_lock.so` | `/system/lib64/libx2d_face_lock.so` | 人脸/人眼对焦锁定后端（已修复触摸对焦点卡死） |
-| `x2d-native-flow` | `/system/bin/x2d-native-flow` | 机内 MultiShot / 堆栈 / 音频 / UI 就绪调度器 |
+| `x2d-native-flow` | `/system/bin/x2d-native-flow` | 机内 MultiShot / 堆栈 / UI 就绪调度器 |
 | `inputs_pixel` / `inputs_disk400` / `merge16` / `render16` | `/system/bin/x2d-*/...` | 400MP / 1600MP MultiShot 跨批次兼容合成与显影组件 |
 
 ---

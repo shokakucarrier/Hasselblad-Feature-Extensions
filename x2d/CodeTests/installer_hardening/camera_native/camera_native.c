@@ -45,10 +45,6 @@ int cn_mem_available(const char *text,size_t length,uint64_t *out) {
 struct cn_result cn_run(int argc,const char *const *argv,const struct cn_ops *o) {
     struct cn_result r={2,CN_ARGS,0};
     if(!o || !argv) return r;
-    if(argc==2 && !strcmp(argv[1],"audio")) {
-        if(o->cancelled(o->ctx)) {r.rc=143;return r;}
-        r.phase=CN_ENCODE;r.rc=o->audio(o->ctx);return r;
-    }
     if(argc!=3 || strcmp(argv[1],"heif-disk") || !cn_job_valid(argv[2])) return r;
     if(o->cancelled(o->ctx)) {r.rc=143;return r;}
     r.phase=CN_VALIDATE;r.rc=o->prepare(o->ctx,argv[2]);

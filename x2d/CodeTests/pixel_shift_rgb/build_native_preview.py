@@ -15,7 +15,7 @@ if job:
     assert job.startswith('memory-pack-r') and job[13:].isdigit()
     out=out/job
     out.mkdir(exist_ok=True)
-zig = root / '.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+zig = root / '.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
 source = Path(__file__).with_name('package_native_preview.c')
 (out/'host-temp').mkdir(exist_ok=True)
 env = os.environ.copy()

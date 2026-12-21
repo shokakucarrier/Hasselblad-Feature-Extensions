@@ -11,7 +11,7 @@ def main():
  files={n:(HERE/n).read_bytes() for n in ('native_hotshoe_resident.c','native_pulse_test_platform.h','test_native_pulse.c')}
  identity=dict(sources={n:sha(b) for n,b in files.items()},legacy=sha(legacy.read_bytes()),ordinary_baseline=sha(ordinary.read_bytes()),builder=sha(Path(__file__).read_bytes()),baseline_only=a.baseline_only)
  out=ROOT/'x2d/outputs/4.2.0/installer-hardening-r7/esflash-pulse'/sha(json.dumps(identity,sort_keys=True).encode())[:20];out.mkdir(parents=True,exist_ok=False)
- zig=ROOT/'.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+ zig=ROOT/'.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
  env=dict(os.environ,TEMP=str(out),TMP=str(out),ZIG_LOCAL_CACHE_DIR=str(out/'zig-local'),ZIG_GLOBAL_CACHE_DIR=str(out/'zig-global'))
  def build(name,source):
   d=out/name;d.mkdir()

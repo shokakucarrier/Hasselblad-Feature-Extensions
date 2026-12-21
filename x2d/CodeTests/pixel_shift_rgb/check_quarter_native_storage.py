@@ -3,7 +3,7 @@ from pathlib import Path
 import hashlib,json,os,subprocess
 HERE=Path(__file__).resolve().parent;ROOT=HERE.parents[2]
 OUT=ROOT/'x2d/outputs/4.2.0/pixel-shift-rgb/quarter-native-output-r1'
-ZIG=ROOT/'.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+ZIG=ROOT/'.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def main():
  env=dict(os.environ,TEMP=str(OUT),TMP=str(OUT),ZIG_LOCAL_CACHE_DIR=str(OUT/'zig-local'),ZIG_GLOBAL_CACHE_DIR=str(OUT/'zig-global'))

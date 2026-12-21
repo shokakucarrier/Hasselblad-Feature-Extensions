@@ -12,7 +12,6 @@ struct cn_ops {
     int (*cancelled)(void *);
     int (*encode)(void *, const char *);
     int (*verify)(void *);
-    int (*audio)(void *);
     void (*event)(void *, const char *);
 };
 struct cn_result { int rc; enum cn_phase phase; unsigned memory_reads; };

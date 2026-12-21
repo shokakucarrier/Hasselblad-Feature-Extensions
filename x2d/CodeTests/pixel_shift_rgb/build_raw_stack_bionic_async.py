@@ -5,7 +5,7 @@ HERE=Path(__file__).resolve().parent;ROOT=HERE.parents[2]
 OUT=ROOT/'x2d/outputs/4.2.0/raw-stack/backend-r1'
 sys.path.insert(0,str(ROOT/'x2d/tools'))
 from firmware_image import FirmwareElf
-zig=ROOT/'.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+zig=ROOT/'.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
 env=dict(os.environ,ZIG_LOCAL_CACHE_DIR=str(OUT/'zig-local'),ZIG_GLOBAL_CACHE_DIR=str(OUT/'zig-global'))
 def run(args):subprocess.run([str(a) for a in args],env=env,check=True,timeout=120)
 obj=OUT/'check-stack-bionic.o';target=OUT/'check-stack-bionic'

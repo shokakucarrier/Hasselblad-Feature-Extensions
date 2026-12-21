@@ -178,26 +178,6 @@ static int verify(void *opaque) {
     if(!ok) return failed("encoder-log-error-or-unreadable",EINVAL);
     return exact(c->job,"heif.ready","HEIF_ENCODED 23326 17498 15")?0:failed("encoder-ready-marker",EINVAL);
 }
-static int audio(void *c) {
-    (void)c;if(interrupted) return 143;
-    int dir=directory("/tmp");
-    if(dir<0) return failed("audio-open-tmp",errno);
-    int pid=regular(dir,"x2d-shutter-audio.pid",O_WRONLY|O_CREAT,0600);
-    if(pid<0) {int cause=errno;close(dir);return failed("audio-open-pid",cause);}
-    char text[32];int n=snprintf(text,sizeof(text),"%ld\n",(long)getpid());
-    int ok=!ftruncate(pid,0) && write(pid,text,(size_t)n)==n;
-    int cause=errno;close(pid);if(!ok) {close(dir);return failed("audio-write-pid",cause);}
-    int log=regular(dir,"x2d-shutter-audio.log",O_WRONLY|O_CREAT,0600);close(dir);
-    if(log<0) return failed("audio-open-log",errno);
-    ok=!ftruncate(log,0) && redirect(log);close_log(log);
-    if(!ok) return failed("audio-redirect",errno);
-    /* 原厂动态 sleep 加载预览库；静态 launcher 自身不加载该库。exec 保持 PID。 */
-    char *args[]={"/system/bin/sleep","2147483647",NULL};
-    if(setenv("PATH","/system/bin:/system/xbin:/sbin",1) || setenv("X2D_AUDIO_SERVICE","1",1) ||
-       setenv("LD_PRELOAD","/system/lib64/libx2d_audio_preview.so",1)) return failed("audio-environment",errno);
-    if(interrupted) return 143;
-    execve(args[0],args,environ);failed("audio-exec",errno);return 127;
-}
 int main(int argc,char **argv) {
     struct sigaction action;memset(&action,0,sizeof(action));action.sa_handler=on_signal;
     sigemptyset(&action.sa_mask);
@@ -229,7 +209,7 @@ int main(int argc,char **argv) {
 #endif
 #endif
     struct context c={.job=-1};
-    const struct cn_ops ops={&c,prepare,memory,delay,cancelled,encode,verify,audio,event};
+    const struct cn_ops ops={&c,prepare,memory,delay,cancelled,encode,verify,event};
     struct cn_result result=cn_run(argc,(const char *const *)argv,&ops);
     if(c.job>=0) close(c.job);
     static const char *const phases[]={"arguments","validate-input","wait-memory","encode","verify-output","complete"};

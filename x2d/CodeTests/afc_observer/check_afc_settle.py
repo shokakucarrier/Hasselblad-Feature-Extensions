@@ -10,7 +10,7 @@ if '--startup-order' in sys.argv: OUT = ROOT/'x2d/outputs/4.2.0/afc-startup-orde
 if os.environ.get('X2D_SIM_CASE_OUT'):
     OUT = Path(os.environ['X2D_SIM_CASE_OUT'])
 sys.path[:0] = [str(ROOT/'x2d/CodeTests/subject_tracking/device_hybrid_test/af_probe'),
-               str(ROOT/'.research-cache/x1d-1.25.0/python')]
+               str(ROOT/'.research-cache/x2d-4.2.0/python')]
 import inspect_control_paths as paths
 from elftools.elf.elffile import ELFFile
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE

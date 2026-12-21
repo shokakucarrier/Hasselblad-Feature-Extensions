@@ -8,7 +8,7 @@ afc3=tuned or '--afc-type1-3' in sys.argv
 base_scale=1.6 if tuned else 3.0
 afc_scale=2.4 if tuned else 3.0
 O=X/('outputs/4.2.0/af-speed-16-24-r1/probe' if tuned else 'outputs/4.2.0/afc-type1-3-r1/probe' if afc3 else 'outputs/4.2.0/afc-slow-hold-r1/probe' if '--afc-near-hold' in sys.argv else 'outputs/4.2.0/subject-tracking/device-hybrid-test/af-probe')
-sys.path[:0]=[str(X/'tools'),str(R/'.research-cache/x1d-1.25.0/python')]
+sys.path[:0]=[str(X/'tools'),str(R/'.research-cache/x2d-4.2.0/python')]
 spec=importlib.util.spec_from_file_location('prior',X/'CodeTests/temporary_af_speed_probe/verify_candidate.py')
 prior=importlib.util.module_from_spec(spec);spec.loader.exec_module(prior)
 from elftools.elf.elffile import ELFFile

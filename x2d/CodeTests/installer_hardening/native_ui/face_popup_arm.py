@@ -6,7 +6,7 @@ HERE=Path(__file__).resolve().parent;ROOT=HERE.parents[3]
 sys.path.insert(0,str(ROOT/'x2d/tools'))
 from firmware_image import FirmwareElf,system_elf
 import face_popup_profile
-ZIG=ROOT/'.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+ZIG=ROOT/'.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
 LIBC=ROOT/'x2d/outputs/4.2.0/raw-stack/backend-r1/libc.so'
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def main():

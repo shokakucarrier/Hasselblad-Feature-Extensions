@@ -9,7 +9,7 @@ base_scale=1.6 if tuned else 3.0
 afc_scale=2.4 if tuned else 3.0
 afc_hold=afc3 or '--afc-near-hold' in sys.argv
 O=X/('outputs/4.2.0/af-speed-16-24-r1/probe' if tuned else 'outputs/4.2.0/afc-type1-3-r1/probe' if afc3 else 'outputs/4.2.0/afc-slow-hold-r1/probe' if afc_hold else 'outputs/4.2.0/subject-tracking/device-hybrid-test/af-probe')
-sys.path[:0]=[str(X/'tools'),str(R/'.research-cache/x1d-1.25.0/python')]
+sys.path[:0]=[str(X/'tools'),str(R/'.research-cache/x2d-4.2.0/python')]
 from firmware_image import system_elf
 from elftools.elf.elffile import ELFFile
 from unicorn import Uc,UC_ARCH_ARM64,UC_MODE_ARM,UC_HOOK_CODE

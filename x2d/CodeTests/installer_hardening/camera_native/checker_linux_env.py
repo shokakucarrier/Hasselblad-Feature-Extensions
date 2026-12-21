@@ -6,7 +6,7 @@ ROOT=HERE.parents[3]
 R5=ROOT/'x2d/outputs/4.2.0/installer-hardening-r5'
 OUT=R5/'checker-ui/linux'
 DEPS=R5/'deps'
-ZIG=ROOT/'.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+ZIG=ROOT/'.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
 def sha(p,kind='sha256'):return hashlib.new(kind,p.read_bytes()).hexdigest()
 def download(url,path):
     if path.exists():return

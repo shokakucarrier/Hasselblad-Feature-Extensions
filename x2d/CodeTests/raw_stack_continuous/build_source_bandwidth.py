@@ -9,7 +9,7 @@ revision=hashlib.sha256(src.read_bytes()).hexdigest()[:16]
 out=ROOT/'x2d/outputs/4.2.0/raw-stack/continuous-candidate/source-bandwidth'/revision
 out.mkdir(parents=True,exist_ok=True)
 (out/'source.c').write_bytes(src.read_bytes())
-zig=ROOT/'.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+zig=ROOT/'.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
 env=dict(os.environ,TEMP=str(out),TMP=str(out),ZIG_LOCAL_CACHE_DIR=str(out/'local'),ZIG_GLOBAL_CACHE_DIR=str(out/'global'))
 libs=[]
 for name in ('libc.so','libduml_hal.so'):

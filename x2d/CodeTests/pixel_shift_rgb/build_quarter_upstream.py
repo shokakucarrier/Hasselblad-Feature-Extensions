@@ -6,7 +6,7 @@ sys.path[:0]=[str(HERE),str(ROOT/'x2d/tools')]
 from firmware_image import system_elf,system_file,FirmwareElf
 OUT=ROOT/'x2d/outputs/4.2.0/pixel-shift-rgb/quarter-upstream-r2'
 PRELOAD=False
-ZIG=ROOT/'.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+ZIG=ROOT/'.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
 SHA_SERVICE='fbcf828f73bca13f0c8b95e7dd0b95ac483ae36954ec06179098c8a1a65f9f82'
 SHA_PLUGIN='8c03657d6175b6d13e382341816f2c039d04dec8162c4a52026946fc44c9eab2'
 def digest(p):return hashlib.sha256(p.read_bytes()).hexdigest()

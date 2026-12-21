@@ -4,7 +4,7 @@ import ctypes, hashlib, json, os, struct, subprocess, tempfile
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[2]
 OUT=ROOT/'x2d/outputs/4.2.0/pixel-shift-rgb/sixteen-disk-r1'
-ZIG=ROOT/'.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+ZIG=ROOT/'.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
 W,H=17,21
 PHASE=[(x,y) for x in range(4) for y in (range(4) if x%2==0 else range(3,-1,-1))]
 CFA=((0,1),(3,2))

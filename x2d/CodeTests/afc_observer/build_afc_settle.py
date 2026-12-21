@@ -34,7 +34,7 @@ header += 'static const struct{unsigned long offset;unsigned size;const unsigned
 header += ''.join('{0x%x,%d,bytes_%d},\n' % (syms[n]['st_value'], syms[n]['st_size'], i)
                   for i, n in enumerate(checks)) + '};\n'
 (OUT / 'settle_layout.h').write_text(header, encoding='ascii')
-zig = ROOT / '.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+zig = ROOT / '.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
 env = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=str(OUT/'zig-global'),
            ZIG_LOCAL_CACHE_DIR=str(OUT/'zig-local'))
 libs, exports = [], set()

@@ -162,10 +162,8 @@ def main():
         if name=='p49-PlaybackDiagnostics.qml':data=without_private_probe(data)
         if name=='p22-PixelOverclockHost.qml':data=without_private_route(data)
         if name=='p24-X2dAboutDisplay.qml':data=without_private_about(data)
-        if path=='/system/etc/init/x2d-shutter-audio.rc':
-            before=b'service x2d-shutter-audio /system/bin/sh /system/etc/x2d-shutter-audio.sh'
-            assert data.count(before)==1
-            data=data.replace(before,b'service x2d-shutter-audio /system/bin/x2d-native-flow audio')
+        if path in ('/system/etc/init/x2d-shutter-audio.rc','/system/lib64/libx2d_audio_preview.so','/system/etc/X2dShutterAnimation.qml','/system/etc/X2dShutterAnimationHost.qml'):
+            removed.append({'name':name,'path':path,'sha256':sha_bytes(data)});continue
         if ui and path=='/system/etc/init/camera-gui.rc':
             data=native_ui_init.native_init(data)
         if path.endswith(('.qml','.js')):pending_ui.append(path)

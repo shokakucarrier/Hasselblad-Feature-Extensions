@@ -14,7 +14,6 @@ extern int x2d_nearest_eye_v1(const struct X2dRectV1*,const struct X2dRectV1*,do
 extern int x2d_eye_step_v1(const struct X2dEyeStateV1*,int,double,int,int,double,double,struct X2dEyeResultV1*);
 extern void*x2d_native_effect_menu_create_v1(void);
 extern void*x2d_native_effect_menu_start_v1(void);
-extern void*x2d_native_effect_view_create_v1(void*,void*,void(*)(void*,int),void*);
 extern int x2d_native_effect_menu_tick_v1(void*,int,uint64_t);
 extern int x2d_native_effect_menu_close_v1(void*);
 extern int x2d_native_ui_register_v1(void);
@@ -41,7 +40,6 @@ static int probe_main(int argc,char**argv,char**envp){
  verify(x2d_ui_post_once_v1(callback,release,&context)==UI_ABI_PROCESS_REJECTED&&!callback_hits&&!release_hits,"post-rejected-before-Qt-and-ownership");
  verify(!x2d_native_effect_menu_create_v1(),"menu-create-wrong-process-before-Qt");
  verify(!x2d_native_effect_menu_start_v1(),"menu-start-wrong-process-before-timer");
- verify(!x2d_native_effect_view_create_v1((void*)1,(void*)2,NULL,NULL),"view-reject-before-pointer-access");
  verify(x2d_native_effect_menu_tick_v1(NULL,1,0)==1,"menu-tick-null");
  verify(x2d_native_effect_menu_close_v1(NULL)==1,"menu-close-null");
  UiSlot*slot=ui_slot_new(callback,release,&context);verify(slot&&slot->references==1&&sizeof(*slot)==40,"slot-layout");

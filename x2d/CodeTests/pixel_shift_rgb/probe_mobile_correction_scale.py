@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT / '.research-cache/python'),
-               str(ROOT / '.research-cache/x1d-1.25.0/python')]
+               str(ROOT / '.research-cache/x2d-4.2.0/python')]
 from elftools.elf.elffile import ELFFile
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE
 from unicorn.arm64_const import *

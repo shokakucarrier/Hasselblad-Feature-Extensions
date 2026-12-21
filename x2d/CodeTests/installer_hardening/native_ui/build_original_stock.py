@@ -7,7 +7,7 @@ BASE=ROOT/'x2d/outputs/4.2.0/installer-hardening-r7/native-ui';SDK=BASE/'qt-sdk/
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def main():
  ctypes.windll.kernel32.SetErrorMode(0x8003)
- names=['effect_view_core.hpp','abi_view_api.hpp','local_heap.hpp','menu_discovery.hpp','stock_factory.hpp','stock_factory.cpp','qt_stock_profile.hpp','qt_stock_profile.cpp','effect_view_core.cpp','abi_view_api.cpp','qt_abi_profile.hpp','qt_abi_profile.cpp','processing_presentation.hpp','processing_presentation.cpp','test_original_stock.cpp','build_original_stock.py']
+ names=['effect_view_core.hpp','abi_view_api.hpp','local_heap.hpp','menu_discovery.hpp','stock_factory.hpp','stock_factory.cpp','qt_stock_profile.hpp','qt_stock_profile.cpp','abi_view_api.cpp','qt_abi_profile.hpp','qt_abi_profile.cpp','processing_presentation.hpp','processing_presentation.cpp','test_original_stock.cpp','build_original_stock.py']
  identity={'sources':{n:sha(HERE/n) for n in names},'compiler':sha(CXX),'qtquick':sha(SDK/'bin/Qt6Quick.dll')}
  rev=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()[:20];out=BASE/'original-stock'/rev;out.mkdir(parents=True,exist_ok=True)
  env=dict(os.environ,PATH=str(CXX.parent)+os.pathsep+str(SDK/'bin')+os.pathsep+os.environ['PATH'],TEMP=str(out),TMP=str(out),QML2_IMPORT_PATH=str(SDK/'qml'),QT_QPA_PLATFORM='offscreen',QT_QUICK_BACKEND='software')

@@ -151,7 +151,7 @@ for label,addr,size in [('queue_copy',0x10d664,112),('queue_send',0xe28ec,16)]:
 # 调用者地址映射来自同一固件；界面不按时间推断来源。
 ranges=sorted({(s['st_value'],s['st_value']+s['st_size'],s.name) for s in b.symbols if s['st_info']['type']=='STT_FUNC' and s['st_size'] and any(k in s.name.lower() for k in ['cdaf','pdaf','focus','hybrid_af','_stage','_push_filtered'])})
 (O/'StageNames.js').write_text('.pragma library\nvar ranges='+json.dumps(ranges)+';\nfunction lookup(pc){for(var i=0;i<ranges.length;i++){var r=ranges[i];if(pc>r[0]&&pc<=r[1])return r[2]}return "来源未解析"}\n')
-zig=R/'.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+zig=R/'.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
 env=dict(os.environ,ZIG_GLOBAL_CACHE_DIR=str(O/'zig-global'),ZIG_LOCAL_CACHE_DIR=str(O/'zig-local'))
 def run(args):subprocess.run([str(zig),*args],env=env,check=True)
 run(['cc','-std=c11','-O2',str(D/'check_core.c'),'-o',str(O/'check_core.exe')])

@@ -17,7 +17,7 @@
 | 四亿 / 十六亿像素 MultiShot | 6 帧 / 16 帧像素平移合成与分块显影；已修复跨批次兼容性、异常退出恢复及侧键状态锁定问题。 | [像素合成与输出](x2d/CodeTests/pixel_shift_rgb/) · [机内流程控制](x2d/CodeTests/installer_hardening/camera_native/) |
 | RAW 堆栈 / ISO 堆栈 | 平均值、最大值、最小值合成；按目标 ISO 规划累计帧数、后台累计与失败恢复。 | [堆栈实现](x2d/CodeTests/raw_stack_continuous/) |
 | 25MP 输出与 RAW/JPEG 兼容 | 四分之一尺寸 RAW / JPEG 处理、元数据和手机端兼容性检查。 | [图像处理](x2d/CodeTests/pixel_shift_rgb/) |
-| 原生相机界面扩展 | 拍摄模式、任务进度、对焦图标、参数弹窗、拍摄动画、声音策略，以及 `连续对焦响应` / `3D 追踪对焦` 原生设置项与 SVG 驱动模式图标。 | [原生界面组件](x2d/CodeTests/installer_hardening/native_ui/) · [UI 图标](x2d/assets/ui/) |
+| 原生相机界面扩展 | 拍摄模式、任务进度、对焦图标、参数弹窗，以及 `连续对焦响应` / `3D 追踪对焦` 原生设置项与 SVG 驱动模式图标。 | [原生界面组件](x2d/CodeTests/installer_hardening/native_ui/) · [UI 图标](x2d/assets/ui/) |
 | 显示与省电策略 | 取景超时、参数页和息屏状态相关的显示控制与设置。 | [显示控制](x2d/CodeTests/display_controls/) |
 | 电子快门引闪 / 取景预拍研究 | 闪光同步、取景环形预拍候选与离线测试。 | [曝光与同步](x2d/CodeTests/sensor_exposure_candidates/) · [预拍队列](x2d/CodeTests/liveview_precapture/) |
 | 跨平台 ADB 构建与终端安装工具 | 兼容 **Linux / Windows** 的纯标准库工具链（无需 Phocus、无需第三方 pip 包）：一键从源码编译并校验全部 12 个 AArch64 产物，自动开启机内 USB ADB 并通过混合 ADB + USB Interface 3 特权通道完成原子安装、动态 init 配置、Rev 16 实时遥测诊断、清理与安全卸载。 | [构建脚本](scripts/build_x2d_payload.py) · [ADB TUI 工具](scripts/x2d_adb_tui.py) · [使用说明](docs/ADB_TUI_INSTALLER.md) |
@@ -50,7 +50,7 @@ python3 scripts/x2d_adb_tui.py --install --payload outputs/deploy
 - `python3 scripts/check_sources.py`：核对 [source-files.json](source-files.json) 源码清单、UTF-8、Python 语法与本地文档链接。
 - `python3 scripts/x2d_adb_tui.py --self-test`：离线自检跨平台 ADB TUI 协议帧、WinUSB 结构体、动态 `.rc` 生成、`<180B` USB 短指令限幅与 AArch64 ELF 拦截器。
 - `python3 scripts/build_x2d_payload.py --sysroot <sysroot>`：运行 11 项主机 C/C++ 回归测试并编译校验全部 12 个 AArch64 二进制。
-- [开发交付与检查入口](x2d/CodeTests/developer_delivery/README.md) · [21 组 UI 测试矩阵](x2d/CodeTests/developer_delivery/ui_matrix.json) · [离线场景测试](x2d/CodeTests/firmware_simulator/suite.py)
+- [开发交付与检查入口](x2d/CodeTests/developer_delivery/README.md) · [20 组 UI 测试矩阵](x2d/CodeTests/developer_delivery/ui_matrix.json) · [离线场景测试](x2d/CodeTests/firmware_simulator/suite.py)
 
 [源码与使用范围](PUBLIC_DISTRIBUTION_POLICY.md)
 
@@ -73,7 +73,7 @@ This repository targets the **first-generation Hasselblad X2D 100C running firmw
 | Face / Eye AF fixes | Fixes touch AF-point lockups after repeated Face/Eye AF locks while keeping eye preference and box rendering intact. | [Face/Eye backend](x2d/CodeTests/installer_hardening/native_ui/face_backend_v2/face_lock_backend.c) |
 | 400 MP / 1,600 MP MultiShot | Six-frame and sixteen-frame pixel-shift composition with cross-batch compatibility fixes, safe abort recovery, and side-button state protection. | [Pixel shift](x2d/CodeTests/pixel_shift_rgb/) / [Native flow](x2d/CodeTests/installer_hardening/camera_native/) |
 | RAW / ISO stacking & 25 MP | Average/max/min RAW stacking, ISO-guided frame planning, and 25 MP quarter-resolution output. | [RAW stacking](x2d/CodeTests/raw_stack_continuous/) / [Pixel shift](x2d/CodeTests/pixel_shift_rgb/) |
-| Native UI & Display Controls | Native Qt/QML menu overlays (`libx2d_native_menu.so`), Drive Mode SVG icons, LiveView timeout, and shutter animation/audio hooks. | [Native UI](x2d/CodeTests/installer_hardening/native_ui/) / [Display controls](x2d/CodeTests/display_controls/) |
+| Native UI & Display Controls | Native Qt/QML menu overlays (`libx2d_native_menu.so`), Drive Mode SVG icons, and LiveView timeout controls. | [Native UI](x2d/CodeTests/installer_hardening/native_ui/) / [Display controls](x2d/CodeTests/display_controls/) |
 | Cross-platform ADB Build & TUI | Pure-stdlib **Linux / Windows** toolchain (no Phocus, no pip packages): builds & verifies all 12 AArch64 binaries into `outputs/deploy/`, enables USB ADB via Vendor Interface 3, dynamically configures `camera-service.rc` / `camera-gui.rc` / `camera-storage.rc`, deploys atomically with 5/5 stock SHA-256 guards, and supports diagnostics, cleanup, and stock restore. | [Builder](scripts/build_x2d_payload.py) / [ADB TUI](scripts/x2d_adb_tui.py) / [Guide](docs/ADB_TUI_INSTALLER.md) |
 
 ### Quick Build & Install

@@ -9,7 +9,7 @@ static inline unsigned x2d_native_feature_mask(const char*s){
 }
 static inline int x2d_native_features_valid(const char*s){return x2d_native_feature_mask(s)!=0;}
 static inline int x2d_native_features_advanced(unsigned mask){return mask==255u;}
-static inline unsigned x2d_native_required_capabilities(unsigned mask){return mask==248u?4081u:mask==255u?4095u:0u;}
+static inline unsigned x2d_native_required_capabilities(unsigned mask){return mask==248u?3952u:mask==255u?3966u:0u;}
 #define X2D_NATIVE_UI_FEATURE_ENV "X2D_NATIVE_UI_FEATURES"
 #define X2D_NATIVE_UI_FEATURE_MASK 255u
 #endif

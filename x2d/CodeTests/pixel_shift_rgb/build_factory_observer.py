@@ -124,7 +124,7 @@ if '--jpeg-single-pass' in sys.argv:
     defines.append('-DFACTORY_JPEG_DISABLE_LARGER_RETRY=1')
 if direct:
  h=o/'libduml_hal.so';h.write_bytes(system_file('/lib64/libduml_hal.so'));libs.append(str(h));v=o/'libduml_vcodec.so';v.write_bytes(system_file('/lib64/libduml_vcodec.so'));libs.append(str(v))
-compiler=str(root/'.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe')
+compiler=str(root/'.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe')
 source=root/('x2d/CodeTests/pixel_shift_rgb/'+stem+'.c')
 flags=[compiler,'cc','-target','aarch64-linux-gnu','-O2','-Wall','-Wextra','-Werror','-ffreestanding','-fno-stack-protector']
 if '--memory-bands' in sys.argv:

@@ -15,11 +15,11 @@ import traceback
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 PIX = ROOT / 'x2d/CodeTests/pixel_shift_rgb'
-ZIG = ROOT / '.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+ZIG = ROOT / '.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
 OUT = Path(sys.argv[2]).resolve()
 CASE = sys.argv[1]
 sys.dont_write_bytecode = True
-sys.path[:0] = [str(PIX), str(ROOT / 'x2d/tools'), str(ROOT / '.research-cache/x1d-1.25.0/python')]
+sys.path[:0] = [str(PIX), str(ROOT / 'x2d/tools'), str(ROOT / '.research-cache/x2d-4.2.0/python')]
 sys.argv = [__file__]
 INPUTS, COMMANDS = {}, []
 NATIVE_MODULES = set()

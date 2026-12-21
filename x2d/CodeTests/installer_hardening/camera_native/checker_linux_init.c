@@ -63,7 +63,6 @@ int main(void){
  memory("MemAvailable: 0 kB\n");reset();pid_t slow=start("heif-disk",job);usleep(350000);C(!kill(slow,SIGTERM));C(result(slow)==143);C(!exists("encoder.started"));puts("CASE signal-during-memory rc=143");memory_end();
  memory("MemAvailable: 600000 kB\n");reset();writefile("/tmp/encoder-mode","wait");slow=start("heif-disk",job);
  unsigned n=0;while(!exists("encoder.started")&&n++<200)usleep(10000);C(exists("encoder.started"));C(!kill(slow,SIGTERM));C(result(slow)==143);C(exists("encoder.finished"));puts("CASE signal-waits-owned-child rc=143 child_finished=1");memory_end();
- cases++;C(result(start("audio",NULL))==0);C(!access("/tmp/audio-result",F_OK));puts("CASE audio-exec-pid-env rc=0");
  /* 确认危险文件未被日志重定向截断。 */
  char protected[32]={0};int fd=open("/mnt/media_rw/ssd/protected",O_RDONLY);C(fd>=0);C(read(fd,protected,sizeof(protected))==9);close(fd);C(!strcmp(protected,"PROTECTED"));
  printf("LINUX_POSIX_ALL_PASSED cases=%u checks=%u\n",cases,checks);sync();reboot(RB_POWER_OFF);return 0;

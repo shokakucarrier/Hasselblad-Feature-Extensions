@@ -4,7 +4,7 @@
 import struct,json,sys
 from pathlib import Path
 HERE=Path(__file__).resolve().parent;ROOT=HERE.parents[2]
-sys.path[:0]=[str(HERE),str(ROOT/'x2d/tools'),str(ROOT/'.research-cache/x1d-1.25.0/python')]
+sys.path[:0]=[str(HERE),str(ROOT/'x2d/tools'),str(ROOT/'.research-cache/x2d-4.2.0/python')]
 import build_quarter_upstream as build
 from firmware_image import system_elf,FirmwareElf
 from unicorn import Uc,UC_ARCH_ARM64,UC_MODE_ARM,UC_HOOK_CODE

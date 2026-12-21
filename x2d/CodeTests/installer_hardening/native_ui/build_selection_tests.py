@@ -5,7 +5,7 @@ HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[3]
 R7=ROOT/'x2d/outputs/4.2.0/installer-hardening-r7'
 SDK=R7/'native-ui/qt-sdk/6.4.1/mingw_64'
-ZIG=ROOT/'.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+ZIG=ROOT/'.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
 BASE=ROOT/'x2d/outputs/4.2.0/installer-hardening-r3/camera-iso-candidate-v4/public-install'
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def main():

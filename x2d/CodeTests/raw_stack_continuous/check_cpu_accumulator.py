@@ -12,7 +12,7 @@ def main():
  out=ROOT/'x2d/outputs/4.2.0/raw-stack/continuous-candidate/cpu-allocation-check'/revision;out.mkdir(parents=True,exist_ok=True)
  s=paths[0].read_text(encoding='utf8');body=s[s.index('static int pool_allocate(void){'):s.index('static int destination(')]
  (out/'test.c').write_text(paths[1].read_text(encoding='utf8').replace('/* PRODUCTION_CPU_ALLOCATION */',body),encoding='utf8')
- zig=ROOT/'.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+ zig=ROOT/'.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
  env=dict(os.environ,TEMP=str(out),TMP=str(out),ZIG_LOCAL_CACHE_DIR=str(out/'zig-local'),ZIG_GLOBAL_CACHE_DIR=str(out/'zig-global'))
  cmd=[str(zig),'cc','-O2','-pthread','-DRS_ASYNC_DIRECT=1','-I',str(HERE),'-I',str(SRC),str(out/'test.c'),str(SRC/'raw_stack_core.c'),str(SRC/'raw_stack_async.c'),'-o',str(out/'test.exe')]
  r=subprocess.run(cmd,capture_output=True,text=True,env=env);assert not r.returncode,r.stderr

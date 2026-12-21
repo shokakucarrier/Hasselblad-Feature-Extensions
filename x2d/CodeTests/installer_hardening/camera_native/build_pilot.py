@@ -11,7 +11,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 OUT = ROOT / 'x2d/outputs/4.2.0/installer-hardening-r4/native-pilot'
 BASE = ROOT / 'x2d/outputs/4.2.0/installer-hardening-r3/camera-iso-candidate-v4/public-install'
-ZIG = ROOT / '.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+ZIG = ROOT / '.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
 
 
 def sha(path):
@@ -85,7 +85,7 @@ def main():
         (OUT/'core-test-output.txt').write_text(output, encoding='utf-8')
         tests = {'host': 'Windows', 'kind': '实际同一 C 核心，系统适配器替身',
                  'binary_sha256': sha(exe), 'output': output.strip()}
-    references = ['p79-convert.sh', 'p93-x2d-shutter-audio.sh']
+    references = ['p79-convert.sh']
     report = {'offline': True, 'camera_requests': 0, 'release_ready': False,
               'firmware_baseline': 'X2D 100C 4.2.0', 'source_sha256': hashes,
               'baseline_sha256': {n: sha(BASE/n) for n in references},

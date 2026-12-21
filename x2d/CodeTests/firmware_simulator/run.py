@@ -15,7 +15,7 @@ ROOT = HERE.parents[2]
 SOURCE = ROOT / 'x2d/CodeTests/pixel_shift_rgb'
 OUT = ROOT / 'x2d/outputs/4.2.0/firmware-simulator-r1'
 DEPS = ROOT / 'x2d/outputs/4.2.0/installer-hardening-r5/deps'
-ZIG = ROOT / '.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+ZIG = ROOT / '.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
 PINNED = {
     '/bin/linker64': '9dd62f476163da5568fc079d218c1eeb15789be7d69690191d0ff2be732423bd',
     '/lib64/libc.so': '40e9ea6efccfe8757b4afac57972c9a5cce745224d2dcf34ecddf3dfc0a3f7a6',

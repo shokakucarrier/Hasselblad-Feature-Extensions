@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 def main():
     env = dict(os.environ, TEMP=str(OUT/'host-temp'), TMP=str(OUT/'host-temp'),
                ZIG_LOCAL_CACHE_DIR=str(OUT/'zig-local'), ZIG_GLOBAL_CACHE_DIR=str(OUT/'zig-global'))
-    zig = ROOT/'.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+    zig = ROOT/'.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
     report = {}
     for arch, name, source in [('x86_64-windows-gnu', 'package_native_raw_host.exe', 'package_native_raw.c'),
                                ('aarch64-linux-musl', 'package_native_raw_arm', 'package_native_raw.c'),

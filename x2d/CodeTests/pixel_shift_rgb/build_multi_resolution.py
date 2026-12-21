@@ -5,7 +5,7 @@ HERE=Path(__file__).resolve().parent;ROOT=HERE.parents[2]
 BASE=ROOT/'x2d/outputs/4.2.0/pixel-shift-rgb'
 OUT=BASE/'multi-resolution-r1';OUT.mkdir(parents=True,exist_ok=True)
 FROZEN=ROOT/'x2d/outputs/4.2.0/raw-stack/universal-installer-r5-8-25/windows-installer/routes/stock/payload'
-ZIG=ROOT/'.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+ZIG=ROOT/'.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
 BIN='/system/bin/x2d-multi-resolution';ETC='/system/etc/x2d-multi-resolution'
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def edit(s,a,b):

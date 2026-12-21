@@ -9,9 +9,9 @@ static unsigned checks;
 #define CHECK(x) do { checks++; if(!(x)){fprintf(stderr,"CHECK_FAILED line=%d expr=%s\n",__LINE__,#x);exit(1);} } while(0)
 static const char *job="/mnt/media_rw/ssd/multishot/native-album-ui-abcdef01-1";
 struct fixture {
-    int prep_rc,encode_rc,verify_rc,audio_rc,memory_ok,delay_ok,cancel;
+    int prep_rc,encode_rc,verify_rc,memory_ok,delay_ok,cancel;
     int cancel_prepare,cancel_memory,cancel_delay,cancel_encode,cancel_verify;
-    unsigned prepare_calls,memory_calls,delay_calls,encode_calls,verify_calls,audio_calls;
+    unsigned prepare_calls,memory_calls,delay_calls,encode_calls,verify_calls;
     uint64_t values[50];unsigned value_count;
     char events[256],trace[256];
 };
@@ -22,10 +22,9 @@ static int delay(void *p){struct fixture*f=p;trace(f,'D');f->delay_calls++;if(f-
 static int cancelled(void*p){return ((struct fixture*)p)->cancel;}
 static int encode(void*p,const char*s){struct fixture*f=p;trace(f,'E');CHECK(!strcmp(s,job));f->encode_calls++;if(f->cancel_encode)f->cancel=1;return f->encode_rc;}
 static int verify(void*p){struct fixture*f=p;trace(f,'V');f->verify_calls++;if(f->cancel_verify)f->cancel=1;return f->verify_rc;}
-static int audio(void*p){struct fixture*f=p;trace(f,'A');f->audio_calls++;return f->audio_rc;}
 static void event(void*p,const char*s){struct fixture*f=p;CHECK(strlen(s)+strlen(f->events)+2<sizeof(f->events));strcat(f->events,s);strcat(f->events,"\n");}
 static struct fixture fresh(void){struct fixture f;memset(&f,0,sizeof(f));f.memory_ok=1;f.delay_ok=1;f.values[0]=573440;f.value_count=1;return f;}
-static struct cn_result run(struct fixture*f,int argc,const char*const*argv){const struct cn_ops o={f,prepare,memory,delay,cancelled,encode,verify,audio,event};return cn_run(argc,argv,&o);}
+static struct cn_result run(struct fixture*f,int argc,const char*const*argv){const struct cn_ops o={f,prepare,memory,delay,cancelled,encode,verify,event};return cn_run(argc,argv,&o);}
 static struct cn_result normal(struct fixture*f){const char*argv[]={"native","heif-disk",job};return run(f,3,argv);}
 static void parsed(const char *text,int expected,uint64_t value){uint64_t actual=123;int ok=cn_mem_available(text,strlen(text),&actual);CHECK(ok==expected);if(ok)CHECK(actual==value);}
 
@@ -95,8 +94,7 @@ int main(void){
       if(point<4)CHECK(!f.encode_calls);
     }
     const char*aa[]={"native","audio"};
-    f=fresh();r=run(&f,2,aa);CHECK(r.rc==0&&f.audio_calls==1&&!f.prepare_calls&&!f.encode_calls);
-    f=fresh();f.audio_rc=127;r=run(&f,2,aa);CHECK(r.rc==127&&f.audio_calls==1);
+    f=fresh();r=run(&f,2,aa);CHECK(r.rc==2&&!f.prepare_calls&&!f.encode_calls);
     printf("CAMERA_NATIVE_SHARED_CORE_CHECKER_PASSED checks=%u hardware=0 arm64_executed=0\n",checks);
     return 0;
 }

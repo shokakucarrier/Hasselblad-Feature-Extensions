@@ -6,7 +6,7 @@ HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[2]
 OUT=ROOT/'x2d/outputs/4.2.0/pixel-shift-rgb/native-disk400-r1'
 BASE=ROOT/'x2d/outputs/4.2.0/raw-stack/universal-installer-r5-8-44/windows-installer/routes/stock/payload'
-ZIG=ROOT/'.research-cache/x1d-1.25.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
+ZIG=ROOT/'.research-cache/x2d-4.2.0/toolchain/zig-windows-x86_64-0.13.0/zig.exe'
 
 def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
 def run(*args,**kw):
@@ -94,11 +94,6 @@ def main():
 exec sh "$s/run.sh" "$s" 0 86399 0 "$delay" --prepare
 '''
         write(tools/'multi-launch.sh',launch)
-        host=original('/system/etc/X2dShutterAnimationHost.qml')
-        host=host.replace('    property var searchRoot: null','    property bool animationEnabled: false\n    property bool soundEnabled: false\n    property var searchRoot: null')
-        host=host.replace('running: !root.drawer','running: root.animationEnabled && !root.drawer')
-        host=host.replace('        source: "X2dShutterAnimation.qml"','        active: root.animationEnabled\n        source: "X2dShutterAnimation.qml"')
-        write(tools/'X2dShutterAnimationHost.qml',host)
     for p in tools.glob('*.sh'):run('C:/Program Files/Git/bin/bash.exe','-n',p)
     targets={n:'/system/bin/x2d-native-disk400/'+n for n in
         ('inputs','merge6','pack-raw','jpeg-grid','render','run.sh','process.sh','publish.sh','convert.sh')}
@@ -106,9 +101,8 @@ exec sh "$s/run.sh" "$s" 0 86399 0 "$delay" --prepare
       'worker':'/system/bin/x2d-pixel-overclock/worker','multi-launch.sh':'/system/etc/x2d-multi-resolution/launch.sh'})
     targets.update({n:'/system/etc/x2d-pixel-overclock/'+n for n in
         ('PixelOverclockController.qml','X2dMultishotSettings.qml','PixelOverclockPage.qml','X2dPopoverDriveMode.qml')})
-    targets['X2dShutterAnimationHost.qml']='/system/etc/X2dShutterAnimationHost.qml'
     record=dict(firmware='4.2.0',frames=6,sixteen_enabled=False,capture_owner='native camera-storage',
-      native_sources_retained=True,native_source_removal_enabled=False,shutter_animation_default=False,shutter_sound_default=False,
+      native_sources_retained=True,native_source_removal_enabled=False,
       capture_references_held=0,full_raw_or_yuv_buffer=False,merge_reader_rows=32,merge_writer_rows=8,merge_stdio_rows=8,
       jpeg_quality=80,jpeg_capacity=64*1024*1024,tile=[11632,8720],tile_halo=8,
       sharpening=dict(amount=300,radius=1.2,threshold=0.7),
