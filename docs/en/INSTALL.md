@@ -56,4 +56,4 @@ python3 scripts/build_x2d_payload.py --cim /path/to/X2D_100C_v4_2_0.cim
 python3 scripts/build_x2d_payload.py --pull-sysroot
 ```
 
-The build script runs all 11 host C/C++ regression suites, then cross-compiles and ELF-verifies all 12 custom AArch64 binaries into `outputs/deploy/` (the standalone release bundle `outputs/x2d-100c-4.2.0-rev16-adb-bundle.zip` also packages all 33 unmodified companion components and UI SVG icons so any stock 4.2.0 camera can be patched in one shot).
+The build script runs all 12 host C/C++ regression suites, then cross-compiles and ELF-verifies all 13 custom AArch64 binaries into `outputs/deploy/` (the standalone release bundle `outputs/x2d-100c-4.2.0-rev16-adb-bundle.zip` also packages all 33 unmodified companion components and UI SVG icons so any stock 4.2.0 camera can be patched in one shot).

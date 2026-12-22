@@ -2,12 +2,12 @@
 """
 Portable build, host-regression test, and AArch64 ELF verifier for Hasselblad X2D 100C (4.2.0).
 
-Builds all 12 patched on-camera binaries (including AF-C Rev 16 continuous in-flight
+Builds all 13 patched on-camera binaries (including AF-C Rev 16 continuous in-flight
 servo PDAF-primary control, EV-neutral LiveView shutter floor, motion-blur soft-gating,
-full 60Hz ego-motion pan-compensated Nikon 3D-Tracking backend, Face/Eye AF fix,
-MultiShot 400MP/1600MP fixes, native UI menu, and x2d-native-flow) using Android NDK LLVM
-+ stock X2D 4.2.0 sysroot, outputs directly to outputs/deploy/ with a portable
-deploy_manifest.json ready for scripts/x2d_adb_tui.py.
+full 60Hz ego-motion pan-compensated Nikon 3D-Tracking backend, Godox Nikon wireless
+TTL trigger adapter, Face/Eye AF fix, MultiShot 400MP/1600MP fixes, native UI menu,
+and x2d-native-flow) using Android NDK LLVM + stock X2D 4.2.0 sysroot, outputs directly
+to outputs/deploy/ with a portable deploy_manifest.json ready for scripts/x2d_adb_tui.py.
 """
 import argparse
 import ctypes
@@ -1211,6 +1211,12 @@ int main() {
     run(["g++", "-std=c++17", "-O2", "-I", native_ui, afc_ui_src, native_ui / "screen_controls.cpp", native_ui / "screen_policy.cpp", native_ui / "factory_translation.cpp", "-o", tdir / "test_afc_ui"])
     print("  test_afc_ui:", run([tdir / "test_afc_ui"]).strip())
 
+    # 1h. Godox Nikon CLS wireless TTL policy unit tests
+    godox_dir = REPO / "x2d/CodeTests/godox_ttl"
+    run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I", godox_dir,
+         godox_dir / "test_godox_ttl.c", "-o", tdir / "test_godox_ttl"])
+    print("  test_godox_ttl:", run([tdir / "test_godox_ttl"]).strip())
+
 def build_native_menu() -> Path:
     print("\n=== 2. Building libx2d_native_menu.so (Production) ===")
     HERE = REPO / "x2d/CodeTests/installer_hardening/native_ui"
@@ -1912,6 +1918,35 @@ def build_afc_track():
     return out_track
 
 
+def build_godox_ttl():
+    print("\n=== Building libx2d_godox_ttl.so (Godox Nikon CLS Wireless TTL) ===")
+    GODOX_DIR = REPO / "x2d/CodeTests/godox_ttl"
+    # Guard against mismatched sysroot librcam.so
+    system_elf("/lib64/librcam.so", RCAM_SHA)
+    libc = SYSROOT / "lib64/libc.so"
+    libdl = SYSROOT / "lib64/libdl.so"
+    out_godox = DEPLOY / "libx2d_godox_ttl.so"
+    run([
+        CC, "-std=c11", "-O2", "-g0", "-fPIC", "-shared", "-nostdlib",
+        "-fvisibility=hidden", "-fno-stack-protector", "-mno-outline-atomics",
+        "-Wall", "-Wextra", "-Werror",
+        "-Wl,--no-undefined", "-Wl,-z,noexecstack", "-Wl,--strip-all",
+        "-Wl,-soname,libx2d_godox_ttl.so",
+        "-I", GODOX_DIR,
+        GODOX_DIR / "godox_ttl.c",
+        GODOX_DIR / "godox_ttl_entry.S",
+        libc, libdl,
+        "-o", out_godox,
+    ])
+    verify_elf(
+        out_godox, [libc, libdl],
+        expected_soname="libx2d_godox_ttl.so",
+        expected_exports=set(),
+        require_init=True,
+    )
+    return out_godox
+
+
 UPDATE_TABLES = False
 
 STOCK_SYSROOT_FILES = [
@@ -2238,23 +2273,45 @@ def main():
     af_probe = build_af_probe(af_base0)
     afc_settle, afc_phase = build_afc_settle_and_phase()
     afc_track = build_afc_track()
+    godox_ttl = build_godox_ttl()
     inp_pixel, inp_disk400, merge16, render16 = build_pixel_tools()
     flow = update_runtime_tables_and_build_flow(native_menu, inp_pixel, merge16, render16)
 
     manifest = [
-        {"local": native_menu.name, "remote": "/system/lib64/libx2d_native_menu.so", "mode": "644"},
-        {"local": face_lock.name,   "remote": "/system/lib64/libx2d_face_lock.so",   "mode": "644"},
-        {"local": af_base0.name,    "remote": "/system/lib64/libx2d_af_base0.so",    "mode": "644"},
-        {"local": af_probe.name,    "remote": "/system/lib64/libx2d_af_probe.so",    "mode": "644"},
-        {"local": afc_settle.name,  "remote": "/system/lib64/libx2d_afc_settle.so",  "mode": "644"},
-        {"local": afc_phase.name,   "remote": "/system/lib64/libx2d_afc_phase.so",   "mode": "644"},
-        {"local": afc_track.name,   "remote": "/system/lib64/libx2d_afc_track.so",   "mode": "644"},
-        {"local": inp_pixel.name,   "remote": "/system/bin/x2d-pixel-overclock/inputs", "mode": "755"},
-        {"local": inp_disk400.name, "remote": "/system/bin/x2d-native-disk400/inputs",  "mode": "755"},
-        {"local": merge16.name,     "remote": "/system/bin/x2d-multi-resolution/merge16", "mode": "755"},
-        {"local": render16.name,    "remote": "/system/bin/x2d-multi-resolution/render16", "mode": "755"},
-        {"local": flow.name,        "remote": "/system/bin/x2d-native-flow", "mode": "755"},
+        {"local": native_menu.name, "remote": "/system/lib64/libx2d_native_menu.so", "mode": "644", "source": "built_rev16"},
+        {"local": face_lock.name,   "remote": "/system/lib64/libx2d_face_lock.so",   "mode": "644", "source": "built_rev16"},
+        {"local": af_base0.name,    "remote": "/system/lib64/libx2d_af_base0.so",    "mode": "644", "source": "built_rev16"},
+        {"local": af_probe.name,    "remote": "/system/lib64/libx2d_af_probe.so",    "mode": "644", "source": "built_rev16"},
+        {"local": afc_settle.name,  "remote": "/system/lib64/libx2d_afc_settle.so",  "mode": "644", "source": "built_rev16"},
+        {"local": afc_phase.name,   "remote": "/system/lib64/libx2d_afc_phase.so",   "mode": "644", "source": "built_rev16"},
+        {"local": afc_track.name,   "remote": "/system/lib64/libx2d_afc_track.so",   "mode": "644", "source": "built_rev16"},
+        {"local": godox_ttl.name,   "remote": "/system/lib64/libx2d_godox_ttl.so",   "mode": "644", "source": "built_rev16"},
+        {"local": inp_pixel.name,   "remote": "/system/bin/x2d-pixel-overclock/inputs", "mode": "755", "source": "built_rev16"},
+        {"local": inp_disk400.name, "remote": "/system/bin/x2d-native-disk400/inputs",  "mode": "755", "source": "built_rev16"},
+        {"local": merge16.name,     "remote": "/system/bin/x2d-multi-resolution/merge16", "mode": "755", "source": "built_rev16"},
+        {"local": render16.name,    "remote": "/system/bin/x2d-multi-resolution/render16", "mode": "755", "source": "built_rev16"},
+        {"local": flow.name,        "remote": "/system/bin/x2d-native-flow", "mode": "755", "source": "built_rev16"},
     ]
+
+    # Preserve existing companion_r7 entries in deploy_manifest.json if present on disk
+    existing_manifest_path = DEPLOY / "deploy_manifest.json"
+    if existing_manifest_path.is_file():
+        try:
+            prev_items = json.loads(existing_manifest_path.read_text(encoding="utf-8"))
+            built_remotes = {m["remote"] for m in manifest}
+            for prev in prev_items:
+                if prev.get("source") == "companion_r7" and prev.get("remote") not in built_remotes:
+                    cand = DEPLOY / str(prev.get("local", ""))
+                    if cand.is_file():
+                        manifest.append({
+                            "local": prev["local"],
+                            "remote": prev["remote"],
+                            "mode": prev["mode"],
+                            "source": "companion_r7",
+                        })
+                        built_remotes.add(prev["remote"])
+        except Exception:
+            pass
 
     # Optionally merge additional companion R7 binaries (e.g. libx2d_afc_roi.so, libx2d_esflash_hotshoe.so)
     if args.merge_base:

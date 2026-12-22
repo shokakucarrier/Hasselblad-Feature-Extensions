@@ -1144,6 +1144,7 @@
     "/system/lib64/libx2d_face_continuity.so",
     "/system/lib64/libx2d_face_lock.so",
     "/system/lib64/libx2d_face_publication.so",
+    "/system/lib64/libx2d_godox_ttl.so",
     "/system/lib64/libx2d_native_menu.so",
     "/system/lib64/libx2d_quarter_native.so"
   ],

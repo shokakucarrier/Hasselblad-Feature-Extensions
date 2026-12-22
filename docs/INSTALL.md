@@ -56,4 +56,4 @@ python3 scripts/build_x2d_payload.py --cim /path/to/X2D_100C_v4_2_0.cim
 python3 scripts/build_x2d_payload.py --pull-sysroot
 ```
 
-构建脚本会先跑完 11 项主机 C/C++ 回归测试，再交叉编译并 ELF 校验全部 12 个自研 AArch64 产物输出到 `outputs/deploy/`（独立发布包 `outputs/x2d-100c-4.2.0-rev16-adb-bundle.zip` 额外包含全部 33 个无损伴随组件与 UI SVG 图标，供全新原厂 4.2.0 机器一次性完整复刻）。
+构建脚本会先跑完 12 项主机 C/C++ 回归测试，再交叉编译并 ELF 校验全部 13 个自研 AArch64 产物输出到 `outputs/deploy/`（独立发布包 `outputs/x2d-100c-4.2.0-rev16-adb-bundle.zip` 额外包含全部 33 个无损伴随组件与 UI SVG 图标，供全新原厂 4.2.0 机器一次性完整复刻）。

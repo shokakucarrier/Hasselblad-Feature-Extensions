@@ -82,6 +82,7 @@ KNOWN_PAYLOAD_FILES: Dict[str, Tuple[str, str]] = {
     "libx2d_afc_phase.so": ("/system/lib64/libx2d_afc_phase.so", "644"),
     "libx2d_afc_roi.so": ("/system/lib64/libx2d_afc_roi.so", "644"),
     "libx2d_afc_track.so": ("/system/lib64/libx2d_afc_track.so", "644"),
+    "libx2d_godox_ttl.so": ("/system/lib64/libx2d_godox_ttl.so", "644"),
     "libx2d_esflash_hotshoe.so": ("/system/lib64/libx2d_esflash_hotshoe.so", "644"),
     "libx2d_quarter_native.so": ("/system/lib64/libx2d_quarter_native.so", "644"),
     "x2d-native-flow": ("/system/bin/x2d-native-flow", "755"),
@@ -104,6 +105,7 @@ CAMERA_SERVICE_PRELOAD_SPEC: Sequence[Tuple[str, Sequence[Tuple[str, str]]]] = (
     ("libx2d_face_continuity.so", (("X2D_FACE_CONTINUITY", "1"),)),
     ("libx2d_face_publication.so", (("X2D_FACE_PUBLICATION", "1"),)),
     ("libx2d_afc_track.so", (("X2D_AFC_TRACKING", "1"),)),
+    ("libx2d_godox_ttl.so", (("X2D_GODOX_TTL", "1"),)),
 )
 
 CAMERA_SERVICE_RC_STOCK = """service camera-service /system/bin/camera-service
@@ -2386,8 +2388,10 @@ def run_self_test() -> int:
         "libx2d_esflash_hotshoe.so", "libx2d_afc_phase.so", "libx2d_afc_roi.so",
         "libx2d_afc_settle.so", "libx2d_af_probe.so", "libx2d_face_lock.so",
         "libx2d_face_continuity.so", "libx2d_face_publication.so", "libx2d_afc_track.so",
+        "libx2d_godox_ttl.so",
     ])
     assert "libx2d_afc_track.so" in full_rc and "setenv X2D_AFC_TRACKING 1" in full_rc
+    assert "libx2d_godox_ttl.so" in full_rc and "setenv X2D_GODOX_TTL 1" in full_rc
     assert "setenv X2D_AFC_PHASE_PRIORITY 1" in full_rc
     min_rc = render_camera_service_rc(["libx2d_afc_phase.so", "libx2d_afc_settle.so", "libx2d_af_probe.so", "libx2d_face_lock.so", "libx2d_afc_track.so"])
     assert "libx2d_esflash_hotshoe.so" not in min_rc and "libx2d_afc_roi.so" not in min_rc

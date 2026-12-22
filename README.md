@@ -20,6 +20,7 @@
 | --- | --- | --- |
 | **AF-C 连续伺服优化（Rev 16）** | 7 路 `libaaa.so` GOT 钩子实现类尼康 Z7 II / 索尼 a7R III 的 PDAF 主导连续追焦：`_goto_peak_stage_refine_peak` 飞行中实时改道、60Hz 滑动窗口 + $\alpha$-$\beta$ 连续 Z 轴预测与 Lock-On 遮挡滑行、高置信度超界 80% 快跳、1944×1248 零镜组移动被动锐度门控（默认静默原厂 CDAF 仅作兜底）、EV 中性取景快门下限（不改静态成片曝光与 EVF 亮度）及动态模糊软降权；机内菜单提供 **快速 / 中等 / 稳健** 三档，支持 AF-C 下 `X` 键复位对焦点；**AF-S 保持 100% 原厂未改动**。 | [afc_phase_control.c](x2d/CodeTests/afc_observer/afc_phase_control.c) · [afc_phase_policy.h](x2d/CodeTests/afc_observer/afc_phase_policy.h) · [afc_ae_policy.h](x2d/CodeTests/afc_observer/afc_ae_policy.h) · [afc_roi_sharpness.h](x2d/CodeTests/afc_observer/afc_roi_sharpness.h) |
 | **AF-C 3D 追踪对焦（60Hz）** | 类尼康 3D-Tracking 实时目标追踪（`libx2d_afc_track.so`）：全速 60Hz NV12 + YCbCr 颜色融合、1D 投影全局摇拍预对齐、动态搜索窗、管线延迟 ROI 提前量；待机对焦点不动，半按/AF-ON 锁定跟随，曝光防黑屏冻结，松开自动复位。 | [afc_track_backend.c](x2d/CodeTests/afc_observer/afc_track_backend.c) · [afc_tracker_core.h](x2d/CodeTests/afc_observer/afc_tracker_core.h) |
+| **神牛尼康口无线 TTL 引闪** | 通过 `librcam.so` 2 路只读 GOT 钩子（`libx2d_godox_ttl.so`）实现标准尼康 CLS 无线预闪握手（`0xD9` 预闪武装 + `0xDA/DB/DC` 组预闪 + `0xD4` 多组功率下发），保留 X2D 原生 500fps 预闪测光与镜间快门全速同步；适配神牛尼康口无线引闪器（X2T-N 实机验证，兼容 XPro-N / XProII-N / X3-N / X1T-N / V1-N TX 主控），**原厂 Profoto 引闪器与机顶直插闪光灯（V1-N / V100-N / iT30Pro-N 等）保持 100% 原厂未改动**。 | [godox_ttl.c](x2d/CodeTests/godox_ttl/godox_ttl.c) · [godox_ttl_policy.h](x2d/CodeTests/godox_ttl/godox_ttl_policy.h) |
 | **人脸 / 人眼对焦修复** | 保留人脸/人眼锁定与选眼偏好，修复多次人脸/人眼对焦后触摸对焦点卡死的问题。 | [face_lock_backend.c](x2d/CodeTests/installer_hardening/native_ui/face_backend_v2/face_lock_backend.c) |
 | **400MP / 1600MP MultiShot** | 6 帧 / 16 帧像素平移机内合成与分块显影；已修复跨批次兼容性、异常退出恢复及侧键锁定问题。 | [pixel_shift_rgb](x2d/CodeTests/pixel_shift_rgb/) · [camera_native](x2d/CodeTests/installer_hardening/camera_native/) |
 | **RAW / ISO 堆栈 & 25MP 输出** | 平均值 / 最大值 / 最小值 RAW 堆栈，以及四分之一尺寸 25MP RAW / JPEG 输出。 | [raw_stack_continuous](x2d/CodeTests/raw_stack_continuous/) · [pixel_shift_rgb](x2d/CodeTests/pixel_shift_rgb/) |
@@ -43,7 +44,7 @@
 ### 从源码构建与仓库自检
 
 ```bash
-python3 scripts/build_x2d_payload.py --cim /path/to/X2D_100C_v4_2_0.cim  # 运行 11 项主机测试并编译 12 个 AArch64 ELF
+python3 scripts/build_x2d_payload.py --cim /path/to/X2D_100C_v4_2_0.cim  # 运行 12 项主机测试并编译 13 个 AArch64 ELF
 python3 scripts/check_sources.py                                         # 校验源码清单、UTF-8、语法与文档链接
 ./install.sh --self-test && ./install.sh --simulate-stock                # 离线协议、基线与原厂复刻自检
 ```
