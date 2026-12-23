@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <link.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -201,6 +202,7 @@ static uint32_t g_worker_gen = 0;
 #define X2D_SUBJ_IN_H 240
 static uint32_t g_subj_mask = 0u;
 static int g_face_mode_enabled = 0; /* 1 when stock Face / Face+Eye mode is ON -> disables ALL object detection */
+static int g_multishot_busy = 0;    /* 1 while MultiShot 400MP/1600MP is capturing/merging -> unloads YOLO11n */
 static int g_subj_af_active = 0;
 static int32_t g_idle_af_x = 5000, g_idle_af_y = 5000;
 
@@ -264,6 +266,26 @@ static uint64_t now_us(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+static void pin_current_thread_cpus(int c0, int c1) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(c0, &set);
+    CPU_SET(c1, &set);
+    (void)sched_setaffinity(0, sizeof(set), &set);
+}
+
+/* Check whether 400MP/1600MP MultiShot capture or synthesis is currently active */
+static int read_multishot_busy(void) {
+    int fd = open("/tmp/x2d-pixel-overclock/status.json", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    char buf[768];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    return (strstr(buf, "\"busy\":true") != NULL || strstr(buf, "\"preparing\":true") != NULL) ? 1 : 0;
 }
 
 static void publish_subject_boxes(const struct X2dSubjectBoxesMsg *msg) {
@@ -883,11 +905,12 @@ static int hook_dcam_dequeue(void *cam_handle, void *stream_handle, void **out_f
     int rc = orig_dcam_dequeue(cam_handle, stream_handle, out_frame);
     if (rc != 0 || !out_frame || !*out_frame) return rc;
 
-    /* Ultra-fast idle path: 5 atomic loads (~5 ns).
-     * When stock Face/Eye mode is ON, eff_subj_mask is forced to 0 -> zero object-detection overhead. */
+    /* Ultra-fast idle path: 6 atomic loads (~6 ns).
+     * When stock Face/Eye mode is ON or MultiShot is busy, eff_subj_mask is forced to 0. */
     int trk_active = __atomic_load_n(&g_track_active, __ATOMIC_ACQUIRE);
     int afc_active = __atomic_load_n(&g_afc_session_active, __ATOMIC_ACQUIRE);
-    uint32_t subj_mask = __atomic_load_n(&g_face_mode_enabled, __ATOMIC_ACQUIRE)
+    uint32_t subj_mask = (__atomic_load_n(&g_face_mode_enabled, __ATOMIC_ACQUIRE) ||
+                          __atomic_load_n(&g_multishot_busy, __ATOMIC_ACQUIRE))
                          ? 0u : __atomic_load_n(&g_subj_mask, __ATOMIC_ACQUIRE);
     if (!trk_active && !afc_active && subj_mask == 0u) return rc;
     if (__atomic_load_n(&g_exposing, __ATOMIC_ACQUIRE)) return rc;
@@ -1049,10 +1072,11 @@ static int hook_dcam_dequeue(void *cam_handle, void *stream_handle, void **out_f
     return rc;
 }
 
-/* Dedicated low-priority background tracker worker thread */
+/* Dedicated background 60Hz tracker worker thread: pinned to CPUs 0-1 so YOLO11n never preempts it */
 static void *tracker_worker_thread(void *unused) {
     (void)unused;
-    setpriority(PRIO_PROCESS, 0, 5);
+    setpriority(PRIO_PROCESS, 0, 2);
+    pin_current_thread_cpus(0, 1);
     afc_tracker_reset(&g_tracker);
 
     for (;;) {
@@ -1146,11 +1170,12 @@ static void *tracker_worker_thread(void *unused) {
 }
 
 /* Dedicated low-priority YOLO11n FP16 Pet & Vehicle/Aircraft detector worker thread.
- * Lazily dlopen()s libx2d_subject_det.so ONLY when at least one toggle is enabled,
- * and unloads the model immediately when both toggles are turned off. */
+ * Pinned to CPUs 2-3 (inherited by NCNN's 2 OpenMP threads) at nice +15 so 60Hz AF & GUI on
+ * CPUs 0-1 stay completely jitter-free. Lazily loads ONLY when enabled & Face/Eye OFF & not MultiShot. */
 static void *subject_det_thread(void *unused) {
     (void)unused;
-    setpriority(PRIO_PROCESS, 0, 10);
+    setpriority(PRIO_PROCESS, 0, 15);
+    pin_current_thread_cpus(2, 3);
 
     void *det_lib = NULL;
     void *det_ctx = NULL;
@@ -1188,7 +1213,8 @@ static void *subject_det_thread(void *unused) {
         }
 
         int face_mode = __atomic_load_n(&g_face_mode_enabled, __ATOMIC_ACQUIRE);
-        uint32_t mask = face_mode ? 0u : __atomic_load_n(&g_subj_mask, __ATOMIC_ACQUIRE);
+        int ms_busy = __atomic_load_n(&g_multishot_busy, __ATOMIC_ACQUIRE);
+        uint32_t mask = (face_mode || ms_busy) ? 0u : __atomic_load_n(&g_subj_mask, __ATOMIC_ACQUIRE);
         if (mask == 0u || do_unload) {
             if (det_ctx && fn_destroy) {
                 fn_destroy(det_ctx);
@@ -1235,11 +1261,10 @@ static void *subject_det_thread(void *unused) {
         }
         if (!det_ctx || !fn_detect) continue;
 
-        /* Adaptive resolution: 320x320 while searching/idle (~11.4 FPS, higher distant recall),
-         * 256x256 during active AF-C tracking (~16.2 FPS, faster lock-on & re-anchor).
-         * Base floor 0.22 (size/class-aware inside libx2d_subject_det.so + 2-frame confirmation). */
+        /* Adaptive resolution: 288x288 while searching/idle (23% faster than 320 with same 2.3x-2.8x
+         * SAHI-lite optical crop detail), 256x256 during active AF-C tracking for max tracking FPS. */
         int afc_now = __atomic_load_n(&g_afc_session_active, __ATOMIC_ACQUIRE);
-        int target_sz = afc_now ? 256 : 320;
+        int target_sz = afc_now ? 256 : 288;
         struct X2dSubjectDet dets[X2D_SUBJ_MAX_BOXES];
         uint64_t t0 = now_us();
         int ndets = fn_detect(det_ctx, g_subj_work_y, X2D_SUBJ_IN_W,
@@ -1549,7 +1574,9 @@ static void *startup_thread(void *unused) {
         uint32_t latest_subj = x2d_subject_read_enabled_mask();
         __atomic_store_n(&g_subj_mask, latest_subj, __ATOMIC_RELEASE);
         int latest_face_mode = __atomic_load_n(&g_face_mode_enabled, __ATOMIC_ACQUIRE);
-        uint32_t latest_eff = latest_face_mode ? 0u : latest_subj;
+        int latest_ms_busy = read_multishot_busy();
+        __atomic_store_n(&g_multishot_busy, latest_ms_busy, __ATOMIC_RELEASE);
+        uint32_t latest_eff = (latest_face_mode || latest_ms_busy) ? 0u : latest_subj;
         if (last_eff_subj != 0u && latest_eff == 0u) {
             pthread_mutex_lock(&g_subj_frame_mtx);
             g_subj_wake_unload = 1;

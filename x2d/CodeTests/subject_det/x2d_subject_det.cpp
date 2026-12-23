@@ -14,6 +14,9 @@
 #include <cstring>
 #include <new>
 #include <vector>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace {
 
@@ -101,13 +104,33 @@ static ncnn::Mat nv12_to_letterbox_mat(const uint8_t* y_plane, int y_stride,
     float* g_ch = in.channel(1);
     float* b_ch = in.channel(2);
     const int total = target_size * target_size;
-    for (int i = 0; i < total; ++i) {
-        r_ch[i] = pad_val;
-        g_ch[i] = pad_val;
-        b_ch[i] = pad_val;
+    /* Only fill top/bottom/left/right letterbox borders (zero wasted writes on active area!) */
+    for (int y = 0; y < pad_y; ++y) {
+        int off = y * target_size;
+        for (int x = 0; x < target_size; ++x) {
+            r_ch[off + x] = pad_val; g_ch[off + x] = pad_val; b_ch[off + x] = pad_val;
+        }
     }
+    for (int y = pad_y + new_h; y < target_size; ++y) {
+        int off = y * target_size;
+        for (int x = 0; x < target_size; ++x) {
+            r_ch[off + x] = pad_val; g_ch[off + x] = pad_val; b_ch[off + x] = pad_val;
+        }
+    }
+    if (pad_x > 0) {
+        for (int y = pad_y; y < pad_y + new_h; ++y) {
+            int off = y * target_size;
+            for (int x = 0; x < pad_x; ++x) {
+                r_ch[off + x] = pad_val; g_ch[off + x] = pad_val; b_ch[off + x] = pad_val;
+            }
+            for (int x = pad_x + new_w; x < target_size; ++x) {
+                r_ch[off + x] = pad_val; g_ch[off + x] = pad_val; b_ch[off + x] = pad_val;
+            }
+        }
+    }
+    (void)total;
 
-    /* Fixed-point 16.16 bilinear luma + chroma sampling (< 1.1ms on Cortex-A55) */
+    /* Fixed-point 16.16 bilinear luma + chroma sampling + NEON-accelerated YUV->RGB float conversion */
     const float inv_255 = 1.0f / 255.0f;
     const int max_sx = src_w - 1;
     const int max_sy = src_h - 1;
@@ -115,6 +138,38 @@ static ncnn::Mat nv12_to_letterbox_mat(const uint8_t* y_plane, int y_stride,
     const int max_uv_x = (src_w & ~1) - 2;
     const int32_t x_step = (src_w << 16) / new_w;
     const int32_t y_step = (src_h << 16) / new_h;
+
+    /* Precompute X lookup tables once per frame (saves ~70k shifts/clamps per frame!) */
+    int16_t sx0_lut[416];
+    int16_t sx1_lut[416];
+    uint8_t wx_lut[416];
+    int16_t uvx_lut[416];
+    {
+        int32_t fx = (x_step >> 1) - 32768;
+        for (int dx = 0; dx < new_w; ++dx, fx += x_step) {
+            int32_t cfx = fx < 0 ? 0 : fx;
+            int sx0 = cfx >> 16;
+            int wx = (cfx >> 8) & 255;
+            if (sx0 >= max_sx) { sx0 = max_sx; wx = 0; }
+            sx0_lut[dx] = static_cast<int16_t>(sx0);
+            sx1_lut[dx] = static_cast<int16_t>(sx0 < max_sx ? (sx0 + 1) : max_sx);
+            wx_lut[dx] = static_cast<uint8_t>(wx);
+            int uv_idx = sx0 & ~1;
+            if (uv_idx > max_uv_x) uv_idx = max_uv_x;
+            uvx_lut[dx] = static_cast<int16_t>(uv_idx);
+        }
+    }
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const float32x4_t v_inv255 = vdupq_n_f32(inv_255);
+    const int16x8_t v_zero = vdupq_n_s16(0);
+    const int16x8_t v_255 = vdupq_n_s16(255);
+    const int16x8_t v_128 = vdupq_n_s16(128);
+    const int16x8_t v_c359 = vdupq_n_s16(359);
+    const int16x8_t v_c88 = vdupq_n_s16(88);
+    const int16x8_t v_c183 = vdupq_n_s16(183);
+    const int16x8_t v_c454 = vdupq_n_s16(454);
+#endif
 
     for (int dy = 0; dy < new_h; ++dy) {
         int32_t fy = dy * y_step + (y_step >> 1) - 32768;
@@ -136,30 +191,58 @@ static ncnn::Mat nv12_to_letterbox_mat(const uint8_t* y_plane, int y_stride,
         float* gg = g_ch + dst_off;
         float* bb = b_ch + dst_off;
 
-        int32_t fx = (x_step >> 1) - 32768;
-        for (int dx = 0; dx < new_w; ++dx, fx += x_step) {
-            int32_t cfx = fx < 0 ? 0 : fx;
-            int sx0 = cfx >> 16;
-            int wx = (cfx >> 8) & 255;
-            if (sx0 >= max_sx) { sx0 = max_sx; wx = 0; }
-            int sx1 = sx0 < max_sx ? (sx0 + 1) : max_sx;
-            int iwx = 256 - wx;
+        int dx = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        int16_t y_buf[8], u_buf[8], v_buf[8];
+        for (; dx + 8 <= new_w; dx += 8) {
+            for (int k = 0; k < 8; ++k) {
+                int j = dx + k;
+                int x0 = sx0_lut[j], x1 = sx1_lut[j];
+                int wx = wx_lut[j], iwx = 256 - wx;
+                int y0 = (y_row0[x0] * iwx + y_row0[x1] * wx) >> 8;
+                int y1 = (y_row1[x0] * iwx + y_row1[x1] * wx) >> 8;
+                y_buf[k] = static_cast<int16_t>((y0 * iwy + y1 * wy) >> 8);
+                int ui = uvx_lut[j];
+                u_buf[k] = static_cast<int16_t>(uv_row[ui]);
+                v_buf[k] = static_cast<int16_t>(uv_row[ui + 1]);
+            }
+            int16x8_t vy = vld1q_s16(y_buf);
+            int16x8_t vu = vsubq_s16(vld1q_s16(u_buf), v_128);
+            int16x8_t vv = vsubq_s16(vld1q_s16(v_buf), v_128);
 
-            int y0 = (y_row0[sx0] * iwx + y_row0[sx1] * wx) >> 8;
-            int y1 = (y_row1[sx0] * iwx + y_row1[sx1] * wx) >> 8;
+            /* BT.601 YUV->RGB in 32-bit exact fixed point, clamped [0,255], converted to float */
+            int32x4_t r_lo = vshrq_n_s32(vmull_s16(vget_low_s16(vv), vget_low_s16(v_c359)), 8);
+            int32x4_t r_hi = vshrq_n_s32(vmull_high_s16(vv, v_c359), 8);
+            int16x8_t vr = vminq_s16(v_255, vmaxq_s16(v_zero, vaddq_s16(vy, vcombine_s16(vmovn_s32(r_lo), vmovn_s32(r_hi)))));
+
+            int32x4_t g_lo = vshrq_n_s32(vmlal_s16(vmull_s16(vget_low_s16(vu), vget_low_s16(v_c88)), vget_low_s16(vv), vget_low_s16(v_c183)), 8);
+            int32x4_t g_hi = vshrq_n_s32(vmlal_high_s16(vmull_high_s16(vu, v_c88), vv, v_c183), 8);
+            int16x8_t vg = vminq_s16(v_255, vmaxq_s16(v_zero, vsubq_s16(vy, vcombine_s16(vmovn_s32(g_lo), vmovn_s32(g_hi)))));
+
+            int32x4_t b_lo = vshrq_n_s32(vmull_s16(vget_low_s16(vu), vget_low_s16(v_c454)), 8);
+            int32x4_t b_hi = vshrq_n_s32(vmull_high_s16(vu, v_c454), 8);
+            int16x8_t vb = vminq_s16(v_255, vmaxq_s16(v_zero, vaddq_s16(vy, vcombine_s16(vmovn_s32(b_lo), vmovn_s32(b_hi)))));
+
+            vst1q_f32(rr + dx,     vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(vr))), v_inv255));
+            vst1q_f32(rr + dx + 4, vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(vr)), v_inv255));
+            vst1q_f32(gg + dx,     vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(vg))), v_inv255));
+            vst1q_f32(gg + dx + 4, vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(vg)), v_inv255));
+            vst1q_f32(bb + dx,     vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(vb))), v_inv255));
+            vst1q_f32(bb + dx + 4, vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(vb)), v_inv255));
+        }
+#endif
+        for (; dx < new_w; ++dx) {
+            int x0 = sx0_lut[dx], x1 = sx1_lut[dx];
+            int wx = wx_lut[dx], iwx = 256 - wx;
+            int y0 = (y_row0[x0] * iwx + y_row0[x1] * wx) >> 8;
+            int y1 = (y_row1[x0] * iwx + y_row1[x1] * wx) >> 8;
             int yv = (y0 * iwy + y1 * wy) >> 8;
-
-            int uv_idx = sx0 & ~1;
-            if (uv_idx > max_uv_x) uv_idx = max_uv_x;
-            int u = static_cast<int>(uv_row[uv_idx]) - 128;
-            int v = static_cast<int>(uv_row[uv_idx + 1]) - 128;
-
-            int r = yv + ((359 * v) >> 8);
-            int g = yv - ((88 * u + 183 * v) >> 8);
-            int b = yv + ((454 * u) >> 8);
-            rr[dx] = static_cast<float>(clamp_u8(r)) * inv_255;
-            gg[dx] = static_cast<float>(clamp_u8(g)) * inv_255;
-            bb[dx] = static_cast<float>(clamp_u8(b)) * inv_255;
+            int ui = uvx_lut[dx];
+            int u = static_cast<int>(uv_row[ui]) - 128;
+            int v = static_cast<int>(uv_row[ui + 1]) - 128;
+            rr[dx] = static_cast<float>(clamp_u8(yv + ((359 * v) >> 8))) * inv_255;
+            gg[dx] = static_cast<float>(clamp_u8(yv - ((88 * u + 183 * v) >> 8))) * inv_255;
+            bb[dx] = static_cast<float>(clamp_u8(yv + ((454 * u) >> 8))) * inv_255;
         }
     }
     return in;
@@ -227,7 +310,7 @@ int x2d_subdet_detect_nv12(void* handle,
     if (!ctx || !ctx->loaded || !y_plane || !uv_plane || !out_dets || max_dets <= 0) return -1;
     if (enabled_mask == 0u) return 0;
     if (src_w < 64 || src_h < 64 || y_stride < src_w || uv_stride < src_w) return -1;
-    if (target_size != 256 && target_size != 320 && target_size != 416) target_size = 320;
+    if (target_size != 256 && target_size != 288 && target_size != 320 && target_size != 416) target_size = 288;
     if (conf_milli < 100) conf_milli = 100;
     if (conf_milli > 950) conf_milli = 950;
 
