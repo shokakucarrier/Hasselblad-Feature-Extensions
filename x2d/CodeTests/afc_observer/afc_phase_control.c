@@ -32,6 +32,7 @@ static int32_t ae_hook_diag = 0;
 static uint32_t g_af_fps_centi = 0;
 static uint32_t g_afc_ready_ms = 0;
 static uint32_t g_afc_interval_ms = 0;
+static uint32_t g_pdaf_roi_expanded = 0;
 static uint64_t (*fn_track_last_move_us)(void);
 static int (*fn_track_face_active)(void);
 static int (*fn_track_session_active)(void);
@@ -308,6 +309,64 @@ __attribute__((noinline)) static int hook_ae_shu_iris_iso_ctrl(
     return rc;
 }
 
+/* Rev 17: 8th libaaa.so GOT hook on pdaf_type3_roi(int ch, const void *roi).
+ * Two-scale hybrid Face/Eye AF for sparse-PDAF IMX461:
+ *   - CDAF & our 1944x1248 passive sharpness stay tight on the exact Eye/Face ROI.
+ *   - PDAF correlation window is guaranteed >= 10% x 12% centered on the exact Eye/Face
+ *     (covering 6-9 sparse IMX461 PDAF zones instead of 0-1!), eliminating low-conf
+ *     collapses and CDAF hunting during Eye AF and small-face tracking.
+ *   - AF-S remains 100% stock untouched via active_afc_still(ch) gate. */
+struct AfcPdafRoi24 {
+    uint32_t type;
+    float x;
+    float y;
+    float w;
+    float h;
+    uint32_t extra;
+};
+
+static inline int expand_pdaf_roi_if_tiny(const void *roi,struct AfcPdafRoi24 *out){
+    *out=*(const struct AfcPdafRoi24*)roi;
+    if(out->w>0.001f&&out->w<0.99f&&out->h>0.001f&&out->h<0.99f&&
+       out->x>=0.0f&&out->x<=1.0f&&out->y>=0.0f&&out->y<=1.0f){
+        const float min_w=0.10f;
+        const float min_h=0.12f;
+        if(out->w<min_w||out->h<min_h){
+            float cx=out->x+out->w*0.5f;
+            float cy=out->y+out->h*0.5f;
+            if(out->w<min_w)out->w=min_w;
+            if(out->h<min_h)out->h=min_h;
+            float nx=cx-out->w*0.5f;
+            float ny=cy-out->h*0.5f;
+            if(nx<0.0f)nx=0.0f;
+            if(ny<0.0f)ny=0.0f;
+            if(nx+out->w>1.0f)nx=1.0f-out->w;
+            if(ny+out->h>1.0f)ny=1.0f-out->h;
+            if(nx<0.0f)nx=0.0f;
+            if(ny<0.0f)ny=0.0f;
+            out->x=nx;
+            out->y=ny;
+            __atomic_add_fetch(&g_pdaf_roi_expanded,1,__ATOMIC_RELAXED);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+__attribute__((noinline)) static int hook_pdaf_type3_roi(int ch,const void *roi){
+    int (*orig)(int,const void*)=(int(*)(int,const void*))(base+PDAF_TYPE3_ROI_OFFSET);
+    if(!roi||!active_afc_still(ch))return orig(ch,roi);
+    struct AfcPdafRoi24 adj;
+    return expand_pdaf_roi_if_tiny(roi,&adj)?orig(ch,&adj):orig(ch,roi);
+}
+
+__attribute__((noinline)) static int hook_pdaf_type3_append_roi(int ch,const void *roi){
+    int (*orig)(int,const void*)=(int(*)(int,const void*))(base+PDAF_TYPE3_APPEND_ROI_OFFSET);
+    if(!roi||!active_afc_still(ch))return orig(ch,roi);
+    struct AfcPdafRoi24 adj;
+    return expand_pdaf_roi_if_tiny(roi,&adj)?orig(ch,&adj):orig(ch,roi);
+}
+
 static int patch_slot(U slot_off,U orig_off,U replacement){
     U *slot=(U*)(base+slot_off);
     U page=(U)slot&~(U)4095;
@@ -334,16 +393,18 @@ __attribute__((noinline)) static int attach(void){
     for(unsigned i=0;i<PHASE_CHECK_COUNT;++i)
         for(unsigned j=0;j<phase_checks[i].size;++j)
             if(((unsigned char*)(base+phase_checks[i].offset))[j]!=phase_checks[i].bytes[j])return 2;
-    struct { U slot, orig, fn; } hooks[7] = {
-        { PDAF_RUN_SLOT,    PDAF_RUN_OFFSET,    (U)hook_pdaf_run },
-        { AFC_SCORE_SLOT,   AFC_SCORE_OFFSET,   (U)hook_afc_score },
-        { IS_READY_SLOT,    IS_READY_OFFSET,    (U)hook_is_ready },
-        { SET_PEAK_SLOT,    SET_PEAK_OFFSET,    (U)hook_set_peak_info },
-        { DIR_PEAK_SLOT,    DIR_PEAK_OFFSET,    (U)hook_dir_stage_get_peak },
-        { GOTO_REFINE_SLOT, GOTO_REFINE_OFFSET, (U)hook_goto_peak_refine },
-        { AE_SHU_CTRL_SLOT, AE_SHU_CTRL_OFFSET, (U)hook_ae_shu_iris_iso_ctrl },
+    struct { U slot, orig, fn; } hooks[9] = {
+        { PDAF_RUN_SLOT,              PDAF_RUN_OFFSET,              (U)hook_pdaf_run },
+        { AFC_SCORE_SLOT,             AFC_SCORE_OFFSET,             (U)hook_afc_score },
+        { IS_READY_SLOT,              IS_READY_OFFSET,              (U)hook_is_ready },
+        { SET_PEAK_SLOT,              SET_PEAK_OFFSET,              (U)hook_set_peak_info },
+        { DIR_PEAK_SLOT,              DIR_PEAK_OFFSET,              (U)hook_dir_stage_get_peak },
+        { GOTO_REFINE_SLOT,           GOTO_REFINE_OFFSET,           (U)hook_goto_peak_refine },
+        { AE_SHU_CTRL_SLOT,           AE_SHU_CTRL_OFFSET,           (U)hook_ae_shu_iris_iso_ctrl },
+        { PDAF_TYPE3_ROI_SLOT,        PDAF_TYPE3_ROI_OFFSET,        (U)hook_pdaf_type3_roi },
+        { PDAF_TYPE3_APPEND_ROI_SLOT, PDAF_TYPE3_APPEND_ROI_OFFSET, (U)hook_pdaf_type3_append_roi },
     };
-    for(unsigned i=0;i<7;++i){
+    for(unsigned i=0;i<9;++i){
         int rc=patch_slot(hooks[i].slot,hooks[i].orig,hooks[i].fn);
         if(rc){
             for(unsigned k=0;k<i;++k)unpatch_slot(hooks[k].slot,hooks[k].orig);
@@ -359,7 +420,8 @@ static void publish_state(int r,int mode){
         "{\"protocol\":1,\"ready\":%s,\"reason\":%d,\"pid\":%d,\"mode\":%d,"
         "\"freshPhaseRequired\":true,\"lowInformationRetriggerGate\":true,\"pdafFirstDirect\":true,"
         "\"cdafFvScoring\":true,\"pdafActiveIndep\":true,\"passiveContrastGate\":true,"
-        "\"lvShutterFloor\":true,\"motionBlurSoftGate\":true,\"zPursuit\":true,\"inFlightServo\":true,\"gateRevision\":16,"
+        "\"lvShutterFloor\":true,\"motionBlurSoftGate\":true,\"zPursuit\":true,\"inFlightServo\":true,\"twoScaleEyePdaf\":true,\"gateRevision\":17,"
+        "\"pdafRoiExpanded\":%u,"
         "\"suppressedLowInfo\":%u,\"suppressedDeadband\":%u,\"suppressedStaticCdaf\":%u,"
         "\"suppressedContrastHold\":%u,\"suppressedCooldown\":%u,\"suppressedPdafBias\":%u,"
         "\"pdafDirectPromotions\":%u,\"pdafFallbackLowConf\":%u,\"pdafFallbackOsc\":%u,"
@@ -376,6 +438,7 @@ static void publish_state(int r,int mode){
         "\"lvStockAgcIdx\":%d,\"lvBoostAgcIdx\":%d,\"lvHwMinAgcIdx\":%d,\"lvAntflk\":%d,"
         "\"lastPdafRawConf\":%d,\"lastPdafRlt\":%u,\"dirPeakThr\":%u,\"nativeParametersModified\":false}\n",
         r?"false":"true",r,getpid(),mode,
+        __atomic_load_n(&g_pdaf_roi_expanded,__ATOMIC_RELAXED),
         phase_state.suppressed_low_info,phase_state.suppressed_deadband,
         phase_state.suppressed_static_cdaf,phase_state.suppressed_contrast_hold,
         phase_state.suppressed_cooldown,phase_state.suppressed_pdaf_bias,
@@ -472,7 +535,8 @@ __attribute__((noinline)) static void* startup(void*unused){
                      __atomic_load_n(&ae_state.clamped_noise_frames,__ATOMIC_RELAXED)+
                      __atomic_load_n(&ae_hook_seen,__ATOMIC_RELAXED)+
                      (uint32_t)__atomic_load_n(&ae_hook_diag,__ATOMIC_RELAXED)+
-                     (uint32_t)__atomic_load_n(&ae_state.last_hw_min_agc_idx,__ATOMIC_RELAXED);
+                     (uint32_t)__atomic_load_n(&ae_state.last_hw_min_agc_idx,__ATOMIC_RELAXED)+
+                     __atomic_load_n(&g_pdaf_roi_expanded,__ATOMIC_RELAXED);
         if(latest!=last_mode||sum!=last_sum){
             publish_state(0,latest);
             last_mode=latest;

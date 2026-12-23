@@ -154,6 +154,8 @@ static int g_face_active = 0;         /* Exported to libx2d_afc_phase.so for Fac
 
 /* Active AF ROI (0..10000) & lock-free seqlock passive ROI sharpness snapshot */
 static int32_t g_cur_roi_nx = 5000, g_cur_roi_ny = 5000, g_cur_roi_nw = 1000, g_cur_roi_nh = 1000;
+static void *g_session_cam = NULL;    /* Active CameraObjectImpl* during AF-C session (for live face ROI) */
+static int32_t g_last_face_nx = 5000, g_last_face_ny = 5000;
 static uint32_t g_sharp_seq = 0;
 static struct X2dRoiSharpness g_roi_sharp;
 static uint64_t g_last_sharp_us = 0;
@@ -319,18 +321,62 @@ static int cam_face_owns_roi(void *cam) {
     return (x1 <= x2 && y1 <= y2);
 }
 
+static void update_face_roi_from_cam(void *cam, uint64_t ts) {
+    if (!cam) return;
+    const uint8_t *b = (const uint8_t *)cam;
+    if (b[CAM_OFF_FACE_ACTIVE] == 0) return;
+    int32_t fid = *(const int32_t *)(b + CAM_OFF_FACE_ID);
+    if (fid == -1 || fid == -2) return;
+    int32_t x1 = *(const int32_t *)(b + CAM_OFF_FACE_X1);
+    int32_t y1 = *(const int32_t *)(b + CAM_OFF_FACE_Y1);
+    int32_t x2 = *(const int32_t *)(b + CAM_OFF_FACE_X2);
+    int32_t y2 = *(const int32_t *)(b + CAM_OFF_FACE_Y2);
+    if (x1 < 0 || y1 < 0 || x2 > 10000 || y2 > 10000 || x1 > x2 || y1 > y2) return;
+    int32_t cx = (x1 + x2) / 2;
+    int32_t cy = (y1 + y2) / 2;
+    int32_t rw = x2 - x1;
+    int32_t rh = y2 - y1;
+    if (rw < 400) rw = 400;
+    if (rh < 400) rh = 400;
+    if (rw > 4000) rw = 4000;
+    if (rh > 4000) rh = 4000;
+    __atomic_store_n(&g_cur_roi_nx, cx, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_cur_roi_ny, cy, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_cur_roi_nw, rw, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_cur_roi_nh, rh, __ATOMIC_RELAXED);
+    if (ts == 0) {
+        /* Session start: seed anchor without flagging spurious motion */
+        __atomic_store_n(&g_last_face_nx, cx, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_last_face_ny, cy, __ATOMIC_RELAXED);
+        return;
+    }
+    int32_t prev_x = __atomic_load_n(&g_last_face_nx, __ATOMIC_RELAXED);
+    int32_t prev_y = __atomic_load_n(&g_last_face_ny, __ATOMIC_RELAXED);
+    int32_t dx = cx - prev_x; if (dx < 0) dx = -dx;
+    int32_t dy = cy - prev_y; if (dy < 0) dy = -dy;
+    /* Ignore <2.6% ML bounding-box jitter so stationary faces stay rock-steady under Silent-Hold;
+     * real lateral/approaching face motion (>= 260 in 0..10000) immediately wakes responsive AF-C. */
+    if (dx >= 260 || dy >= 260) {
+        __atomic_store_n(&g_last_face_nx, cx, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_last_face_ny, cy, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_last_move_us, ts, __ATOMIC_RELEASE);
+    }
+}
+
 static void session_begin_on_main(void *fsm) {
     if (!fsm) return;
     void *cam = *(void **)((uint8_t *)fsm + FSM_OFF_CAM_PTR);
     if (!cam) return;
     if (cam_focus_mode(cam) != 2) {
         __atomic_store_n(&g_face_active, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_session_cam, NULL, __ATOMIC_RELEASE);
         __atomic_store_n(&g_afc_session_active, 0, __ATOMIC_RELEASE);
         return; /* AF-C ONLY */
     }
 
     int face_owns = cam_face_owns_roi(cam);
     __atomic_store_n(&g_face_active, face_owns ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_session_cam, cam, __ATOMIC_RELEASE);
 
     /* Always capture active AF ROI & enable zero-motion passive ROI sharpness during AF-C */
     unsigned int init_pt = cam_focus_point(cam);
@@ -347,6 +393,9 @@ static void session_begin_on_main(void *fsm) {
     __atomic_store_n(&g_cur_roi_ny, iny, __ATOMIC_RELAXED);
     __atomic_store_n(&g_cur_roi_nw, inw, __ATOMIC_RELAXED);
     __atomic_store_n(&g_cur_roi_nh, inh, __ATOMIC_RELAXED);
+    if (face_owns) {
+        update_face_roi_from_cam(cam, 0);
+    }
     __atomic_store_n(&g_afc_session_active, 1, __ATOMIC_RELEASE);
 
     if (!__atomic_load_n(&g_config_enabled, __ATOMIC_ACQUIRE)) return;
@@ -387,6 +436,7 @@ static void session_end_and_restore_on_main(void *fsm) {
     uint32_t restore_pt = 0;
     int do_restore = 0;
     __atomic_store_n(&g_face_active, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_session_cam, NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&g_afc_session_active, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_motion_grid_valid, 0, __ATOMIC_RELEASE);
 
@@ -595,16 +645,18 @@ static int hook_dcam_dequeue(void *cam_handle, void *stream_handle, void **out_f
 
     uint64_t ts = now_us();
 
-    /* Passive ROI sharpness path when 3D-Tracking is inactive (e.g., 3D-Tracking OFF):
-     * compute <0.12 ms native-res sharpness directly on high-res liveview without waking worker. */
+    /* Passive ROI sharpness path when 3D-Tracking is inactive (e.g., Face/Eye AF active):
+     * compute <0.12 ms native-res sharpness directly on high-res liveview (using live Face/Eye ROI). */
     if (!trk_active) {
-        if (__atomic_load_n(&g_face_active, __ATOMIC_ACQUIRE)) return rc;
         if (w < 1000) {
             uint64_t last_s = __atomic_load_n(&g_last_sharp_us, __ATOMIC_RELAXED);
             if (last_s != 0 && ts >= last_s && (ts - last_s) < 90000ULL) return rc;
         }
         uint64_t last_s = __atomic_load_n(&g_last_sharp_us, __ATOMIC_RELAXED);
         if (last_s != 0 && ts >= last_s && (ts - last_s) < 11000ULL) return rc;
+        if (__atomic_load_n(&g_face_active, __ATOMIC_ACQUIRE)) {
+            update_face_roi_from_cam(__atomic_load_n(&g_session_cam, __ATOMIC_ACQUIRE), ts);
+        }
         void *va = NULL;
         if (!fn_mem_map || !fn_mem_sync ||
             fn_mem_map(mem_handle, &va) != 0 || !va ||

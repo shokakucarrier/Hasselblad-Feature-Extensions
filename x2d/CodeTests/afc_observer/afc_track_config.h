@@ -1,5 +1,5 @@
 /* X2D 4.2.0: Shared AF-C 3D-Tracking preference reader (/blackbox/x2d-afc-tracking.txt).
- * Value 0 = Off (关闭, fail-safe default if file missing), Value 1 = On (开启). */
+ * Value 1 = On (开启, default in AF-C), Value 0 = Off (关闭, optional manual override). */
 #ifndef X2D_AFC_TRACK_CONFIG_H
 #define X2D_AFC_TRACK_CONFIG_H
 
@@ -7,7 +7,7 @@
 
 #define X2D_AFC_TRACK_OFF     0
 #define X2D_AFC_TRACK_ON      1
-#define X2D_AFC_TRACK_DEFAULT X2D_AFC_TRACK_OFF
+#define X2D_AFC_TRACK_DEFAULT X2D_AFC_TRACK_ON
 
 #define X2D_AFC_TRACK_PATH "/blackbox/x2d-afc-tracking.txt"
 

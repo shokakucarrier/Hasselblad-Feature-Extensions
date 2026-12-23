@@ -1255,11 +1255,9 @@ static inline uint8_t afc_phase_filter_peak_conf(struct AfcPhaseState *s, int mo
         min_conf = 20;
     }
     int32_t min_trust = 35;
-    if (face_active) {
-        int32_t face_floor = (mode == 0) ? 20 : 24;
-        if (min_conf < face_floor) min_conf = face_floor;
-        min_trust = 50;
-    }
+    (void)face_active; /* Rev 17: Unify Face/Eye AF with the same Rev 16 PDAF-primary + 1944x1248
+                        * passive-sharpness pipeline as normal AF-C box (removes the old conf>=24 /
+                        * trust>=50 penalty that rejected sparse-PDAF IMX461 face/eye readings). */
 
     int biased_dir = afc_phase_bias_active(s, now_us) && sign != 0 && sign == s->pdaf_bias_sign;
     int cdaf_rescue = afc_phase_cdaf_verify_active(s, now_us);
