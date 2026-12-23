@@ -5,7 +5,7 @@
 extern "C" {
 #endif
 /* 固定4.2.0自有后端只读通道；没有HTTP、任意路径或写文件入口。 */
-enum X2dFaceEndpoint { X2D_FACE_BACKEND=0, X2D_FACE_EYE=1 };
+enum X2dFaceEndpoint { X2D_FACE_BACKEND=0, X2D_FACE_EYE=1, X2D_FACE_SUBJECT_BOXES=2 };
 typedef struct {uint64_t id,deadline_ms;int endpoint;} X2dFaceRequest;
 typedef struct {uint64_t id;int endpoint,status,error;size_t length;char body[4096];} X2dFaceReply;
 typedef struct X2dFaceIo X2dFaceIo;

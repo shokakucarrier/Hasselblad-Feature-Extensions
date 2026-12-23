@@ -22,7 +22,15 @@ class ScreenAttachment final {
  static bool afc_apply(void*,const ScreenWrite&);static bool afc_choose(void*,int);bool refresh_afc(Row&,double,double,double,double);bool afc_selected()const;
  AfcControlApi afcTrackApi_{};ScreenControl afcTrackModel_;ScreenControlView*afcTrackView_=nullptr;
  UiText afcTrackTitle_;UiText afcTrackLabels_[2];
- static bool afc_track_apply(void*,const ScreenWrite&);static bool afc_track_choose(void*,int);int afc_sub_count()const{return 1+(afcApi_.read?1:0)+(afcTrackApi_.read?1:0);}
+ static bool afc_track_apply(void*,const ScreenWrite&);static bool afc_track_choose(void*,int);
+ AfcControlApi petApi_{};ScreenControl petModel_;ScreenControlView*petView_=nullptr;
+ UiText petTitle_;UiText petLabels_[2];
+ static bool pet_apply(void*,const ScreenWrite&);static bool pet_choose(void*,int);
+ AfcControlApi vehicleApi_{};ScreenControl vehicleModel_;ScreenControlView*vehicleView_=nullptr;
+ UiText vehicleTitle_;UiText vehicleLabels_[2];
+ static bool vehicle_apply(void*,const ScreenWrite&);static bool vehicle_choose(void*,int);
+ int afc_sub_count()const{return 1+(afcApi_.read?1:0)+(afcTrackApi_.read?1:0)+(petApi_.read?1:0)+(vehicleApi_.read?1:0);}
+ bool afc_any_extra()const{return afcApi_.read||afcTrackApi_.read||petApi_.read||vehicleApi_.read;}
  struct Watch {ScreenAttachment*owner=nullptr;void*object=nullptr;SignalWatch*signals[7]{};Watch*hashNext=nullptr,*freeNext=nullptr;bool seen=false;};
  ViewApi api_;StockProfile stock_;AbiViewProfile*abi_;MenuProfile menu_;BindingProfile binding_;SignalProfile signals_;ScreenFactoryProfile factory_;ScreenControlStyle style_;
  ScreenKeyProfile keyProfile_{};KeyMapProfile keyMap_{};ScreenKeyLease keyLease_{{},{}};ScreenKeyReceiver*keyReceiver_=nullptr;void*keyItem_=nullptr;SignalWatch*keyDeath_=nullptr;
@@ -42,6 +50,8 @@ public:
  bool configure_liveview(LiveviewControlApi,const char16_t*,const char16_t*const*);
  bool configure_afc(AfcControlApi,const char16_t*,const char16_t*const*);
  bool configure_afc_tracking(AfcControlApi,const char16_t*,const char16_t*const*);
+ bool configure_pet_detect(AfcControlApi,const char16_t*,const char16_t*const*);
+ bool configure_vehicle_detect(AfcControlApi,const char16_t*,const char16_t*const*);
  void*drawer()const{return drawer_;}
  bool key(ScreenControlKey);void close();bool dispatching()const noexcept{return runningDepth_>0;}
  bool hooks_ready()const{return !closed_&&scene_&&sceneDeath_&&drawer_&&!error_;}

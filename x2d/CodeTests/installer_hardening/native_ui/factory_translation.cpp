@@ -64,4 +64,12 @@ UiText factory_afc_tracking_choice(unsigned language,unsigned index){
  if(index>=2){UiText r;r.invalidate();return r;}
  return UiText(choices[language<11?language:0][index]);
 }
+UiText factory_pet_detect_title(unsigned language){
+ static const char16_t*titles[]={u"Pet Detection",u"Detección de mascotas",u"Détection d'animaux",u"Tiererkennung",u"Rilevamento animali",u"Djurigenkänning",u"Распозн. животных",u"動物検出",u"宠物识别",u"寵物識別",u"반려동물 인식"};
+ return UiText(titles[language<11?language:0]);
+}
+UiText factory_vehicle_detect_title(unsigned language){
+ static const char16_t*titles[]={u"Vehicle Detection",u"Detección de vehículos",u"Détection de véhicules",u"Fahrzeugerkennung",u"Rilevamento veicoli",u"Fordonsigenkänning",u"Распозн. транспорта",u"乗り物検出",u"交通工具识别",u"交通工具識別",u"탈것 인식"};
+ return UiText(titles[language<11?language:0]);
+}
 }

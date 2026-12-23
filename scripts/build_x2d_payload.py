@@ -1218,6 +1218,156 @@ int main() {
          godox_dir / "test_godox_ttl.c", "-o", tdir / "test_godox_ttl"])
     print("  test_godox_ttl:", run([tdir / "test_godox_ttl"]).strip())
 
+    # 1i. Pet & Vehicle/Aircraft Subject Detection tracker, overlay, and UI controls tests
+    subj_dir = REPO / "x2d/CodeTests/subject_det"
+    subj_test_src = tdir / "test_subject_det.cpp"
+    subj_test_src.write_text(r'''
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include "x2d_subject_ipc.h"
+#include "subject_tracker_core.h"
+#include "subject_preferences.hpp"
+#include "screen_controls.hpp"
+#include "factory_translation.hpp"
+#include "face_view.hpp"
+using namespace x2dui;
+
+static int s_last_val = -1;
+static ScreenWriteKind s_last_kind = ScreenWriteKind::DisplayStock;
+static bool s_fake_apply(void*, const ScreenWrite& w) { s_last_kind = w.kind; s_last_val = w.value; return true; }
+
+int main() {
+    /* 1. COCO category mapping & mask filtering */
+    assert(x2d_coco_to_category(15) == X2D_SUBJ_CAT_PET);     /* cat */
+    assert(x2d_coco_to_category(16) == X2D_SUBJ_CAT_PET);     /* dog */
+    assert(x2d_coco_to_category(14) == X2D_SUBJ_CAT_PET);     /* bird */
+    assert(x2d_coco_to_category(4)  == X2D_SUBJ_CAT_VEHICLE); /* airplane */
+    assert(x2d_coco_to_category(2)  == X2D_SUBJ_CAT_VEHICLE); /* car */
+    assert(x2d_coco_to_category(3)  == X2D_SUBJ_CAT_VEHICLE); /* motorcycle */
+    assert(x2d_coco_to_category(0)  == X2D_SUBJ_CAT_NONE);    /* person */
+    assert(x2d_coco_enabled(16, X2D_SUBJ_MASK_PET) && !x2d_coco_enabled(2, X2D_SUBJ_MASK_PET));
+    assert(x2d_coco_enabled(4, X2D_SUBJ_MASK_VEHICLE) && !x2d_coco_enabled(15, X2D_SUBJ_MASK_VEHICLE));
+
+    /* 2. Multi-object IoU + EMA tracker + nearest-to-AF selection + lock priority */
+    X2dSubjMultiTracker trk;
+    x2d_subj_tracker_reset(&trk);
+    X2dSubjectDet dets[2]{};
+    dets[0] = {1000, 2000, 3000, 5000, 2000, 3080, 820, 16, X2D_SUBJ_CAT_PET};
+    dets[1] = {6000, 3000, 9000, 6000, 7500, 4500, 910, 4,  X2D_SUBJ_CAT_VEHICLE};
+    x2d_subj_tracker_update(&trk, dets, 2, X2D_SUBJ_MASK_PET | X2D_SUBJ_MASK_VEHICLE);
+    X2dSubjectBox prim{};
+    assert(x2d_subj_tracker_pick_primary(&trk, 2100, 3100, &prim) && prim.coco_cls == 16);
+    uint32_t dog_id = prim.track_id;
+    assert(x2d_subj_tracker_pick_primary(&trk, 7600, 4400, &prim) && prim.coco_cls == 4);
+    uint32_t plane_id = prim.track_id;
+    assert(dog_id != plane_id);
+
+    /* Lock plane -> overrides nearest-to-AF even when AF point is on dog */
+    x2d_subj_tracker_set_lock(&trk, plane_id);
+    assert(x2d_subj_tracker_pick_primary(&trk, 2100, 3100, &prim) && prim.track_id == plane_id && prim.is_locked);
+
+    /* Stable ID across motion + EMA smoothing */
+    dets[0].x1 = 1100; dets[0].x2 = 3100;
+    dets[1].x1 = 6200; dets[1].x2 = 9200;
+    x2d_subj_tracker_update(&trk, dets, 2, X2D_SUBJ_MASK_PET | X2D_SUBJ_MASK_VEHICLE);
+    assert(x2d_subj_tracker_pick_primary(&trk, 2100, 3100, &prim) && prim.track_id == plane_id);
+    assert(prim.x1 > 6000 && prim.x1 < 6200); /* EMA smoothed */
+
+    /* Grace frames hold missed detections transiently */
+    x2d_subj_tracker_update(&trk, dets, 0, X2D_SUBJ_MASK_PET | X2D_SUBJ_MASK_VEHICLE);
+    assert(x2d_subj_tracker_pick_primary(&trk, 5000, 5000, &prim) && prim.track_id == plane_id);
+
+    /* Disabling vehicle category drops plane & clears lock immediately */
+    x2d_subj_tracker_update(&trk, dets, 1, X2D_SUBJ_MASK_PET);
+    assert(trk.locked_id == 0u);
+    assert(x2d_subj_tracker_pick_primary(&trk, 5000, 5000, &prim) && prim.track_id == dog_id);
+
+    /* 3. Subject overlay rendering & complete shutdown when Face/Eye mode is ON (even with 0 faces!) */
+    X2dSubjectBoxesMsg msg{};
+    x2d_subj_tracker_export(&trk, 2000, 3000, 1, X2D_SUBJ_MASK_PET, 1000, 0, 62, 1, &msg);
+    assert(msg.magic == X2D_SUBJ_BOXES_MAGIC && msg.count == 1 && msg.boxes[0].is_primary == 1);
+    FaceSnapshot fs{};
+    fs.present = fs.canShowAF = true; fs.faceMode = false; fs.width = 800; fs.height = 600;
+    FaceFrame fr{}; fr.valid = true; fr.width = 800; fr.height = 600;
+    assert(subject_overlay_append(fs, msg, X2D_SUBJ_MASK_PET, fr));
+    assert(fr.count >= 4); /* status + box + tag + aim crosshair */
+    /* Completely disabled whenever faceMode is ON, even if count == 0! */
+    FaceFrame fr2{}; fr2.valid = true; fr2.width = 800; fr2.height = 600;
+    fs.faceMode = true; fs.count = 0;
+    assert(subject_overlay_append(fs, msg, X2D_SUBJ_MASK_PET, fr2) && fr2.count == 0);
+
+    /* 3b. 2-scale SAHI-lite crop remap, 2-frame low-conf confirmation, and dynamic telephoto zoom */
+    X2dSubjMultiTracker trk2;
+    x2d_subj_tracker_reset(&trk2);
+    /* Idle search alternates Full-Frame (even) and 44% ROI around AF point (odd) */
+    X2dSubjCropBox c0 = x2d_subj_plan_next_crop(&trk2, 5000, 5000, 0, 0);
+    X2dSubjCropBox c1 = x2d_subj_plan_next_crop(&trk2, 5000, 5000, 0, 1);
+    assert(!c0.is_zoomed && c1.is_zoomed && c1.x1 == 2800 && c1.x2 == 7200);
+    /* Tiny distant bird (4.4% full-frame width) detected inside 44% crop at conf 0.24 */
+    X2dSubjectDet bird_crop[1] = {{4500, 4500, 5500, 5500, 5000, 4860, 240, 14, X2D_SUBJ_CAT_PET}};
+    x2d_subj_remap_dets_from_crop(bird_crop, 1, &c1);
+    assert(bird_crop[0].x1 == 4780 && bird_crop[0].x2 == 5220); /* 4.4% full-frame width! */
+    /* Frame 1 (conf 0.24 < 0.34): unconfirmed so no flicker yet, but planner zooms tightly to verify! */
+    x2d_subj_tracker_update_roi(&trk2, bird_crop, 1, X2D_SUBJ_MASK_PET, &c1);
+    assert(!x2d_subj_tracker_pick_primary(&trk2, 5000, 5000, &prim));
+    X2dSubjCropBox c2 = x2d_subj_plan_next_crop(&trk2, 5000, 5000, 0, 2);
+    assert(c2.is_zoomed && (c2.x2 - c2.x1) == 3600);
+    /* Frame 2: second detection confirms tiny distant bird cleanly! */
+    x2d_subj_tracker_update_roi(&trk2, bird_crop, 1, X2D_SUBJ_MASK_PET, &c2);
+    assert(x2d_subj_tracker_pick_primary(&trk2, 5000, 5000, &prim) && prim.coco_cls == 14);
+    /* Zoomed crop does NOT expire an unrelated track outside the crop window */
+    X2dSubjectDet far_car[1] = {{100, 100, 1800, 1800, 950, 950, 750, 2, X2D_SUBJ_CAT_VEHICLE}};
+    x2d_subj_tracker_update_roi(&trk2, far_car, 1, X2D_SUBJ_MASK_PET | X2D_SUBJ_MASK_VEHICLE, &c0);
+    for (int k = 0; k < 6; ++k) {
+        x2d_subj_tracker_update_roi(&trk2, bird_crop, 1, X2D_SUBJ_MASK_PET | X2D_SUBJ_MASK_VEHICLE, &c2);
+    }
+    assert(x2d_subj_tracker_pick_primary(&trk2, 950, 950, &prim) && prim.coco_cls == 2);
+
+    /* 4. Preferences, 11-language titles, and ScreenControl PetDetect/VehicleDetect */
+    SubjectTogglePreferences petP(X2D_PET_DETECT, "X2DPET1 ");
+    SubjectTogglePreferences vehP(X2D_VEHICLE_DETECT, "X2DVEH1 ");
+    int v = -1;
+    assert(petP.parse("X2DPET1 1\n", 10, v) && v == 1);
+    assert(vehP.parse("X2DVEH1 0\n", 10, v) && v == 0);
+    assert(!petP.parse("X2DVEH1 1\n", 10, v));
+    for (unsigned lang = 0; lang < 11; ++lang) {
+        auto pt = factory_pet_detect_title(lang);
+        auto vt = factory_vehicle_detect_title(lang);
+        assert(pt.valid() && !pt.empty() && vt.valid() && !vt.empty());
+    }
+    const char16_t* yn[2] = {u"关闭", u"开启"};
+    ScreenControl petC(ScreenControlKind::PetDetect, {nullptr, s_fake_apply});
+    ScreenControlSnapshot sc{};
+    sc.enabled = true; sc.petDetectEnabled = 0; sc.petDetectConfirmed = true; sc.labels = yn; sc.count = 2;
+    assert(petC.update(sc) && petC.current() == 0);
+    assert(petC.choose(1, 100) && s_last_kind == ScreenWriteKind::PetDetect && s_last_val == 1);
+    sc.petDetectEnabled = 1;
+    assert(petC.update(sc)); petC.tick(150);
+    assert(!petC.busy() && petC.take_complete() && petC.current() == 1);
+
+    ScreenControl vehC(ScreenControlKind::VehicleDetect, {nullptr, s_fake_apply});
+    ScreenControlSnapshot vc{};
+    vc.enabled = true; vc.vehicleDetectEnabled = 1; vc.vehicleDetectConfirmed = true; vc.labels = yn; vc.count = 2;
+    assert(vehC.update(vc) && vehC.current() == 1);
+    assert(vehC.choose(0, 200) && s_last_kind == ScreenWriteKind::VehicleDetect && s_last_val == 0);
+    vc.vehicleDetectEnabled = 0;
+    assert(vehC.update(vc)); vehC.tick(250);
+    assert(!vehC.busy() && vehC.take_complete() && vehC.current() == 0);
+
+    printf("SUBJECT_DET_ALL_PASS\n");
+    return 0;
+}
+''')
+    run(["g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-misleading-indentation",
+         "-I", native_ui, "-I", subj_dir,
+         subj_test_src,
+         native_ui / "screen_controls.cpp", native_ui / "screen_policy.cpp",
+         native_ui / "factory_translation.cpp", native_ui / "face_view.cpp",
+         native_ui / "face_model.cpp", native_ui / "protocol_status.cpp",
+         "-o", tdir / "test_subject_det"])
+    print("  test_subject_det:", run([tdir / "test_subject_det"]).strip())
+
 def build_native_menu() -> Path:
     print("\n=== 2. Building libx2d_native_menu.so (Production) ===")
     HERE = REPO / "x2d/CodeTests/installer_hardening/native_ui"
@@ -1274,7 +1424,7 @@ def build_native_menu() -> Path:
         "pixel_gui_runtime.hpp","pixel_gui_runtime.cpp","pixel_io_pump.hpp","pixel_io_pump.cpp","pixel_host_state.hpp","pixel_host_state.cpp","pixel_controller.hpp","pixel_controller.cpp","protocol_status.hpp","protocol_status.cpp","protocol_text.hpp","pixel_file_io.h","pixel_file_io.c","factory_proxy.hpp","factory_proxy.cpp","pixel_viewport_core.hpp","pixel_viewport_core.cpp","pixel_viewport_view.hpp","pixel_viewport_view.cpp","binding_lease.hpp","binding_lease.cpp","playback_attachment.hpp","playback_attachment.cpp","album_adapter.hpp","album_adapter.cpp","pixel_runtime_service.hpp","pixel_runtime_service.cpp","stock_metrics.hpp","stock_metrics.cpp","multishot_settings.hpp","multishot_settings_view.hpp","drive_popup.hpp","drive_popup_view.hpp",
         "passive_output.h","passive_output.c","playback_sampler.hpp","playback_sampler.cpp","playback_diagnostics.hpp","playback_diagnostics.cpp","about_attachment.hpp","about_attachment.cpp","about_row.hpp","about_row.cpp","about_display.hpp","about_display.cpp","factory_formatter.hpp","factory_formatter.cpp",
         "drive_attachment.hpp","drive_attachment.cpp","drive_settings_session.hpp","drive_settings_session.cpp","drive_proxy_adapter.hpp","drive_proxy_adapter.cpp","drive_popup.cpp","drive_popup_view.cpp","multishot_settings.cpp","multishot_settings_view.cpp",
-        "liveview_preferences.hpp","afc_preferences.hpp","afc_tracking_preferences.hpp","screen_attachment.hpp","screen_attachment.cpp","screen_mode_attachment.hpp","screen_mode_attachment.cpp","screen_mode_session.hpp","screen_mode_session.cpp","screen_notice_view.hpp","screen_notice_view.cpp","screen_factory_profile.hpp","screen_factory_profile.cpp","screen_key_profile.hpp","screen_key_profile.cpp","screen_controls.hpp","screen_controls.cpp","screen_controls_view.hpp","screen_controls_view.cpp","screen_policy.hpp","screen_policy.cpp",
+        "liveview_preferences.hpp","afc_preferences.hpp","afc_tracking_preferences.hpp","subject_preferences.hpp","screen_attachment.hpp","screen_attachment.cpp","screen_mode_attachment.hpp","screen_mode_attachment.cpp","screen_mode_session.hpp","screen_mode_session.cpp","screen_notice_view.hpp","screen_notice_view.cpp","screen_factory_profile.hpp","screen_factory_profile.cpp","screen_key_profile.hpp","screen_key_profile.cpp","screen_controls.hpp","screen_controls.cpp","screen_controls_view.hpp","screen_controls_view.cpp","screen_policy.hpp","screen_policy.cpp",
         "factory_translation.hpp","factory_translation.cpp","native_startup_guard.h","native_startup_guard.c","native_feature_contract.h","ui_receipt.h","ui_receipt.c","ui_receipt_worker.c","loaded_module_identity.h","loaded_module_identity.c",
         "face_popup_attachment.hpp","face_popup_attachment.cpp","face_factory.hpp","face_factory.cpp","face_popup_view.hpp","face_popup_view.cpp","face_model.hpp","face_model.cpp",
         "dashboard_icons.hpp","focus_attachment.hpp","focus_attachment.cpp","focus_factory.hpp","focus_factory.cpp","focus_popup_view.hpp","focus_popup_view.cpp","focus_model.hpp","focus_model.cpp",
@@ -1282,6 +1432,7 @@ def build_native_menu() -> Path:
         "esflash_client.h","esflash_client.c","esflash_protocol.h","esflash_timing.hpp","selection_policies.hpp",
     ]:
         files[n] = (HERE / n).read_bytes()
+    files["x2d_subject_ipc.h"] = (REPO / "x2d/CodeTests/subject_det/x2d_subject_ipc.h").read_bytes()
 
     files["object_profile.hpp"], _ = generate(b)
     files["stock_profile.hpp"], _ = generate_stock(b, res_map)
@@ -1897,8 +2048,9 @@ def build_afc_settle_and_phase():
 
 
 def build_afc_track():
-    print("\n=== Building libx2d_afc_track.so (Nikon 3D-Tracking Backend) ===")
+    print("\n=== Building libx2d_afc_track.so (Nikon 3D-Tracking + Subject Det Backend) ===")
     AFC_DIR = REPO / "x2d/CodeTests/afc_observer"
+    SUBJ_DIR = REPO / "x2d/CodeTests/subject_det"
     libc = SYSROOT / "lib64/libc.so"
     libdl = SYSROOT / "lib64/libdl.so"
     libm = SYSROOT / "lib64/libm.so"
@@ -1909,7 +2061,7 @@ def build_afc_track():
         "-Wall", "-Wextra", "-Werror",
         "-Wl,--no-undefined", "-Wl,-z,noexecstack", "-Wl,--strip-all",
         "-Wl,-soname,libx2d_afc_track.so",
-        "-I", AFC_DIR,
+        "-I", AFC_DIR, "-I", SUBJ_DIR,
         AFC_DIR / "afc_track_backend.c", libc, libdl, libm,
         "-o", out_track,
     ])
@@ -1920,6 +2072,60 @@ def build_afc_track():
         require_init=True,
     )
     return out_track
+
+
+def build_subject_det():
+    print("\n=== Building libx2d_subject_det.so (YOLO11n FP16 Pet/Vehicle Detector) ===")
+    SUBJ_DIR = REPO / "x2d/CodeTests/subject_det"
+    libc = SYSROOT / "lib64/libc.so"
+    libdl = SYSROOT / "lib64/libdl.so"
+    libm = SYSROOT / "lib64/libm.so"
+
+    ncnn_candidates = [
+        REPO / ".tools/ncnn-android/arm64-v8a",
+        Path(os.environ.get("X2D_NCNN_ARM64", "/nonexistent")),
+    ]
+    ncnn_root = next((p for p in ncnn_candidates if (p / "lib/libncnn.a").is_file()), None)
+    if ncnn_root is None:
+        raise RuntimeError(
+            "未找到 NCNN arm64-v8a 静态库 (.tools/ncnn-android/arm64-v8a/lib/libncnn.a)。"
+            "请下载 Tencent/ncnn Android Release 并解压至 .tools/ncnn-android/ 或设置 X2D_NCNN_ARM64。"
+        )
+    model_dir = REPO / ".tools/models"
+    param_src = model_dir / "yolo11n.ncnn.param"
+    bin_src = model_dir / "yolo11n.ncnn.bin"
+    if not param_src.is_file() or not bin_src.is_file():
+        raise RuntimeError(
+            f"未找到 YOLO11n NCNN 模型文件: {param_src} / {bin_src}"
+        )
+
+    out_so = DEPLOY / "libx2d_subject_det.so"
+    run([
+        CXX, "-O3", "-std=c++17", "-fPIC", "-shared",
+        "-march=armv8.2-a+fp16", "-fvisibility=hidden", "-fno-rtti", "-fno-exceptions",
+        "-Wall", "-Wextra", "-Werror",
+        "-Wl,--gc-sections", "-Wl,-z,noexecstack", "-Wl,--strip-all",
+        "-Wl,-soname,libx2d_subject_det.so",
+        f"-Wl,--version-script={SUBJ_DIR / 'x2d_subject_det.map'}",
+        "-I", ncnn_root / "include/ncnn", "-I", SUBJ_DIR,
+        SUBJ_DIR / "x2d_subject_det.cpp",
+        ncnn_root / "lib/libncnn.a",
+        "-static-openmp", "-fopenmp", "-static-libstdc++",
+        "-lm", "-ldl",
+        "-o", out_so,
+    ])
+    verify_elf(
+        out_so, [libc, libdl, libm],
+        expected_soname="libx2d_subject_det.so",
+        expected_exports={"x2d_subdet_version", "x2d_subdet_create", "x2d_subdet_destroy", "x2d_subdet_detect_nv12"},
+    )
+    out_param = DEPLOY / "yolo11n.ncnn.param"
+    out_bin = DEPLOY / "yolo11n.ncnn.bin"
+    shutil.copyfile(param_src, out_param)
+    shutil.copyfile(bin_src, out_bin)
+    print(f"  [MODEL OK] {out_param.name:28s} size={out_param.stat().st_size:8d} sha256={sha_file(out_param)[:16]}...")
+    print(f"  [MODEL OK] {out_bin.name:28s} size={out_bin.stat().st_size:8d} sha256={sha_file(out_bin)[:16]}...")
+    return out_so, out_param, out_bin
 
 
 def build_godox_ttl():
@@ -2277,6 +2483,7 @@ def main():
     af_probe = build_af_probe(af_base0)
     afc_settle, afc_phase = build_afc_settle_and_phase()
     afc_track = build_afc_track()
+    subj_det, subj_param, subj_bin = build_subject_det()
     godox_ttl = build_godox_ttl()
     inp_pixel, inp_disk400, merge16, render16 = build_pixel_tools()
     flow = update_runtime_tables_and_build_flow(native_menu, inp_pixel, merge16, render16)
@@ -2289,6 +2496,9 @@ def main():
         {"local": afc_settle.name,  "remote": "/system/lib64/libx2d_afc_settle.so",  "mode": "644", "source": "built_rev16"},
         {"local": afc_phase.name,   "remote": "/system/lib64/libx2d_afc_phase.so",   "mode": "644", "source": "built_rev16"},
         {"local": afc_track.name,   "remote": "/system/lib64/libx2d_afc_track.so",   "mode": "644", "source": "built_rev16"},
+        {"local": subj_det.name,    "remote": "/system/lib64/libx2d_subject_det.so", "mode": "644", "source": "built_rev18"},
+        {"local": subj_param.name,  "remote": "/system/etc/x2d-models/yolo11n.ncnn.param", "mode": "644", "source": "built_rev18"},
+        {"local": subj_bin.name,    "remote": "/system/etc/x2d-models/yolo11n.ncnn.bin",   "mode": "644", "source": "built_rev18"},
         {"local": godox_ttl.name,   "remote": "/system/lib64/libx2d_godox_ttl.so",   "mode": "644", "source": "built_rev16"},
         {"local": inp_pixel.name,   "remote": "/system/bin/x2d-pixel-overclock/inputs", "mode": "755", "source": "built_rev16"},
         {"local": inp_disk400.name, "remote": "/system/bin/x2d-native-disk400/inputs",  "mode": "755", "source": "built_rev16"},

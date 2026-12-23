@@ -9,7 +9,7 @@ bool equal(const UiText&a,const char16_t*b){size_t n=0;while(b[n])n++;return a.v
 ScreenAttachment::Row::Row(ScreenAttachment*s,ScreenControlKind k):owner(s),kind(k),model(k,{this,apply}){}
 bool ScreenAttachment::Row::apply(void*p,const ScreenWrite&w){auto&r=*static_cast<Row*>(p);return r.owner->dispatch(r,w);}
 bool ScreenAttachment::Row::choose(void*p,int n){auto&r=*static_cast<Row*>(p);return r.owner->choose(r,n);}
-ScreenAttachment::ScreenAttachment(ViewApi a,StockProfile s,AbiViewProfile*abi,MenuProfile m,BindingProfile b,SignalProfile g,ScreenFactoryProfile f,ScreenControlStyle style):rows_{{this,ScreenControlKind::Display},{this,ScreenControlKind::Timeout},{this,ScreenControlKind::AdaptiveFps},{this,ScreenControlKind::AfResultSound}},liveviewModel_(ScreenControlKind::LiveviewTimeout,{this,liveview_apply}),afcModel_(ScreenControlKind::AfcResponse,{this,afc_apply}),afcTrackModel_(ScreenControlKind::AfcTracking,{this,afc_track_apply}),api_(a),stock_(s),abi_(abi),menu_(m),binding_(b),signals_(g),factory_(f),style_(style){}
+ScreenAttachment::ScreenAttachment(ViewApi a,StockProfile s,AbiViewProfile*abi,MenuProfile m,BindingProfile b,SignalProfile g,ScreenFactoryProfile f,ScreenControlStyle style):rows_{{this,ScreenControlKind::Display},{this,ScreenControlKind::Timeout},{this,ScreenControlKind::AdaptiveFps},{this,ScreenControlKind::AfResultSound}},liveviewModel_(ScreenControlKind::LiveviewTimeout,{this,liveview_apply}),afcModel_(ScreenControlKind::AfcResponse,{this,afc_apply}),afcTrackModel_(ScreenControlKind::AfcTracking,{this,afc_track_apply}),petModel_(ScreenControlKind::PetDetect,{this,pet_apply}),vehicleModel_(ScreenControlKind::VehicleDetect,{this,vehicle_apply}),api_(a),stock_(s),abi_(abi),menu_(m),binding_(b),signals_(g),factory_(f),style_(style){}
 bool ScreenAttachment::configure_keys(ScreenKeyProfile p,KeyMapProfile map){if(closed_||runningDepth_||keyReceiver_||!p.window||!p.active||!p.parent_item||!map.instance||!map.meta||!map.cast||!map.is_fn||!map.unblockable)return false;keyProfile_=p;keyMap_=map;return keyLease_.configure(p,signals_);}
 bool ScreenAttachment::configure_liveview(LiveviewControlApi a,const char16_t*title,const char16_t*const*labels){
  if(closed_||runningDepth_||!a.read||!a.write||!title||!labels)return false;
@@ -47,15 +47,33 @@ bool ScreenAttachment::configure_afc_tracking(AfcControlApi a,const char16_t*tit
  for(unsigned i=0;i<2;i++){if(!labels[i])return false;values[i]=UiText(labels[i]);if(!values[i].valid()||values[i].empty()||values[i].size()>127)return false;}
  afcTrackTitle_=static_cast<UiText&&>(t);for(unsigned i=0;i<2;i++)afcTrackLabels_[i]=static_cast<UiText&&>(values[i]);afcTrackApi_=a;dirty_=true;return true;
 }
+bool ScreenAttachment::configure_pet_detect(AfcControlApi a,const char16_t*title,const char16_t*const*labels){
+ if(closed_||runningDepth_||!a.read||!a.write||!title||!labels)return false;
+ UiText t(title),values[2];if(!t.valid()||t.empty()||t.size()>127)return false;
+ for(unsigned i=0;i<2;i++){if(!labels[i])return false;values[i]=UiText(labels[i]);if(!values[i].valid()||values[i].empty()||values[i].size()>127)return false;}
+ petTitle_=static_cast<UiText&&>(t);for(unsigned i=0;i<2;i++)petLabels_[i]=static_cast<UiText&&>(values[i]);petApi_=a;dirty_=true;return true;
+}
+bool ScreenAttachment::configure_vehicle_detect(AfcControlApi a,const char16_t*title,const char16_t*const*labels){
+ if(closed_||runningDepth_||!a.read||!a.write||!title||!labels)return false;
+ UiText t(title),values[2];if(!t.valid()||t.empty()||t.size()>127)return false;
+ for(unsigned i=0;i<2;i++){if(!labels[i])return false;values[i]=UiText(labels[i]);if(!values[i].valid()||values[i].empty()||values[i].size()>127)return false;}
+ vehicleTitle_=static_cast<UiText&&>(t);for(unsigned i=0;i<2;i++)vehicleLabels_[i]=static_cast<UiText&&>(values[i]);vehicleApi_=a;dirty_=true;return true;
+}
 bool ScreenAttachment::afc_apply(void*p,const ScreenWrite&w){auto*s=static_cast<ScreenAttachment*>(p);return !s->closed_&&s->active_&&s->afcApi_.write&&w.kind==ScreenWriteKind::AfcResponse&&s->afcApi_.write(s->afcApi_.context,w.value,s->now_);}
 bool ScreenAttachment::afc_choose(void*p,int index){auto*s=static_cast<ScreenAttachment*>(p);if(s->closed_||!s->active_)return false;++s->runningDepth_;bool ok=s->refresh(s->rows_[3])&&s->afcModel_.choose(index,s->now_);if(s->runningDepth_)--s->runningDepth_;if(!s->runningDepth_&&s->closePending_)s->shutdown();return ok;}
 bool ScreenAttachment::afc_track_apply(void*p,const ScreenWrite&w){auto*s=static_cast<ScreenAttachment*>(p);return !s->closed_&&s->active_&&s->afcTrackApi_.write&&w.kind==ScreenWriteKind::AfcTracking&&s->afcTrackApi_.write(s->afcTrackApi_.context,w.value,s->now_);}
 bool ScreenAttachment::afc_track_choose(void*p,int index){auto*s=static_cast<ScreenAttachment*>(p);if(s->closed_||!s->active_)return false;++s->runningDepth_;bool ok=s->refresh(s->rows_[3])&&s->afcTrackModel_.choose(index,s->now_);if(s->runningDepth_)--s->runningDepth_;if(!s->runningDepth_&&s->closePending_)s->shutdown();return ok;}
+bool ScreenAttachment::pet_apply(void*p,const ScreenWrite&w){auto*s=static_cast<ScreenAttachment*>(p);return !s->closed_&&s->active_&&s->petApi_.write&&w.kind==ScreenWriteKind::PetDetect&&s->petApi_.write(s->petApi_.context,w.value,s->now_);}
+bool ScreenAttachment::pet_choose(void*p,int index){auto*s=static_cast<ScreenAttachment*>(p);if(s->closed_||!s->active_)return false;++s->runningDepth_;bool ok=s->refresh(s->rows_[3])&&s->petModel_.choose(index,s->now_);if(s->runningDepth_)--s->runningDepth_;if(!s->runningDepth_&&s->closePending_)s->shutdown();return ok;}
+bool ScreenAttachment::vehicle_apply(void*p,const ScreenWrite&w){auto*s=static_cast<ScreenAttachment*>(p);return !s->closed_&&s->active_&&s->vehicleApi_.write&&w.kind==ScreenWriteKind::VehicleDetect&&s->vehicleApi_.write(s->vehicleApi_.context,w.value,s->now_);}
+bool ScreenAttachment::vehicle_choose(void*p,int index){auto*s=static_cast<ScreenAttachment*>(p);if(s->closed_||!s->active_)return false;++s->runningDepth_;bool ok=s->refresh(s->rows_[3])&&s->vehicleModel_.choose(index,s->now_);if(s->runningDepth_)--s->runningDepth_;if(!s->runningDepth_&&s->closePending_)s->shutdown();return ok;}
 bool ScreenAttachment::afc_selected()const{auto&r=rows_[3];if(!r.original||!r.visible.alive())return false;void*list=stock_get_object(stock_,r.original,"list");double index=-1,current=-2;return list&&read_number(r.original,"itemIndex",index)&&read_number(list,"currentIndex",current)&&index>=0&&index==current;}
 bool ScreenAttachment::refresh_afc(Row&r,double x,double y,double w,double){
  void*host=stock_get_object(stock_,r.original,"parent");if(!host)return false;
  if(afcApi_.read&&!afcView_){afcView_=ScreenControlView::create(api_,stock_,abi_,&afcModel_,r.original,host,scene_,afc_choose,this);if(!afcView_)return false;api_.name(api_.context,afcView_->item(),"X2dNativeAfcResponse");}
  if(afcTrackApi_.read&&!afcTrackView_){afcTrackView_=ScreenControlView::create(api_,stock_,abi_,&afcTrackModel_,r.original,host,scene_,afc_track_choose,this);if(!afcTrackView_)return false;api_.name(api_.context,afcTrackView_->item(),"X2dNativeAfcTracking");}
+ if(petApi_.read&&!petView_){petView_=ScreenControlView::create(api_,stock_,abi_,&petModel_,r.original,host,scene_,pet_choose,this);if(!petView_)return false;api_.name(api_.context,petView_->item(),"X2dNativePetDetect");}
+ if(vehicleApi_.read&&!vehicleView_){vehicleView_=ScreenControlView::create(api_,stock_,abi_,&vehicleModel_,r.original,host,scene_,vehicle_choose,this);if(!vehicleView_)return false;api_.name(api_.context,vehicleView_->item(),"X2dNativeVehicleDetect");}
  if(afcApi_.read){
   int mode=1;bool confirmed=false;ScreenControlSnapshot snapshot;snapshot.enabled=afcApi_.read(afcApi_.context,mode,confirmed);snapshot.afcMode=mode;snapshot.afcConfirmed=confirmed;
   const char16_t*labels[3];for(unsigned i=0;i<3;i++)labels[i]=afcLabels_[i].data();snapshot.labels=labels;snapshot.count=3;
@@ -65,6 +83,16 @@ bool ScreenAttachment::refresh_afc(Row&r,double x,double y,double w,double){
   int enabled=0;bool confirmed=false;ScreenControlSnapshot snapshot;snapshot.enabled=afcTrackApi_.read(afcTrackApi_.context,enabled,confirmed);snapshot.afcTrackEnabled=enabled;snapshot.afcTrackConfirmed=confirmed;
   const char16_t*labels[2];for(unsigned i=0;i<2;i++)labels[i]=afcTrackLabels_[i].data();snapshot.labels=labels;snapshot.count=2;
   if(!afcTrackModel_.update(snapshot))return false;afcTrackModel_.tick(now_);
+ }
+ if(petApi_.read){
+  int enabled=0;bool confirmed=false;ScreenControlSnapshot snapshot;snapshot.enabled=petApi_.read(petApi_.context,enabled,confirmed);snapshot.petDetectEnabled=enabled;snapshot.petDetectConfirmed=confirmed;
+  const char16_t*labels[2];for(unsigned i=0;i<2;i++)labels[i]=petLabels_[i].data();snapshot.labels=labels;snapshot.count=2;
+  if(!petModel_.update(snapshot))return false;petModel_.tick(now_);
+ }
+ if(vehicleApi_.read){
+  int enabled=0;bool confirmed=false;ScreenControlSnapshot snapshot;snapshot.enabled=vehicleApi_.read(vehicleApi_.context,enabled,confirmed);snapshot.vehicleDetectEnabled=enabled;snapshot.vehicleDetectConfirmed=confirmed;
+  const char16_t*labels[2];for(unsigned i=0;i<2;i++)labels[i]=vehicleLabels_[i].data();snapshot.labels=labels;snapshot.count=2;
+  if(!vehicleModel_.update(snapshot))return false;vehicleModel_.tick(now_);
  }
  const int subCount=afc_sub_count();
  if(!r.height.alive()&&!r.height.acquire(stock_,binding_,signals_,r.original,u"height"))return false;
@@ -83,6 +111,16 @@ bool ScreenAttachment::refresh_afc(Row&r,double x,double y,double w,double){
  if(afcTrackApi_.read&&afcTrackView_){
   style.title=afcTrackTitle_.data();style.highlighted=selected&&afcSubIndex_==slot;afcTrackView_->advance(now_);
   if(!afcTrackView_->update(style,w,height_,y+style.rowHeight*slot,touch_,width_))return false;api_.rect(api_.context,afcTrackView_->item(),x,y+style.rowHeight*slot,w,style.rowHeight);
+  ++slot;
+ }
+ if(petApi_.read&&petView_){
+  style.title=petTitle_.data();style.highlighted=selected&&afcSubIndex_==slot;petView_->advance(now_);
+  if(!petView_->update(style,w,height_,y+style.rowHeight*slot,touch_,width_))return false;api_.rect(api_.context,petView_->item(),x,y+style.rowHeight*slot,w,style.rowHeight);
+  ++slot;
+ }
+ if(vehicleApi_.read&&vehicleView_){
+  style.title=vehicleTitle_.data();style.highlighted=selected&&afcSubIndex_==slot;vehicleView_->advance(now_);
+  if(!vehicleView_->update(style,w,height_,y+style.rowHeight*slot,touch_,width_))return false;api_.rect(api_.context,vehicleView_->item(),x,y+style.rowHeight*slot,w,style.rowHeight);
  }
  return true;
 }
@@ -91,8 +129,10 @@ bool ScreenAttachment::physical(void*p,const KeyInput&k,bool released){auto*s=st
  if(s->liveviewView_&&s->liveviewView_->popup_open())popup=true;
  if(s->afcView_&&s->afcView_->popup_open())popup=true;
  if(s->afcTrackView_&&s->afcTrackView_->popup_open())popup=true;
+ if(s->petView_&&s->petView_->popup_open())popup=true;
+ if(s->vehicleView_&&s->vehicleView_->popup_open())popup=true;
  if(!popup){int direction=(matches(17)||matches(20)||matches(27)||matches(36)||matches(47))?-1:(matches(16)||matches(21)||matches(26)||matches(37)||matches(48))?1:0;
-  if(direction){s->lastDirection_=direction;if(s->liveviewView_&&s->timeout_selected()){if((direction>0&&!s->liveviewLower_)||(direction<0&&s->liveviewLower_)){s->liveviewLower_=direction>0;return true;}}if((s->afcView_||s->afcTrackView_)&&s->afc_selected()){const int next=s->afcSubIndex_+direction;if(next>=0&&next<s->afc_sub_count()){s->afcSubIndex_=next;return true;}}return false;}
+  if(direction){s->lastDirection_=direction;if(s->liveviewView_&&s->timeout_selected()){if((direction>0&&!s->liveviewLower_)||(direction<0&&s->liveviewLower_)){s->liveviewLower_=direction>0;return true;}}if((s->afcView_||s->afcTrackView_||s->petView_||s->vehicleView_)&&s->afc_selected()){const int next=s->afcSubIndex_+direction;if(next>=0&&next<s->afc_sub_count()){s->afcSubIndex_=next;return true;}}return false;}
   return matches(8)||matches(10)||matches(32)||matches(44)?s->key(ScreenControlKey::Open):false;
  }
  if(matches(5)||matches(6)||matches(31))return s->key(ScreenControlKey::Abort);
@@ -127,7 +167,7 @@ bool ScreenAttachment::watch(void*o){
  for(unsigned i=0;i<7;i++){w.signals[i]=signal_watch(signals_,o,scene_,names[i],i?changed:destroyed,&w,release);if(w.signals[i])++connections_;}
  return w.signals[0]&&w.signals[1];
 }
-void ScreenAttachment::detach(Row&r){if(r.kind==ScreenControlKind::Timeout){liveviewModel_.close();if(liveviewView_){liveviewView_->close();liveviewView_=nullptr;}liveviewSelected_=liveviewLower_=false;}if(r.kind==ScreenControlKind::AfResultSound){afcModel_.close();if(afcView_){afcView_->close();afcView_=nullptr;}afcTrackModel_.close();if(afcTrackView_){afcTrackView_->close();afcTrackView_=nullptr;}afcSelected_=false;afcSubIndex_=0;}r.model.close();if(r.view){r.view->close();r.view=nullptr;}bool ea=r.enabled.alive(),va=r.visible.alive(),ha=r.height.alive();bool c=r.height.close(),a=r.enabled.close(),b=r.visible.close();if((ea&&!a)||(va&&!b)||(ha&&!c)){error_=12;r.blockedOriginal=r.original;}r.loader=r.original=nullptr;}
+void ScreenAttachment::detach(Row&r){if(r.kind==ScreenControlKind::Timeout){liveviewModel_.close();if(liveviewView_){liveviewView_->close();liveviewView_=nullptr;}liveviewSelected_=liveviewLower_=false;}if(r.kind==ScreenControlKind::AfResultSound){afcModel_.close();if(afcView_){afcView_->close();afcView_=nullptr;}afcTrackModel_.close();if(afcTrackView_){afcTrackView_->close();afcTrackView_=nullptr;}petModel_.close();if(petView_){petView_->close();petView_=nullptr;}vehicleModel_.close();if(vehicleView_){vehicleView_->close();vehicleView_=nullptr;}afcSelected_=false;afcSubIndex_=0;}r.model.close();if(r.view){r.view->close();r.view=nullptr;}bool ea=r.enabled.alive(),va=r.visible.alive(),ha=r.height.alive();bool c=r.height.close(),a=r.enabled.close(),b=r.visible.close();if((ea&&!a)||(va&&!b)||(ha&&!c)){error_=12;r.blockedOriginal=r.original;}r.loader=r.original=nullptr;}
 void ScreenAttachment::detach_rows(){for(auto&r:rows_)detach(r);}
 bool ScreenAttachment::attach(Row&r,void*loader,void*original){if(original==r.blockedOriginal)return false;if(r.view&&r.original==original&&r.loader==loader&&r.visible.alive()&&r.enabled.alive())return true;detach(r);
  // HblLoader's item is visually owned by its centered inner Loader. Using
@@ -148,7 +188,7 @@ bool ScreenAttachment::scan(void*root){
   if(!watch(e.p)){ok=false;break;}
   bool inFocus=e.inFocusMenu;
   if(named_prefix(e.p,u"SettingsGeneric_root")){UiText mn;inFocus=read_text(e.p,"menuName",mn)&&equal(mn,u"focusMenu");}
-  if(named(e.p,u"specialItem")){void*item=stock_get_object(stock_,e.p,"item");void*model=item?stock_get_object(stock_,item,"model"):nullptr;UiText name;if(model&&read_text(model,"itemName",name)){for(unsigned i=0;i<4;i++){if(i==3&&(!inFocus||(!afcApi_.read&&!afcTrackApi_.read)))continue;if(equal(name,field(rows_[i].kind))){if(foundItem[i])ok=false;foundLoader[i]=e.p;foundItem[i]=item;}}}}
+  if(named(e.p,u"specialItem")){void*item=stock_get_object(stock_,e.p,"item");void*model=item?stock_get_object(stock_,item,"model"):nullptr;UiText name;if(model&&read_text(model,"itemName",name)){for(unsigned i=0;i<4;i++){if(i==3&&(!inFocus||!afc_any_extra()))continue;if(equal(name,field(rows_[i].kind))){if(foundItem[i])ok=false;foundLoader[i]=e.p;foundItem[i]=item;}}}}
   auto a=menu_.children(e.p);bool valid=a.size>=0&&a.size<=MaxNodes-count&&(a.data||!a.size);if(valid){auto**items=static_cast<void**>(a.data);for(std::ptrdiff_t i=0;i<a.size;i++)pending[count++]={items[i],e.depth+1,inFocus};}release_array(menu_,a,8);if(!valid)ok=false;
  }
  if(!ok){clear_watches();drawer_=nullptr;attempts_=0;nextSearch_=0;detach_rows();return false;}
@@ -174,7 +214,7 @@ bool ScreenAttachment::refresh(Row&r){if(!r.view)return true;if(!r.view->item()|
   h=wanted;style.descriptionHeight=wanted-style.rowHeight;ok=r.view->update(style,w,height_,y,touch_,width_);
  }
  if(ok&&r.kind==ScreenControlKind::Timeout&&liveviewApi_.read){if(!refresh_liveview(r,x,y,w,h)){detach(r);return false;}return true;}
- if(ok&&r.kind==ScreenControlKind::AfResultSound&&(afcApi_.read||afcTrackApi_.read)){if(!refresh_afc(r,x,y,w,h)){detach(r);return false;}return true;}
+ if(ok&&r.kind==ScreenControlKind::AfResultSound&&afc_any_extra()){if(!refresh_afc(r,x,y,w,h)){detach(r);return false;}return true;}
  if(ok){api_.rect(api_.context,r.view->item(),x,y,w,h);return true;}
  detach(r);return false;
 }
@@ -188,7 +228,26 @@ int ScreenAttachment::tick(void*root,uint64_t now,double w,double h,bool touch){
  if(!error_&&!update_keys())error_=8;
  if(runningDepth_)--runningDepth_;if(!runningDepth_&&closePending_)shutdown();return error_;
 }
-bool ScreenAttachment::key(ScreenControlKey k){if(closed_||runningDepth_||!active_)return false;++runningDepth_;bool handled=false;const int trackSlot=afcApi_.read?2:1;if(liveviewView_&&liveviewView_->popup_open())handled=liveviewView_->key(k);else if(afcView_&&afcView_->popup_open())handled=afcView_->key(k);else if(afcTrackView_&&afcTrackView_->popup_open())handled=afcTrackView_->key(k);else if(k==ScreenControlKey::Open&&liveviewView_&&timeout_selected()&&!liveviewLower_)handled=liveviewView_->key(k);else if(k==ScreenControlKey::Open&&afcView_&&afc_selected()&&afcSubIndex_==1)handled=afcView_->key(k);else if(k==ScreenControlKey::Open&&afcTrackView_&&afc_selected()&&afcSubIndex_==trackSlot)handled=afcTrackView_->key(k);else{bool popup=false;for(auto&r:rows_)if(r.view&&r.view->popup_open()){handled=r.view->key(k);popup=true;break;}if(!popup&&k==ScreenControlKey::Open){for(auto&r:rows_){if(!r.view||!r.visible.alive())continue;void*list=stock_get_object(stock_,r.original,"list");double index=-1,current=-2;if(list&&read_number(r.original,"itemIndex",index)&&read_number(list,"currentIndex",current)&&index>=0&&index==current&&refresh(r)){handled=r.view->key(k);break;}}}}if(runningDepth_)--runningDepth_;if(!runningDepth_&&closePending_)shutdown();return handled;}
+bool ScreenAttachment::key(ScreenControlKey k){if(closed_||runningDepth_||!active_)return false;++runningDepth_;bool handled=false;
+ ScreenControlView*subViews[4]{};int subSlots[4]{};int nSubs=0;int nextSlot=1;
+ if(afcApi_.read&&afcView_){subViews[nSubs]=afcView_;subSlots[nSubs++]=nextSlot++;}
+ if(afcTrackApi_.read&&afcTrackView_){subViews[nSubs]=afcTrackView_;subSlots[nSubs++]=nextSlot++;}
+ if(petApi_.read&&petView_){subViews[nSubs]=petView_;subSlots[nSubs++]=nextSlot++;}
+ if(vehicleApi_.read&&vehicleView_){subViews[nSubs]=vehicleView_;subSlots[nSubs++]=nextSlot++;}
+ if(liveviewView_&&liveviewView_->popup_open())handled=liveviewView_->key(k);
+ else{
+  bool subPopup=false;
+  for(int i=0;i<nSubs;i++)if(subViews[i]->popup_open()){handled=subViews[i]->key(k);subPopup=true;break;}
+  if(!subPopup){
+   if(k==ScreenControlKey::Open&&liveviewView_&&timeout_selected()&&!liveviewLower_)handled=liveviewView_->key(k);
+   else{
+    bool subOpened=false;
+    if(k==ScreenControlKey::Open&&afc_selected()){for(int i=0;i<nSubs;i++)if(afcSubIndex_==subSlots[i]){handled=subViews[i]->key(k);subOpened=true;break;}}
+    if(!subOpened){bool popup=false;for(auto&r:rows_)if(r.view&&r.view->popup_open()){handled=r.view->key(k);popup=true;break;}if(!popup&&k==ScreenControlKey::Open){for(auto&r:rows_){if(!r.view||!r.visible.alive())continue;void*list=stock_get_object(stock_,r.original,"list");double index=-1,current=-2;if(list&&read_number(r.original,"itemIndex",index)&&read_number(list,"currentIndex",current)&&index>=0&&index==current&&refresh(r)){handled=r.view->key(k);break;}}}}
+   }
+  }
+ }
+ if(runningDepth_)--runningDepth_;if(!runningDepth_&&closePending_)shutdown();return handled;}
 void ScreenAttachment::shutdown(){closePending_=false;clear_keys();detach_rows();clear_watches();signal_unwatch(sceneDeath_);sceneDeath_=nullptr;scene_=drawer_=nullptr;active_=false;}
 void ScreenAttachment::close(){if(closed_)return;closed_=true;closePending_=true;if(!runningDepth_)shutdown();}
 unsigned ScreenAttachment::attached()const noexcept{unsigned n=0;for(auto&r:rows_)if(r.view&&r.view->item())++n;return n;}

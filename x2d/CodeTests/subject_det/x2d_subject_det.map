@@ -1,0 +1,9 @@
+{
+  global:
+    x2d_subdet_version;
+    x2d_subdet_create;
+    x2d_subdet_destroy;
+    x2d_subdet_detect_nv12;
+  local:
+    *;
+};

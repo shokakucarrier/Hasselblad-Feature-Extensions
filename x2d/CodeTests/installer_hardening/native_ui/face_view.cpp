@@ -24,5 +24,54 @@ bool face_frame(const FacePointModel&m,const EyeModel&main,const EyeModel&fallba
  }
  if(!eyes(out,main)||!eyes(out,fallback))return false;out.valid=true;return true;
 }
+static const char16_t*subject_coco_label(uint8_t coco_cls,uint8_t category){
+ switch(coco_cls){
+  case 1:return u"自行车";case 2:return u"汽车";case 3:return u"摩托";case 4:return u"飞机";
+  case 5:return u"公交";case 6:return u"火车";case 7:return u"卡车";case 8:return u"船";
+  case 14:return u"鸟";case 15:return u"猫";case 16:return u"狗";case 17:return u"马";
+  case 18:return u"羊";case 19:return u"牛";case 20:return u"象";case 21:return u"熊";
+  case 22:return u"斑马";case 23:return u"长颈鹿";
+  default:return category==X2D_SUBJ_CAT_PET?u"动物":u"交通";
+ }
+}
+bool subject_overlay_append(const FaceSnapshot&s,const X2dSubjectBoxesMsg&msg,uint32_t enabledMask,FaceFrame&out)noexcept{
+ if(!out.valid||!s.present||!s.canShowAF||s.paused||enabledMask==0u)return true;
+ if(s.faceMode)return true; /* Completely disable object overlay whenever Face/Eye mode is ON */
+ if(msg.magic!=X2D_SUBJ_BOXES_MAGIC||msg.version!=X2D_SUBJ_BOXES_VER||msg.face_yielding||msg.count==0||msg.count>X2D_SUBJ_MAX_BOXES)return true;
+ if(!finite(s.width)||!finite(s.height)||s.width<=0||s.height<=0)return false;
+ if(!s.faceMode){
+  const char16_t*status=msg.locked_id?(u"目标已锁定"):(enabledMask==(X2D_SUBJ_MASK_PET|X2D_SUBJ_MASK_VEHICLE)?u"宠物·交通识别":(enabledMask&X2D_SUBJ_MASK_PET)?u"宠物识别":u"交通工具识别");
+  size_t slen=0;while(status[slen])++slen;
+  if(!add(out,{FaceDrawKind::Text,0,16,s.width,24,0,0,msg.locked_id?0xe6a02bff:white,0,status,slen,20}))return false;
+ }
+ const bool afConfirmed=s.foundFocus&&(s.afRunning||s.inSession);
+ for(uint32_t i=0;i<msg.count;i++){
+  const auto&b=msg.boxes[i];
+  if(b.x1<0||b.y1<0||b.x2>10000||b.y2>10000||b.x2<=b.x1||b.y2<=b.y1)continue;
+  double x=double(b.x1)/10000.0*s.width,y=double(b.y1)/10000.0*s.height;
+  double w=double(b.x2-b.x1)/10000.0*s.width,h=double(b.y2-b.y1)/10000.0*s.height;
+  if(!b.is_primary&&!b.is_locked){
+   if(!corners(out,x,y,w,h,2,gray))return false;
+   continue;
+  }
+  uint32_t c=afConfirmed?green:b.is_locked?yellow:white;
+  if(!rectangle(out,x,y,w,h,0,c,3))return false;
+  /* Small class tag above top-left corner */
+  const char16_t*tag=subject_coco_label(b.coco_cls,b.category);
+  size_t tlen=0;while(tag[tlen])++tlen;
+  double ty=y>=24.0?(y-24.0):(y+4.0);
+  double tx=std::max(0.0,std::min(s.width-80.0,x));
+  if(!add(out,{FaceDrawKind::Text,tx,ty,80,22,0,0,c,0,tag,tlen,16}))return false;
+  /* Padlock badge above box center when explicitly locked */
+  if(b.is_locked){
+   double lx=std::max(0.0,std::min(s.width-24.0,x+w/2.0-12.0)),ly=std::max(0.0,y-33.0);
+   if(!rectangle(out,lx+6,ly+1,12,16,0,c,3,6)||!rectangle(out,lx+2,ly+12,20,15,c,0,0,2)||!rectangle(out,lx+11,ly+17,2,6,0x202020ff))return false;
+  }
+  /* Subtle AF aim reticle dot at (aim_x, aim_y) */
+  double ax=double(b.aim_x)/10000.0*s.width,ay=double(b.aim_y)/10000.0*s.height;
+  if(!rectangle(out,ax-5,ay-1,10,2,c)||!rectangle(out,ax-1,ay-5,2,10,c))return false;
+ }
+ return true;
+}
 bool face_paint(const FaceFrame&f,const FacePainterApi&a)noexcept{if(!f.valid||f.count>560||!a.begin||!a.draw||!a.end||!a.begin(a.context,f.width,f.height))return false;bool ok=true;for(unsigned i=0;i<f.count;i++)if(!a.draw(a.context,f.commands[i])){ok=false;break;}a.end(a.context);return ok;}
 }

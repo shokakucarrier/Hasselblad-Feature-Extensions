@@ -9,9 +9,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-static const char*const paths[]={"x2d-face-lock-backend.json","x2d-eye-af-state.json"};
+static const char*const paths[]={"x2d-face-lock-backend.json","x2d-eye-af-state.json","x2d-subject-boxes.bin"};
 uint64_t x2d_face_io_now_ms(void){struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))return 0;return (uint64_t)t.tv_sec*1000+(uint64_t)t.tv_nsec/1000000;}
-static int valid(const X2dFaceRequest*q){return q&&q->id&&q->deadline_ms&&q->endpoint>=0&&q->endpoint<2;}
+static int valid(const X2dFaceRequest*q){return q&&q->id&&q->deadline_ms&&q->endpoint>=0&&q->endpoint<3;}
 static int stale(const X2dFaceRequest*q,X2dFaceReply*r,const _Atomic int*c){if(c&&atomic_load_explicit(c,memory_order_acquire)){r->status=409;r->error=ECANCELED;return 1;}uint64_t n=x2d_face_io_now_ms();if(!n||n>=q->deadline_ms){r->status=408;r->error=ETIMEDOUT;return 1;}return 0;}
 static int regular(const struct stat*s){return S_ISREG(s->st_mode)&&s->st_nlink==1&&s->st_uid==geteuid()&&!(s->st_mode&0022);}
 static int identity(const struct stat*a,const struct stat*b){return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_size==b->st_size&&a->st_mtim.tv_sec==b->st_mtim.tv_sec&&a->st_mtim.tv_nsec==b->st_mtim.tv_nsec&&a->st_ctim.tv_sec==b->st_ctim.tv_sec&&a->st_ctim.tv_nsec==b->st_ctim.tv_nsec;}

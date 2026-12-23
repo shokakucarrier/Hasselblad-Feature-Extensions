@@ -14,4 +14,6 @@ UiText factory_afc_title(unsigned language);
 UiText factory_afc_choice(unsigned language,unsigned index);
 UiText factory_afc_tracking_title(unsigned language);
 UiText factory_afc_tracking_choice(unsigned language,unsigned index);
+UiText factory_pet_detect_title(unsigned language);
+UiText factory_vehicle_detect_title(unsigned language);
 }

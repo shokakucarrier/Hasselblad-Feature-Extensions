@@ -13,11 +13,12 @@
 #include <unistd.h>
 
 /* 只访问固定 /tmp 通道。相机版本：第一代 X2D 4.2.0；不创建业务父目录。 */
-static const char* names[]={"status.json","shutter-status.json","x2d-quarter-native.status","arm.txt","quarter.txt","finish.txt","x2d-liveview-timeout.txt","x2d-afc-response.txt","x2d-afc-tracking.txt"};
-static int is_blackbox(int ep){return ep==X2D_LIVEVIEW_PREFERENCES||ep==X2D_AFC_RESPONSE||ep==X2D_AFC_TRACKING;}
+static const char* names[]={"status.json","shutter-status.json","x2d-quarter-native.status","arm.txt","quarter.txt","finish.txt","x2d-liveview-timeout.txt","x2d-afc-response.txt","x2d-afc-tracking.txt","x2d-pet-detect.txt","x2d-vehicle-detect.txt","x2d-subject-cmd.txt"};
+static int is_blackbox(int ep){return ep==X2D_LIVEVIEW_PREFERENCES||ep==X2D_AFC_RESPONSE||ep==X2D_AFC_TRACKING||ep==X2D_PET_DETECT||ep==X2D_VEHICLE_DETECT;}
+static int is_tmp_root(int ep){return ep==X2D_PIXEL_QUARTER_STATUS||ep==X2D_SUBJECT_CMD;}
 static _Atomic unsigned long long nonce;
 static int valid(const X2dPixelIoRequest*q){
- if(!q||!q->id||q->endpoint<0||q->endpoint>X2D_AFC_TRACKING||(q->write!=0&&q->write!=1))return 0;
+ if(!q||!q->id||q->endpoint<0||q->endpoint>X2D_SUBJECT_CMD||(q->write!=0&&q->write!=1))return 0;
  if(!q->write)return q->length==0;
  if(q->endpoint<3||!q->length||q->length>sizeof(q->body)||q->body[q->length-1]!='\n')return 0;
  for(size_t i=0;i+1<q->length;i++)if(q->body[i]<' '||q->body[i]>'~')return 0;
@@ -35,6 +36,20 @@ static int valid(const X2dPixelIoRequest*q){
   static const char* values[]={"X2DTRK1 0\n","X2DTRK1 1\n"};
   for(unsigned i=0;i<sizeof(values)/sizeof(values[0]);++i)if(q->length==strlen(values[i])&&!memcmp(q->body,values[i],q->length))return 1;
   return 0;
+ }
+ if(q->endpoint==X2D_PET_DETECT){
+  static const char* values[]={"X2DPET1 0\n","X2DPET1 1\n"};
+  for(unsigned i=0;i<sizeof(values)/sizeof(values[0]);++i)if(q->length==strlen(values[i])&&!memcmp(q->body,values[i],q->length))return 1;
+  return 0;
+ }
+ if(q->endpoint==X2D_VEHICLE_DETECT){
+  static const char* values[]={"X2DVEH1 0\n","X2DVEH1 1\n"};
+  for(unsigned i=0;i<sizeof(values)/sizeof(values[0]);++i)if(q->length==strlen(values[i])&&!memcmp(q->body,values[i],q->length))return 1;
+  return 0;
+ }
+ if(q->endpoint==X2D_SUBJECT_CMD){
+  if(q->length<14||q->length>64||memcmp(q->body,"X2DSUBC1 ",9)!=0)return 0;
+  return 1;
  }
  return 1;
 }
@@ -56,9 +71,9 @@ static void execute(const X2dPixelIoRequest*q,X2dPixelIoReply*r,const _Atomic in
  root=open(is_blackbox(q->endpoint)?"/blackbox":"/tmp",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(root<0)goto failure;
  if(fstat(root,&before)<0)goto failure;
  if(!S_ISDIR(before.st_mode)||(before.st_uid!=0&&before.st_uid!=geteuid())||((before.st_mode&0022)&&!(before.st_mode&S_ISVTX))){errno=EPERM;goto failure;}
- dir=openat(root,(q->endpoint==X2D_PIXEL_QUARTER_STATUS||is_blackbox(q->endpoint))?".":"x2d-pixel-overclock",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+ dir=openat(root,(is_tmp_root(q->endpoint)||is_blackbox(q->endpoint))?".":"x2d-pixel-overclock",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
  if(dir<0)goto failure;
- if(q->endpoint!=X2D_PIXEL_QUARTER_STATUS&&!is_blackbox(q->endpoint)){
+ if(!is_tmp_root(q->endpoint)&&!is_blackbox(q->endpoint)){
   if(fstat(dir,&before)<0)goto failure;
   if(!S_ISDIR(before.st_mode)||before.st_uid!=geteuid()||(before.st_mode&0022)){errno=EPERM;goto failure;}
  }
@@ -83,7 +98,7 @@ static void execute(const X2dPixelIoRequest*q,X2dPixelIoReply*r,const _Atomic in
  /* 旧文件必须是独立常规文件；rename 不会跟随并发替换的最终符号链接。 */
  if(fstatat(dir,names[q->endpoint],&before,AT_SYMLINK_NOFOLLOW)==0){if(!regular(&before)){errno=EINVAL;goto failure;}}
  else if(errno!=ENOENT)goto failure;
- snprintf(temp,sizeof(temp),q->endpoint==X2D_LIVEVIEW_PREFERENCES?"x2d-liveview-timeout-%ld-%llu.next":q->endpoint==X2D_AFC_RESPONSE?"x2d-afc-response-%ld-%llu.next":q->endpoint==X2D_AFC_TRACKING?"x2d-afc-tracking-%ld-%llu.next":".x2d-ui-%ld-%llu",(long)getpid(),atomic_fetch_add(&nonce,1));
+ snprintf(temp,sizeof(temp),q->endpoint==X2D_LIVEVIEW_PREFERENCES?"x2d-liveview-timeout-%ld-%llu.next":q->endpoint==X2D_AFC_RESPONSE?"x2d-afc-response-%ld-%llu.next":q->endpoint==X2D_AFC_TRACKING?"x2d-afc-tracking-%ld-%llu.next":q->endpoint==X2D_PET_DETECT?"x2d-pet-detect-%ld-%llu.next":q->endpoint==X2D_VEHICLE_DETECT?"x2d-vehicle-detect-%ld-%llu.next":q->endpoint==X2D_SUBJECT_CMD?"x2d-subject-cmd-%ld-%llu.next":".x2d-ui-%ld-%llu",(long)getpid(),atomic_fetch_add(&nonce,1));
  fd=openat(dir,temp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0644);if(fd<0)goto failure;created=1;
  {size_t at=0;for(unsigned operations=0;at<q->length&&operations<32;){
    ssize_t n=write(fd,q->body+at,q->length-at);if(n<0){if(errno==EINTR)continue;goto failure;}if(!n){errno=EIO;goto failure;}at+=(size_t)n;++operations;

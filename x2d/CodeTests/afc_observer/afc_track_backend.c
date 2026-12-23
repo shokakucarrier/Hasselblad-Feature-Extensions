@@ -29,6 +29,8 @@
 #include "afc_track_config.h"
 #include "afc_tracker_core.h"
 #include "afc_roi_sharpness.h"
+#include "x2d_subject_ipc.h"
+#include "subject_tracker_core.h"
 
 typedef uintptr_t U;
 
@@ -181,6 +183,7 @@ static uint32_t g_slot_gen = 0;
 /* Stream deduplication (protected by dcam_dequeue fast check) */
 static void *g_ml_stream = NULL;
 static uint64_t g_ml_last_us = 0;
+static uint64_t g_hires_last_us = 0;
 static void *g_lv_stream = NULL;
 static uint64_t g_last_grab_us = 0;
 static uint8_t g_motion_grid[X2D_MOTION_GRID_N];
@@ -192,6 +195,50 @@ static int32_t g_motion_grid_h = 0;
 static struct X2dTracker g_tracker;
 static struct X2dTrackFrame g_work_frame;
 static uint32_t g_worker_gen = 0;
+
+/* On-camera Pet & Vehicle/Aircraft subject detector state (YOLO11n FP16 NCNN via dlopen) */
+#define X2D_SUBJ_IN_W 320
+#define X2D_SUBJ_IN_H 240
+static uint32_t g_subj_mask = 0u;
+static int g_face_mode_enabled = 0; /* 1 when stock Face / Face+Eye mode is ON -> disables ALL object detection */
+static int g_subj_af_active = 0;
+static int32_t g_idle_af_x = 5000, g_idle_af_y = 5000;
+
+static pthread_mutex_t g_subj_frame_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_subj_frame_cv  = PTHREAD_COND_INITIALIZER;
+static uint8_t g_subj_slot_y[X2D_SUBJ_IN_W * X2D_SUBJ_IN_H];
+static uint8_t g_subj_slot_uv[X2D_SUBJ_IN_W * (X2D_SUBJ_IN_H / 2)];
+static uint8_t g_subj_work_y[X2D_SUBJ_IN_W * X2D_SUBJ_IN_H];
+static uint8_t g_subj_work_uv[X2D_SUBJ_IN_W * (X2D_SUBJ_IN_H / 2)];
+static struct X2dSubjCropBox g_subj_next_crop = {0, 0, 10000, 10000, 0};
+static struct X2dSubjCropBox g_subj_slot_crop = {0, 0, 10000, 10000, 0};
+static struct X2dSubjCropBox g_subj_work_crop = {0, 0, 10000, 10000, 0};
+static int g_subj_slot_ready = 0;
+static int g_subj_slot_busy = 0;
+static int g_subj_wake_unload = 0;
+static uint64_t g_subj_last_grab_us = 0;
+
+static pthread_mutex_t g_subj_trk_mtx = PTHREAD_MUTEX_INITIALIZER;
+static struct X2dSubjMultiTracker g_subj_trk;
+static uint32_t g_subj_pub_seq = 0;
+static uint32_t g_subj_cmd_last_seq = 0;
+static uint32_t g_subj_frame_idx = 0;
+
+/* Re-anchor handoff from YOLO11n (~16 FPS) -> 60Hz tracker worker */
+static uint32_t g_subj_reanchor_seq = 0;
+static uint32_t g_subj_reanchor_gen = 0;
+static int32_t g_subj_reanchor_x = 5000, g_subj_reanchor_y = 5000;
+static int32_t g_subj_reanchor_w = 1000, g_subj_reanchor_h = 1000;
+static uint32_t g_worker_reanchor_seq = 0;
+
+/* Subject detector telemetry */
+static uint32_t g_tel_subj_ready = 0;
+static uint32_t g_tel_subj_frames = 0;
+static uint32_t g_tel_subj_count = 0;
+static uint32_t g_tel_subj_infer_ms = 0;
+static uint32_t g_tel_subj_locked = 0;
+static uint32_t g_tel_subj_af_id = 0;
+static uint32_t g_tel_subj_zoom = 0;
 
 /* Telemetry counters */
 static uint32_t g_tel_sessions = 0;
@@ -217,6 +264,120 @@ static uint64_t now_us(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+static void publish_subject_boxes(const struct X2dSubjectBoxesMsg *msg) {
+    int fd = open("/tmp/x2d-subject-boxes.next",
+                  O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
+    if (fd < 0) return;
+    ssize_t w = write(fd, msg, sizeof(*msg));
+    close(fd);
+    if (w == (ssize_t)sizeof(*msg)) {
+        rename("/tmp/x2d-subject-boxes.next", X2D_SUBJ_BOXES_PATH);
+    } else {
+        unlink("/tmp/x2d-subject-boxes.next");
+    }
+}
+
+static void poll_subject_cmd_locked(void) {
+    int fd = open(X2D_SUBJ_CMD_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return;
+    char buf[96];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = '\0';
+    unsigned seq = 0, cmd = 0, tid = 0;
+    if (sscanf(buf, "X2DSUBC1 %u %u %u", &seq, &cmd, &tid) != 3) return;
+    if (seq == 0u || seq == g_subj_cmd_last_seq) return;
+    g_subj_cmd_last_seq = seq;
+    if (cmd == X2D_SUBJ_CMD_LOCK && tid != 0u) {
+        x2d_subj_tracker_set_lock(&g_subj_trk, tid);
+    } else if (cmd == X2D_SUBJ_CMD_UNLOCK) {
+        x2d_subj_tracker_set_lock(&g_subj_trk, 0u);
+    }
+}
+
+/* Anti-aliased 2x2 area-averaged NV12 crop -> 320x240 NV12 (< 0.35 ms on Cortex-A55).
+ * Eliminates nearest-neighbor aliasing/moire on small birds and distant aircraft. */
+static int extract_nv12_crop_aa_320x240(const uint8_t *y_plane, int y_stride,
+                                        const uint8_t *uv_plane, int uv_stride,
+                                        int src_w, int src_h,
+                                        const struct X2dSubjCropBox *crop,
+                                        uint8_t *dst_y, uint8_t *dst_uv) {
+    if (!y_plane || !uv_plane || !dst_y || !dst_uv) return 0;
+    if (src_w < 64 || src_h < 48 || y_stride < src_w || uv_stride < src_w) return 0;
+
+    int cx1 = 0, cy1 = 0, cw = src_w, ch = src_h;
+    if (crop && crop->is_zoomed) {
+        cx1 = (int)(((int64_t)crop->x1 * src_w) / 10000LL) & ~1;
+        cy1 = (int)(((int64_t)crop->y1 * src_h) / 10000LL) & ~1;
+        int cx2 = (int)(((int64_t)crop->x2 * src_w) / 10000LL) & ~1;
+        int cy2 = (int)(((int64_t)crop->y2 * src_h) / 10000LL) & ~1;
+        if (cx1 < 0) cx1 = 0;
+        if (cy1 < 0) cy1 = 0;
+        if (cx2 > src_w) cx2 = src_w & ~1;
+        if (cy2 > src_h) cy2 = src_h & ~1;
+        cw = cx2 - cx1;
+        ch = cy2 - cy1;
+        if (cw < 64 || ch < 48) { cx1 = 0; cy1 = 0; cw = src_w; ch = src_h; }
+    }
+
+    const int max_x = src_w - 2;
+    const int max_y = src_h - 2;
+    const uint32_t sx_step = ((uint32_t)cw << 16) / X2D_SUBJ_IN_W;
+    const uint32_t sy_step = ((uint32_t)ch << 16) / X2D_SUBJ_IN_H;
+    const int do_2x2 = (cw >= X2D_SUBJ_IN_W + 64 && ch >= X2D_SUBJ_IN_H + 48);
+
+    uint32_t fy = sy_step >> 1;
+    for (int dy = 0; dy < X2D_SUBJ_IN_H; ++dy, fy += sy_step) {
+        int sy = cy1 + (int)(fy >> 16);
+        if (sy > max_y) sy = max_y;
+        const uint8_t *r0 = y_plane + (size_t)sy * (size_t)y_stride;
+        const uint8_t *r1 = r0 + (size_t)y_stride;
+        uint8_t *drow = dst_y + (size_t)dy * X2D_SUBJ_IN_W;
+        uint32_t fx = sx_step >> 1;
+        if (do_2x2) {
+            for (int dx = 0; dx < X2D_SUBJ_IN_W; ++dx, fx += sx_step) {
+                int sx = cx1 + (int)(fx >> 16);
+                if (sx > max_x) sx = max_x;
+                drow[dx] = (uint8_t)(((unsigned)r0[sx] + r0[sx + 1] + r1[sx] + r1[sx + 1] + 2u) >> 2);
+            }
+        } else {
+            for (int dx = 0; dx < X2D_SUBJ_IN_W; ++dx, fx += sx_step) {
+                int sx = cx1 + (int)(fx >> 16);
+                if (sx >= src_w) sx = src_w - 1;
+                drow[dx] = r0[sx];
+            }
+        }
+    }
+
+    const int uv_h = X2D_SUBJ_IN_H / 2;
+    const int uv_w_pairs = X2D_SUBJ_IN_W / 2;
+    const int src_uv_x0 = cx1 >> 1;
+    const int src_uv_y0 = cy1 >> 1;
+    const int src_uv_w = cw >> 1;
+    const int src_uv_h = ch >> 1;
+    const int max_uv_y = (src_h >> 1) - 1;
+    const int max_uv_x = (src_w >> 1) - 1;
+    const uint32_t uvy_step = ((uint32_t)src_uv_h << 16) / (uint32_t)uv_h;
+    const uint32_t uvx_step = ((uint32_t)src_uv_w << 16) / (uint32_t)uv_w_pairs;
+
+    uint32_t fuy = uvy_step >> 1;
+    for (int dy = 0; dy < uv_h; ++dy, fuy += uvy_step) {
+        int sy = src_uv_y0 + (int)(fuy >> 16);
+        if (sy > max_uv_y) sy = max_uv_y;
+        const uint8_t *srow = uv_plane + (size_t)sy * (size_t)uv_stride;
+        uint8_t *drow = dst_uv + (size_t)dy * X2D_SUBJ_IN_W;
+        uint32_t fux = uvx_step >> 1;
+        for (int dx = 0; dx < uv_w_pairs; ++dx, fux += uvx_step) {
+            int sp = src_uv_x0 + (int)(fux >> 16);
+            if (sp > max_uv_x) sp = max_uv_x;
+            drow[dx * 2]     = srow[sp * 2];
+            drow[dx * 2 + 1] = srow[sp * 2 + 1];
+        }
+    }
+    return 1;
 }
 
 /* Exported cooperation symbols for libx2d_afc_phase.so */
@@ -302,13 +463,18 @@ static unsigned int cam_focus_size(void *cam) {
     return fn ? fn(cam) : ((1000u << 16) | 1000u);
 }
 
-static int cam_face_owns_roi(void *cam) {
+static int cam_face_mode_on(void *cam) {
     if (!cam) return 0;
     U *vt = *(U **)cam;
+    if (!vt) return 0;
     int (*fn_fd)(const void *) = (int (*)(const void *))vt[CAM_VT_FACE_DETECTION / 8];
     if (!fn_fd) return 0;
     int fm = fn_fd(cam) & 0xff;
-    if (fm != 1 && fm != 2) return 0;
+    return (fm == 1 || fm == 2) ? 1 : 0;
+}
+
+static int cam_face_owns_roi(void *cam) {
+    if (!cam_face_mode_on(cam)) return 0;
     const uint8_t *b = (const uint8_t *)cam;
     if (b[CAM_OFF_FACE_ACTIVE] == 0) return 0;
     int32_t fid = *(const int32_t *)(b + CAM_OFF_FACE_ID);
@@ -374,7 +540,9 @@ static void session_begin_on_main(void *fsm) {
         return; /* AF-C ONLY */
     }
 
-    int face_owns = cam_face_owns_roi(cam);
+    int face_mode = cam_face_mode_on(cam);
+    __atomic_store_n(&g_face_mode_enabled, face_mode, __ATOMIC_RELEASE);
+    int face_owns = face_mode ? cam_face_owns_roi(cam) : 0;
     __atomic_store_n(&g_face_active, face_owns ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_session_cam, cam, __ATOMIC_RELEASE);
 
@@ -393,12 +561,28 @@ static void session_begin_on_main(void *fsm) {
     __atomic_store_n(&g_cur_roi_ny, iny, __ATOMIC_RELAXED);
     __atomic_store_n(&g_cur_roi_nw, inw, __ATOMIC_RELAXED);
     __atomic_store_n(&g_cur_roi_nh, inh, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_idle_af_x, inx, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_idle_af_y, iny, __ATOMIC_RELAXED);
     if (face_owns) {
         update_face_roi_from_cam(cam, 0);
     }
     __atomic_store_n(&g_afc_session_active, 1, __ATOMIC_RELEASE);
 
-    if (!__atomic_load_n(&g_config_enabled, __ATOMIC_ACQUIRE)) return;
+    /* Pet / Vehicle subject AF ONLY when stock Face/Eye detection mode is OFF */
+    int subj_acquired = 0;
+    struct X2dSubjectBox subj_prim;
+    memset(&subj_prim, 0, sizeof(subj_prim));
+    if (!face_mode && __atomic_load_n(&g_subj_mask, __ATOMIC_ACQUIRE) != 0u) {
+        pthread_mutex_lock(&g_subj_trk_mtx);
+        poll_subject_cmd_locked();
+        if (x2d_subj_tracker_pick_primary(&g_subj_trk, inx, iny, &subj_prim)) {
+            g_subj_trk.active_af_id = subj_prim.track_id;
+            subj_acquired = 1;
+        }
+        pthread_mutex_unlock(&g_subj_trk_mtx);
+    }
+
+    if (!__atomic_load_n(&g_config_enabled, __ATOMIC_ACQUIRE) && !subj_acquired) return;
 
     if (face_owns) {
         __atomic_add_fetch(&g_tel_face_defers, 1, __ATOMIC_RELAXED);
@@ -409,6 +593,21 @@ static void session_begin_on_main(void *fsm) {
     if (!__atomic_load_n(&g_track_active, __ATOMIC_ACQUIRE)) {
         unsigned int pt = init_pt;
         int32_t nx = inx, ny = iny, nw = inw, nh = inh;
+        if (subj_acquired) {
+            nx = x2d_trk_clampi(subj_prim.aim_x, 0, 10000);
+            ny = x2d_trk_clampi(subj_prim.aim_y, 0, 10000);
+            nw = x2d_trk_clampi(subj_prim.x2 - subj_prim.x1, 600, 3500);
+            nh = x2d_trk_clampi(subj_prim.y2 - subj_prim.y1, 600, 3500);
+            __atomic_store_n(&g_cur_roi_nx, nx, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_cur_roi_ny, ny, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_cur_roi_nw, nw, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_cur_roi_nh, nh, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_subj_af_active, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_tel_subj_af_id, subj_prim.track_id, __ATOMIC_RELAXED);
+        } else {
+            __atomic_store_n(&g_subj_af_active, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_tel_subj_af_id, 0u, __ATOMIC_RELAXED);
+        }
 
         g_active_cam = cam;
         g_saved_initial_point = pt;
@@ -429,6 +628,14 @@ static void session_begin_on_main(void *fsm) {
         __atomic_store_n(&g_tel_out_y, ny, __ATOMIC_RELAXED);
     }
     pthread_mutex_unlock(&g_session_mtx);
+
+    /* Immediately jump AF point onto the detected Pet/Vehicle before PDAF starts! */
+    if (subj_acquired && fn_set_focus_point) {
+        uint32_t packed = ((uint32_t)x2d_trk_clampi(subj_prim.aim_y, 0, 10000) << 16) |
+                          (uint32_t)x2d_trk_clampi(subj_prim.aim_x, 0, 10000);
+        fn_set_focus_point(cam, packed);
+        __atomic_store_n(&g_last_move_us, now_us(), __ATOMIC_RELEASE);
+    }
 }
 
 static void session_end_and_restore_on_main(void *fsm) {
@@ -438,7 +645,13 @@ static void session_end_and_restore_on_main(void *fsm) {
     __atomic_store_n(&g_face_active, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_session_cam, NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&g_afc_session_active, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_subj_af_active, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tel_subj_af_id, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_motion_grid_valid, 0, __ATOMIC_RELEASE);
+
+    pthread_mutex_lock(&g_subj_trk_mtx);
+    g_subj_trk.active_af_id = 0u;
+    pthread_mutex_unlock(&g_subj_trk_mtx);
 
     pthread_mutex_lock(&g_session_mtx);
     if (__atomic_load_n(&g_track_active, __ATOMIC_ACQUIRE)) {
@@ -584,6 +797,22 @@ static uint8_t hook_cam_event(void *cam, void *ev) {
         }
         return 1;
     }
+    if (cam) {
+        /* Continuously observe stock Face/Eye mode on Qt main thread so turning Face/Eye ON
+         * immediately shuts down ALL Pet/Vehicle object detection. */
+        int fm = cam_face_mode_on(cam);
+        __atomic_store_n(&g_face_mode_enabled, fm, __ATOMIC_RELEASE);
+        if (!fm && __atomic_load_n(&g_subj_mask, __ATOMIC_RELAXED) != 0u &&
+            !__atomic_load_n(&g_track_active, __ATOMIC_RELAXED)) {
+            unsigned int pt = cam_focus_point(cam);
+            int32_t ix = (int32_t)(pt & 0xffffu);
+            int32_t iy = (int32_t)((pt >> 16) & 0xffffu);
+            if (ix >= 0 && ix <= 10000 && iy >= 0 && iy <= 10000) {
+                __atomic_store_n(&g_idle_af_x, ix, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_idle_af_y, iy, __ATOMIC_RELAXED);
+            }
+        }
+    }
     return orig_cam_event(cam, ev);
 }
 
@@ -614,15 +843,53 @@ static void post_tracked_point(int32_t nx, int32_t ny, uint32_t gen) {
     pthread_mutex_unlock(&g_session_mtx);
 }
 
-/* dcam_dequeue GOT hook: zero-overhead when idle, < 0.4ms NV12 subsample when tracking */
+/* Try to hand off an anti-aliased 320x240 NV12 (full-frame or zoomed ROI crop) to YOLO11n thread */
+static void maybe_submit_subject_frame(const uint8_t *base_va, int y_offset, int y_stride,
+                                       int uv_offset, int uv_stride, int w, int h,
+                                       uint64_t ts, int afc_active) {
+    uint64_t min_gap = afc_active ? 45000ULL : 75000ULL;
+    uint64_t last_s = __atomic_load_n(&g_subj_last_grab_us, __ATOMIC_RELAXED);
+    if (last_s != 0 && ts >= last_s && (ts - last_s) < min_gap) return;
+
+    struct X2dSubjCropBox crop;
+    pthread_mutex_lock(&g_subj_frame_mtx);
+    crop = g_subj_next_crop;
+    pthread_mutex_unlock(&g_subj_frame_mtx);
+
+    /* When zoomed telephoto crop is requested, strongly prefer native 1944x1248 high-res LiveView */
+    if (crop.is_zoomed && w < 1000) {
+        uint64_t hi_ts = __atomic_load_n(&g_hires_last_us, __ATOMIC_RELAXED);
+        if (hi_ts != 0 && ts >= hi_ts && (ts - hi_ts) < 150000ULL) return;
+    }
+
+    if (__atomic_exchange_n(&g_subj_slot_busy, 1, __ATOMIC_ACQUIRE) != 0) return;
+
+    if (!extract_nv12_crop_aa_320x240(base_va + y_offset, y_stride,
+                                      base_va + uv_offset, uv_stride,
+                                      w, h, &crop, g_subj_slot_y, g_subj_slot_uv)) {
+        __atomic_store_n(&g_subj_slot_busy, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_store_n(&g_subj_last_grab_us, ts, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&g_subj_frame_mtx);
+    g_subj_slot_crop = crop;
+    g_subj_slot_ready = 1;
+    pthread_cond_signal(&g_subj_frame_cv);
+    pthread_mutex_unlock(&g_subj_frame_mtx);
+}
+
+/* dcam_dequeue GOT hook: zero-overhead when idle, < 0.4ms NV12 subsample when tracking/detecting */
 static int hook_dcam_dequeue(void *cam_handle, void *stream_handle, void **out_frame) {
     int rc = orig_dcam_dequeue(cam_handle, stream_handle, out_frame);
     if (rc != 0 || !out_frame || !*out_frame) return rc;
 
-    /* Ultra-fast idle path: 3 atomic loads (~3 ns) */
+    /* Ultra-fast idle path: 5 atomic loads (~5 ns).
+     * When stock Face/Eye mode is ON, eff_subj_mask is forced to 0 -> zero object-detection overhead. */
     int trk_active = __atomic_load_n(&g_track_active, __ATOMIC_ACQUIRE);
     int afc_active = __atomic_load_n(&g_afc_session_active, __ATOMIC_ACQUIRE);
-    if (!trk_active && !afc_active) return rc;
+    uint32_t subj_mask = __atomic_load_n(&g_face_mode_enabled, __ATOMIC_ACQUIRE)
+                         ? 0u : __atomic_load_n(&g_subj_mask, __ATOMIC_ACQUIRE);
+    if (!trk_active && !afc_active && subj_mask == 0u) return rc;
     if (__atomic_load_n(&g_exposing, __ATOMIC_ACQUIRE)) return rc;
 
     const uint8_t *fb = (const uint8_t *)(*out_frame);
@@ -644,6 +911,38 @@ static int hook_dcam_dequeue(void *cam_handle, void *stream_handle, void **out_f
     if (y_offset < 0 || uv_offset < y_offset + y_stride * h || uv_offset > 64 * 1024 * 1024) return rc;
 
     uint64_t ts = now_us();
+
+    /* Track active streams (640x480 liveview_ml AND 1944x1248 high-res main liveview) */
+    if (w <= 800) {
+        __atomic_store_n(&g_ml_stream, stream_handle, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ml_last_us, ts, __ATOMIC_RELAXED);
+    } else if (w >= 1000) {
+        __atomic_store_n(&g_hires_last_us, ts, __ATOMIC_RELAXED);
+    }
+
+    /* Idle subject-detection-only path (no active AF-C session or 3D-Tracking) */
+    if (!trk_active && !afc_active) {
+        int want_zoom = __atomic_load_n(&g_tel_subj_zoom, __ATOMIC_RELAXED) != 0u;
+        uint64_t ml_ts = __atomic_load_n(&g_ml_last_us, __ATOMIC_RELAXED);
+        uint64_t hi_ts = __atomic_load_n(&g_hires_last_us, __ATOMIC_RELAXED);
+        if (!want_zoom && w > 800 && ml_ts != 0 && ts >= ml_ts && (ts - ml_ts) < 150000ULL) {
+            return rc; /* Full-frame pass: prefer lightweight 640x480 liveview_ml */
+        }
+        if (want_zoom && w < 1000 && hi_ts != 0 && ts >= hi_ts && (ts - hi_ts) < 150000ULL) {
+            return rc; /* Zoomed telephoto pass: wait for native 1944x1248 high-res stream */
+        }
+        uint64_t last_s = __atomic_load_n(&g_subj_last_grab_us, __ATOMIC_RELAXED);
+        if (last_s != 0 && ts >= last_s && (ts - last_s) < 75000ULL) return rc;
+        if (__atomic_load_n(&g_subj_slot_busy, __ATOMIC_ACQUIRE) != 0) return rc;
+        void *va = NULL;
+        if (!fn_mem_map || !fn_mem_sync ||
+            fn_mem_map(mem_handle, &va) != 0 || !va ||
+            fn_mem_sync(mem_handle, 1) != 0) {
+            return rc;
+        }
+        maybe_submit_subject_frame((const uint8_t *)va, y_offset, y_stride, uv_offset, uv_stride, w, h, ts, 0);
+        return rc;
+    }
 
     /* Passive ROI sharpness path when 3D-Tracking is inactive (e.g., Face/Eye AF active):
      * compute <0.12 ms native-res sharpness directly on high-res liveview (using live Face/Eye ROI). */
@@ -668,10 +967,7 @@ static int hook_dcam_dequeue(void *cam_handle, void *stream_handle, void **out_f
     }
 
     /* Stream deduplication: prefer 640x480 liveview_ml; fallback to main liveview NV12 */
-    if (w <= 800) {
-        __atomic_store_n(&g_ml_stream, stream_handle, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_ml_last_us, ts, __ATOMIC_RELAXED);
-    } else {
+    if (w > 800) {
         uint64_t ml_ts = __atomic_load_n(&g_ml_last_us, __ATOMIC_RELAXED);
         if (ml_ts != 0 && ts >= ml_ts && (ts - ml_ts) < 120000ULL) {
             /* Even when 3D-Tracking uses 640x480 ml stream, grab <0.12ms high-res ROI sharpness here! */
@@ -683,6 +979,11 @@ static int hook_dcam_dequeue(void *cam_handle, void *stream_handle, void **out_f
                         fn_mem_map(mem_handle, &va_hi) == 0 && va_hi &&
                         fn_mem_sync(mem_handle, 1) == 0) {
                         compute_and_publish_sharpness((const uint8_t *)va_hi + y_offset, y_stride, w, h, ts);
+                        /* Also feed zoomed telephoto subject crop directly from native 1944x1248 frame! */
+                        if (subj_mask != 0u && __atomic_load_n(&g_tel_subj_zoom, __ATOMIC_RELAXED) != 0u) {
+                            maybe_submit_subject_frame((const uint8_t *)va_hi, y_offset, y_stride,
+                                                       uv_offset, uv_stride, w, h, ts, 1);
+                        }
                     }
                 }
             }
@@ -718,6 +1019,10 @@ static int hook_dcam_dequeue(void *cam_handle, void *stream_handle, void **out_f
     }
 
     const uint8_t *base_va = (const uint8_t *)va;
+    /* Feed active-session subject detector from already-mapped frame (zero extra mmap/sync) */
+    if (subj_mask != 0u && !__atomic_load_n(&g_face_active, __ATOMIC_ACQUIRE)) {
+        maybe_submit_subject_frame(base_va, y_offset, y_stride, uv_offset, uv_stride, w, h, ts, 1);
+    }
     /* Compute zero-motion passive ROI sharpness on native Y-plane before downsampling */
     if (!__atomic_load_n(&g_face_active, __ATOMIC_ACQUIRE)) {
         uint64_t last_s = __atomic_load_n(&g_last_sharp_us, __ATOMIC_RELAXED);
@@ -778,12 +1083,45 @@ static void *tracker_worker_thread(void *unused) {
             pthread_mutex_unlock(&g_session_mtx);
             afc_tracker_init(&g_tracker, &g_work_frame, nx, ny, nw, nh);
             g_worker_gen = fgen;
+            g_worker_reanchor_seq = __atomic_load_n(&g_subj_reanchor_seq, __ATOMIC_ACQUIRE);
             __atomic_store_n(&g_tel_state, X2D_TRK_LOCKED, __ATOMIC_RELAXED);
             __atomic_store_n(&g_tel_src_w, g_work_frame.src_w, __ATOMIC_RELAXED);
             __atomic_store_n(&g_tel_src_h, g_work_frame.src_h, __ATOMIC_RELAXED);
             __atomic_add_fetch(&g_tel_frames_ok, 1, __ATOMIC_RELAXED);
         } else {
             struct X2dTrackResult r = afc_tracker_update(&g_tracker, &g_work_frame);
+            /* Fuse authoritative YOLO11n subject re-anchor into 60Hz tracker (eliminates drift!) */
+            uint32_t rseq = __atomic_load_n(&g_subj_reanchor_seq, __ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&g_subj_af_active, __ATOMIC_ACQUIRE) &&
+                rseq != g_worker_reanchor_seq &&
+                __atomic_load_n(&g_subj_reanchor_gen, __ATOMIC_ACQUIRE) == fgen) {
+                g_worker_reanchor_seq = rseq;
+                int32_t rx = __atomic_load_n(&g_subj_reanchor_x, __ATOMIC_RELAXED);
+                int32_t ry = __atomic_load_n(&g_subj_reanchor_y, __ATOMIC_RELAXED);
+                int32_t rw = __atomic_load_n(&g_subj_reanchor_w, __ATOMIC_RELAXED);
+                int32_t rh = __atomic_load_n(&g_subj_reanchor_h, __ATOMIC_RELAXED);
+                int32_t ex = rx - r.norm_x; if (ex < 0) ex = -ex;
+                int32_t ey = ry - r.norm_y; if (ey < 0) ey = -ey;
+                if (r.state != X2D_TRK_LOCKED || ex > 350 || ey > 350) {
+                    /* Tracker drifted or lost target: hard re-anchor onto fresh YOLO11n aim point */
+                    afc_tracker_init(&g_tracker, &g_work_frame, rx, ry, rw, rh);
+                    r.state = X2D_TRK_LOCKED;
+                    r.norm_x = rx;
+                    r.norm_y = ry;
+                    r.moved = 1;
+                } else if (ex > 80 || ey > 80) {
+                    /* Smooth 40% pull toward YOLO11n center for zero-jitter drift correction */
+                    float tx = ((float)rx / 10000.0f) * (float)(X2D_TRK_W - 1);
+                    float ty = ((float)ry / 10000.0f) * (float)(X2D_TRK_H - 1);
+                    g_tracker.cx = g_tracker.cx * 0.60f + tx * 0.40f;
+                    g_tracker.cy = g_tracker.cy * 0.60f + ty * 0.40f;
+                    g_tracker.filt_x = g_tracker.filt_x * 0.60f + tx * 0.40f;
+                    g_tracker.filt_y = g_tracker.filt_y * 0.60f + ty * 0.40f;
+                    r.norm_x = (r.norm_x * 60 + rx * 40) / 100;
+                    r.norm_y = (r.norm_y * 60 + ry * 40) / 100;
+                    r.moved = 1;
+                }
+            }
             uint64_t dt = now_us() - t0;
             uint32_t dt32 = dt > 1000000ULL ? 1000000u : (uint32_t)dt;
             __atomic_store_n(&g_tel_last_us, dt32, __ATOMIC_RELAXED);
@@ -803,6 +1141,173 @@ static void *tracker_worker_thread(void *unused) {
             }
             __atomic_add_fetch(&g_tel_frames_ok, 1, __ATOMIC_RELAXED);
         }
+    }
+    return NULL;
+}
+
+/* Dedicated low-priority YOLO11n FP16 Pet & Vehicle/Aircraft detector worker thread.
+ * Lazily dlopen()s libx2d_subject_det.so ONLY when at least one toggle is enabled,
+ * and unloads the model immediately when both toggles are turned off. */
+static void *subject_det_thread(void *unused) {
+    (void)unused;
+    setpriority(PRIO_PROCESS, 0, 10);
+
+    void *det_lib = NULL;
+    void *det_ctx = NULL;
+    x2d_subdet_create_fn fn_create = NULL;
+    x2d_subdet_destroy_fn fn_destroy = NULL;
+    x2d_subdet_detect_nv12_fn fn_detect = NULL;
+    int load_failed = 0;
+
+    pthread_mutex_lock(&g_subj_trk_mtx);
+    x2d_subj_tracker_reset(&g_subj_trk);
+    pthread_mutex_unlock(&g_subj_trk_mtx);
+
+    for (;;) {
+        int do_frame = 0;
+        int do_unload = 0;
+        pthread_mutex_lock(&g_subj_frame_mtx);
+        while (!g_subj_slot_ready && !g_subj_wake_unload) {
+            pthread_cond_wait(&g_subj_frame_cv, &g_subj_frame_mtx);
+        }
+        if (g_subj_wake_unload) {
+            g_subj_wake_unload = 0;
+            do_unload = 1;
+        }
+        if (g_subj_slot_ready) {
+            memcpy(g_subj_work_y, g_subj_slot_y, sizeof(g_subj_work_y));
+            memcpy(g_subj_work_uv, g_subj_slot_uv, sizeof(g_subj_work_uv));
+            g_subj_work_crop = g_subj_slot_crop;
+            g_subj_slot_ready = 0;
+            do_frame = 1;
+        }
+        pthread_mutex_unlock(&g_subj_frame_mtx);
+
+        if (do_frame) {
+            __atomic_store_n(&g_subj_slot_busy, 0, __ATOMIC_RELEASE);
+        }
+
+        int face_mode = __atomic_load_n(&g_face_mode_enabled, __ATOMIC_ACQUIRE);
+        uint32_t mask = face_mode ? 0u : __atomic_load_n(&g_subj_mask, __ATOMIC_ACQUIRE);
+        if (mask == 0u || do_unload) {
+            if (det_ctx && fn_destroy) {
+                fn_destroy(det_ctx);
+                det_ctx = NULL;
+            }
+            load_failed = 0;
+            __atomic_store_n(&g_tel_subj_ready, 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_tel_subj_count, 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_tel_subj_locked, 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_tel_subj_zoom, 0u, __ATOMIC_RELAXED);
+            pthread_mutex_lock(&g_subj_frame_mtx);
+            g_subj_next_crop = x2d_subj_make_crop(5000, 5000, 10000);
+            pthread_mutex_unlock(&g_subj_frame_mtx);
+            pthread_mutex_lock(&g_subj_trk_mtx);
+            x2d_subj_tracker_reset(&g_subj_trk);
+            struct X2dSubjectBoxesMsg empty_msg;
+            x2d_subj_tracker_export(&g_subj_trk, 5000, 5000, ++g_subj_pub_seq, 0u,
+                                    now_us() / 1000ULL, face_mode ? 1u : 0u, 0u, 0u, &empty_msg);
+            pthread_mutex_unlock(&g_subj_trk_mtx);
+            publish_subject_boxes(&empty_msg);
+            continue;
+        }
+        if (!do_frame || __atomic_load_n(&g_exposing, __ATOMIC_ACQUIRE)) continue;
+
+        /* Lazy-load libx2d_subject_det.so and YOLO11n model on first enabled frame */
+        if (!det_ctx && !load_failed) {
+            if (!det_lib) {
+                det_lib = dlopen(X2D_SUBJ_DET_LIB, RTLD_LOCAL | RTLD_NOW);
+                if (det_lib) {
+                    fn_create  = (x2d_subdet_create_fn)dlsym(det_lib, "x2d_subdet_create");
+                    fn_destroy = (x2d_subdet_destroy_fn)dlsym(det_lib, "x2d_subdet_destroy");
+                    fn_detect  = (x2d_subdet_detect_nv12_fn)dlsym(det_lib, "x2d_subdet_detect_nv12");
+                }
+            }
+            if (fn_create && fn_destroy && fn_detect) {
+                det_ctx = fn_create(X2D_SUBJ_MODEL_PARAM, X2D_SUBJ_MODEL_BIN, 2);
+            }
+            if (!det_ctx) {
+                load_failed = 1;
+                __atomic_store_n(&g_tel_subj_ready, 0u, __ATOMIC_RELAXED);
+                continue;
+            }
+            __atomic_store_n(&g_tel_subj_ready, 1u, __ATOMIC_RELAXED);
+        }
+        if (!det_ctx || !fn_detect) continue;
+
+        /* Adaptive resolution: 320x320 while searching/idle (~11.4 FPS, higher distant recall),
+         * 256x256 during active AF-C tracking (~16.2 FPS, faster lock-on & re-anchor).
+         * Base floor 0.22 (size/class-aware inside libx2d_subject_det.so + 2-frame confirmation). */
+        int afc_now = __atomic_load_n(&g_afc_session_active, __ATOMIC_ACQUIRE);
+        int target_sz = afc_now ? 256 : 320;
+        struct X2dSubjectDet dets[X2D_SUBJ_MAX_BOXES];
+        uint64_t t0 = now_us();
+        int ndets = fn_detect(det_ctx, g_subj_work_y, X2D_SUBJ_IN_W,
+                              g_subj_work_uv, X2D_SUBJ_IN_W,
+                              X2D_SUBJ_IN_W, X2D_SUBJ_IN_H,
+                              target_sz, mask, 220, dets, X2D_SUBJ_MAX_BOXES);
+        uint32_t infer_ms = (uint32_t)((now_us() - t0) / 1000ULL);
+        if (ndets < 0) continue;
+
+        /* Remap crop-relative boxes back to full-frame [0..10000] coordinates */
+        x2d_subj_remap_dets_from_crop(dets, ndets, &g_subj_work_crop);
+
+        int32_t ref_x = afc_now ? __atomic_load_n(&g_cur_roi_nx, __ATOMIC_RELAXED)
+                                : __atomic_load_n(&g_idle_af_x, __ATOMIC_RELAXED);
+        int32_t ref_y = afc_now ? __atomic_load_n(&g_cur_roi_ny, __ATOMIC_RELAXED)
+                                : __atomic_load_n(&g_idle_af_y, __ATOMIC_RELAXED);
+        uint32_t face_yield = (uint32_t)__atomic_load_n(&g_face_mode_enabled, __ATOMIC_ACQUIRE);
+
+        struct X2dSubjectBoxesMsg msg;
+        struct X2dSubjCropBox next_crop;
+        int have_reanchor = 0;
+        int32_t rx = 5000, ry = 5000, rw = 1000, rh = 1000;
+
+        pthread_mutex_lock(&g_subj_trk_mtx);
+        poll_subject_cmd_locked();
+        x2d_subj_tracker_update_roi(&g_subj_trk, dets, ndets, mask, &g_subj_work_crop);
+        next_crop = x2d_subj_plan_next_crop(&g_subj_trk, ref_x, ref_y, afc_now, ++g_subj_frame_idx);
+        x2d_subj_tracker_export(&g_subj_trk, ref_x, ref_y, ++g_subj_pub_seq, mask,
+                                now_us() / 1000ULL, face_yield, infer_ms, 1u, &msg);
+        if (afc_now && !face_yield && __atomic_load_n(&g_subj_af_active, __ATOMIC_ACQUIRE)) {
+            uint32_t target_id = g_subj_trk.active_af_id;
+            if (target_id == 0u && g_subj_trk.locked_id != 0u) target_id = g_subj_trk.locked_id;
+            for (int s = 0; s < X2D_SUBJ_TRACK_SLOTS; ++s) {
+                if (g_subj_trk.slots[s].active && g_subj_trk.slots[s].confirmed &&
+                    g_subj_trk.slots[s].track_id == target_id &&
+                    g_subj_trk.slots[s].miss_frames == 0) {
+                    rx = g_subj_trk.slots[s].aim_x;
+                    ry = g_subj_trk.slots[s].aim_y;
+                    rw = x2d_trk_clampi(g_subj_trk.slots[s].x2 - g_subj_trk.slots[s].x1, 600, 3500);
+                    rh = x2d_trk_clampi(g_subj_trk.slots[s].y2 - g_subj_trk.slots[s].y1, 600, 3500);
+                    have_reanchor = 1;
+                    break;
+                }
+            }
+        }
+        uint32_t cur_locked = g_subj_trk.locked_id;
+        pthread_mutex_unlock(&g_subj_trk_mtx);
+
+        pthread_mutex_lock(&g_subj_frame_mtx);
+        g_subj_next_crop = next_crop;
+        pthread_mutex_unlock(&g_subj_frame_mtx);
+        __atomic_store_n(&g_tel_subj_zoom, next_crop.is_zoomed ? 1u : 0u, __ATOMIC_RELAXED);
+
+        if (have_reanchor) {
+            uint32_t cur_gen = __atomic_load_n(&g_session_gen, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&g_subj_reanchor_x, rx, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_subj_reanchor_y, ry, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_subj_reanchor_w, rw, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_subj_reanchor_h, rh, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_subj_reanchor_gen, cur_gen, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_subj_reanchor_seq, 1u, __ATOMIC_RELEASE);
+        }
+
+        __atomic_add_fetch(&g_tel_subj_frames, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_tel_subj_count, msg.count, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_tel_subj_infer_ms, infer_ms, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_tel_subj_locked, cur_locked, __ATOMIC_RELAXED);
+        publish_subject_boxes(&msg);
     }
     return NULL;
 }
@@ -853,7 +1358,7 @@ static int find_modules_cb(struct dl_phdr_info *info, size_t size, void *data) {
 }
 
 static void publish_telemetry(int rc, int enabled) {
-    char text[640];
+    char text[896];
     struct X2dRoiSharpness sh;
     memset(&sh, 0, sizeof(sh));
     x2d_afc_track_get_sharpness(&sh);
@@ -864,7 +1369,9 @@ static void publish_telemetry(int rc, int enabled) {
         "\"srcW\":%d,\"srcH\":%d,\"lastUs\":%u,\"maxUs\":%u,"
         "\"scoreMilli\":%d,\"psrCenti\":%d,\"outX\":%d,\"outY\":%d,"
         "\"roiHfLf\":%u,\"roiSml\":%u,\"roiLuma\":%u,\"roiValid\":%d,\"roiHiRes\":%d,"
-        "\"roiAniso\":%u,\"roiMotion\":%u,\"panEvents\":%u}\n",
+        "\"roiAniso\":%u,\"roiMotion\":%u,\"panEvents\":%u,"
+        "\"faceMode\":%d,\"subjMask\":%u,\"subjReady\":%u,\"subjFrames\":%u,\"subjCount\":%u,"
+        "\"subjInferMs\":%u,\"subjLocked\":%u,\"subjAfId\":%u,\"subjZoom\":%u}\n",
         rc == 0 ? "true" : "false", rc, getpid(), enabled,
         __atomic_load_n(&g_track_active, __ATOMIC_RELAXED),
         __atomic_load_n(&g_tel_state, __ATOMIC_RELAXED),
@@ -886,7 +1393,16 @@ static void publish_telemetry(int rc, int enabled) {
         __atomic_load_n(&g_tel_out_y, __ATOMIC_RELAXED),
         sh.hf_lf_milli, sh.norm_sml_milli, sh.mean_luma, sh.valid, sh.high_res,
         sh.anisotropy_milli, sh.frame_motion_milli,
-        __atomic_load_n(&g_tel_pan_events, __ATOMIC_RELAXED));
+        __atomic_load_n(&g_tel_pan_events, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_face_mode_enabled, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_subj_mask, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_tel_subj_ready, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_tel_subj_frames, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_tel_subj_count, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_tel_subj_infer_ms, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_tel_subj_locked, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_tel_subj_af_id, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_tel_subj_zoom, __ATOMIC_RELAXED));
     if (len <= 0 || (size_t)len >= sizeof(text)) return;
     int fd = open("/tmp/x2d-afc-track.next", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
     if (fd >= 0) {
@@ -960,10 +1476,14 @@ static int attach_all(void) {
     fn_exposure_status    = (int (*)(const void *))(cs_base + CS_FN_EXPOSURE_STATUS);
     fn_in_session         = (int (*)(const void *))(cs_base + CS_FN_IN_SESSION);
 
-    /* Start dedicated tracker worker BEFORE enabling hooks */
+    /* Start dedicated tracker worker & subject detector worker BEFORE enabling hooks */
     pthread_t worker;
     if (pthread_create(&worker, NULL, tracker_worker_thread, NULL) != 0) return 41;
     pthread_detach(worker);
+
+    pthread_t subj_worker;
+    if (pthread_create(&subj_worker, NULL, subject_det_thread, NULL) != 0) return 42;
+    pthread_detach(subj_worker);
 
     struct { U addr; U orig; U hook; } slots[] = {
         { cs_base + CS_SLOT_START_SESSION,    cs_base + CS_FN_START_SESSION,    (U)hook_start_session },
@@ -1011,18 +1531,31 @@ static void *startup_thread(void *unused) {
 
     int enabled = afc_track_read_direct();
     __atomic_store_n(&g_config_enabled, enabled, __ATOMIC_RELEASE);
+    uint32_t subj_mask = x2d_subject_read_enabled_mask();
+    __atomic_store_n(&g_subj_mask, subj_mask, __ATOMIC_RELEASE);
 
     int rc = (!cs_base || !frwk_base) ? 1 : attach_all();
     publish_telemetry(rc, enabled);
     if (rc != 0) return NULL;
 
     int last_enabled = enabled;
+    uint32_t last_eff_subj = __atomic_load_n(&g_face_mode_enabled, __ATOMIC_ACQUIRE) ? 0u : subj_mask;
     uint32_t last_sig = 0;
     for (;;) {
         struct timespec ts = {0, 250000000};
         nanosleep(&ts, NULL);
         int latest = afc_track_read_direct();
         __atomic_store_n(&g_config_enabled, latest, __ATOMIC_RELEASE);
+        uint32_t latest_subj = x2d_subject_read_enabled_mask();
+        __atomic_store_n(&g_subj_mask, latest_subj, __ATOMIC_RELEASE);
+        int latest_face_mode = __atomic_load_n(&g_face_mode_enabled, __ATOMIC_ACQUIRE);
+        uint32_t latest_eff = latest_face_mode ? 0u : latest_subj;
+        if (last_eff_subj != 0u && latest_eff == 0u) {
+            pthread_mutex_lock(&g_subj_frame_mtx);
+            g_subj_wake_unload = 1;
+            pthread_cond_signal(&g_subj_frame_cv);
+            pthread_mutex_unlock(&g_subj_frame_mtx);
+        }
 
         uint32_t sig = __atomic_load_n(&g_tel_sessions, __ATOMIC_RELAXED) +
                        __atomic_load_n(&g_tel_afc_entries, __ATOMIC_RELAXED) +
@@ -1031,10 +1564,13 @@ static void *startup_thread(void *unused) {
                        __atomic_load_n(&g_tel_updates_sent, __ATOMIC_RELAXED) +
                        __atomic_load_n(&g_tel_face_defers, __ATOMIC_RELAXED) +
                        __atomic_load_n(&g_tel_map_fail, __ATOMIC_RELAXED) +
+                       __atomic_load_n(&g_tel_subj_frames, __ATOMIC_RELAXED) +
+                       (uint32_t)latest_face_mode +
                        (__atomic_load_n(&g_sharp_seq, __ATOMIC_RELAXED) >> 1);
-        if (latest != last_enabled || sig != last_sig) {
+        if (latest != last_enabled || latest_eff != last_eff_subj || sig != last_sig) {
             publish_telemetry(0, latest);
             last_enabled = latest;
+            last_eff_subj = latest_eff;
             last_sig = sig;
         }
     }

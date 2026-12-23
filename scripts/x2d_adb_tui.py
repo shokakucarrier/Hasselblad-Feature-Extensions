@@ -82,6 +82,9 @@ KNOWN_PAYLOAD_FILES: Dict[str, Tuple[str, str]] = {
     "libx2d_afc_phase.so": ("/system/lib64/libx2d_afc_phase.so", "644"),
     "libx2d_afc_roi.so": ("/system/lib64/libx2d_afc_roi.so", "644"),
     "libx2d_afc_track.so": ("/system/lib64/libx2d_afc_track.so", "644"),
+    "libx2d_subject_det.so": ("/system/lib64/libx2d_subject_det.so", "644"),
+    "yolo11n.ncnn.param": ("/system/etc/x2d-models/yolo11n.ncnn.param", "644"),
+    "yolo11n.ncnn.bin": ("/system/etc/x2d-models/yolo11n.ncnn.bin", "644"),
     "libx2d_godox_ttl.so": ("/system/lib64/libx2d_godox_ttl.so", "644"),
     "libx2d_esflash_hotshoe.so": ("/system/lib64/libx2d_esflash_hotshoe.so", "644"),
     "libx2d_quarter_native.so": ("/system/lib64/libx2d_quarter_native.so", "644"),
@@ -2074,7 +2077,7 @@ def op_uninstall(adb: AdbClient, assume_yes: bool = False, dry_run: bool = False
         "rm -f /system/etc/x2d-feature-mask /system/etc/x2d-ciallo.wav /system/etc/X2dShutterAnimation.qml /system/etc/X2dShutterAnimationHost.qml",
         "rm -f /system/etc/init/x2d-shutter-audio.rc /system/etc/init/x2d-esflash.rc",
         "rm -rf /system/bin/x2d-pixel-overclock /system/bin/x2d-native-disk400 /system/bin/x2d-multi-resolution /system/bin/x2d-raw-stack /system/bin/x2d-memory-manual-r17",
-        "rm -rf /system/etc/x2d-pixel-overclock /system/etc/x2d-multi-resolution /system/etc/x2d-raw-stack",
+        "rm -rf /system/etc/x2d-pixel-overclock /system/etc/x2d-multi-resolution /system/etc/x2d-raw-stack /system/etc/x2d-models",
         "rm -rf /tmp/x2d-* /blackbox/x2d-* /data/local/tmp/x2d_*; true",
         f"rm -rf {stage} && sync && mount -o remount,ro /system && echo UNINSTALL_OK",
     ])

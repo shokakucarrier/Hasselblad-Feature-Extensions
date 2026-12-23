@@ -1,6 +1,7 @@
 #include "liveview_preferences.hpp"
 #include "afc_preferences.hpp"
 #include "afc_tracking_preferences.hpp"
+#include "subject_preferences.hpp"
 #ifdef X2D_UI_PRODUCTION
 #define X2D_UI_INTERNAL_API __attribute__((visibility("hidden")))
 #else
@@ -110,6 +111,12 @@ struct MenuSession: x2dui::LocalHeap {
  x2dui::AfcPreferences afcPreferences;int afcLanguage=-1;
  static bool readAfc(void*p,int&mode,bool&confirmed){auto&s=*static_cast<MenuSession*>(p);mode=s.afcPreferences.mode();confirmed=s.afcPreferences.ready();return confirmed||s.afcPreferences.saving()||s.afcPreferences.error();}
  static bool writeAfc(void*p,int mode,uint64_t now){return static_cast<MenuSession*>(p)->afcPreferences.save(mode,now);}
+ x2dui::SubjectTogglePreferences petPreferences{X2D_PET_DETECT,"X2DPET1 "};int petLanguage=-1;
+ static bool readPet(void*p,int&enabled,bool&confirmed){auto&s=*static_cast<MenuSession*>(p);enabled=s.petPreferences.enabled();confirmed=s.petPreferences.ready();return confirmed||s.petPreferences.saving()||s.petPreferences.error();}
+ static bool writePet(void*p,int enabled,uint64_t now){return static_cast<MenuSession*>(p)->petPreferences.save(enabled,now);}
+ x2dui::SubjectTogglePreferences vehiclePreferences{X2D_VEHICLE_DETECT,"X2DVEH1 "};int vehicleLanguage=-1;
+ static bool readVehicle(void*p,int&enabled,bool&confirmed){auto&s=*static_cast<MenuSession*>(p);enabled=s.vehiclePreferences.enabled();confirmed=s.vehiclePreferences.ready();return confirmed||s.vehiclePreferences.saving()||s.vehiclePreferences.error();}
+ static bool writeVehicle(void*p,int enabled,uint64_t now){return static_cast<MenuSession*>(p)->vehiclePreferences.save(enabled,now);}
  X2dFlashClient flashClient{};x2dui::FlashExposure observedExposure{};x2dui::FlashTiming flashTiming{};const unsigned featureMask=x2d_native_feature_mask(std::getenv(X2D_NATIVE_UI_FEATURE_ENV));UiTickTiming timing;UiImage image;x2dui::AbiViewProfile api;x2dui::MenuProfile menu;uint64_t now=0,lastObservation=0;int refs=1;bool running=false,closed=false;
  x2dui::PlaybackAttachment playback;x2dui::StockMetrics metrics;x2dui::PixelRuntimeService pixel;x2dui::AboutAttachment about;x2dui::PlaybackSampler sampler;X2dPassiveOutput*passive=nullptr;DriveIntegration*drive=nullptr;x2dui::ScreenAttachment*screen=nullptr;x2dui::ScreenModeAttachment*screenMode=nullptr;x2dui::FacePopupAttachment*facePopup=nullptr;void*faceRoot=nullptr;x2dui::FaceLiveAttachment*faceLive=nullptr;bool faceClosing=false;x2dui::FocusAttachment*focusPopup=nullptr;void*focusRoot=nullptr;X2dUiReceiptWorker*receipt=nullptr;void*receiptRoot=nullptr;void*capRoot=nullptr;void*screenRoot=nullptr;int screenLanguage=-1;bool aboutHooks=false;
  static bool validate_vtable(void*opaque,const void*table,const void*fn){auto*i=static_cast<UiImage*>(opaque);auto t=reinterpret_cast<uintptr_t>(table),f=reinterpret_cast<uintptr_t>(fn);return t>=i->base&&f>=i->base&&ui_range(i,t-i->base,sizeof(void*),PF_R)&&ui_range(i,f-i->base,4,PF_R|PF_X);}
@@ -131,11 +138,15 @@ struct MenuSession: x2dui::LocalHeap {
   if(!faceLive){auto*hints=reinterpret_cast<void*(*)()>(image.base+face_style_functions[0].address)();int drag=hints?reinterpret_cast<int(*)(const void*)>(image.base+face_style_functions[1].address)(hints):-1;
    if(drag>=0&&drag<=1024){void*mem=std::malloc(sizeof(x2dui::FaceLiveAttachment));if(mem){auto*io=x2d_face_io_create();if(io)faceLive=new(mem)x2dui::FaceLiveAttachment(x2dui::abi_view_api(&api),&api,stock(),menu,binding_profile(image.base),signals(),face_live_profile(image.base),screen_key_profile(image.base),key_map_profile(image.base),io,double(drag));else std::free(mem);}}
   }
-  if(faceLive)faceLive->tick(root,now);
+  if(faceLive){
+   const uint32_t smask=(petPreferences.enabled()?1u:0u)|(vehiclePreferences.enabled()?2u:0u);
+   faceLive->set_subject_enabled_mask(smask);
+   faceLive->tick(root,now);
+  }
   if(!facePopup){x2dui::FacePopupStyle style;style.scale=m.scale;style.scaleX=m.drive.scaleX;style.scaleY=m.drive.scaleY;style.headerHeight=m.settings.headerHeight;style.foreground=m.settings.foreground;void*mem=std::malloc(sizeof(x2dui::FacePopupAttachment));if(mem){facePopup=new(mem)x2dui::FacePopupAttachment(x2dui::abi_view_api(&api),stock(),menu,binding_profile(image.base),signals(),face_factory_profile(image.base),face_popup_profile(image.base),style);if(!facePopup->configure_keys(screen_key_profile(image.base),key_map_profile(image.base)))closeFace();}}
   int64_t active=0;bool touch=factory_read(factory_proxy_profile(image.base),x2dui::FactoryField::ScreensActive,active)&&active!=2;if(facePopup)facePopup->tick(root,now,w,h,touch);
  }
- void closeScreen(){liveviewLanguage=-1;afcLanguage=-1;screenRoot=nullptr;screenLanguage=-1;if(screen){screen->~ScreenAttachment();std::free(screen);screen=nullptr;}if(screenMode){screenMode->~ScreenModeAttachment();std::free(screenMode);screenMode=nullptr;}}
+ void closeScreen(){liveviewLanguage=-1;afcLanguage=-1;petLanguage=-1;vehicleLanguage=-1;screenRoot=nullptr;screenLanguage=-1;if(screen){screen->~ScreenAttachment();std::free(screen);screen=nullptr;}if(screenMode){screenMode->~ScreenModeAttachment();std::free(screenMode);screenMode=nullptr;}}
  void screenTick(void*root,const x2dui::StockMetricsSnapshot&m,double w,double h){
   if(screenRoot!=root){closeScreen();screenRoot=root;}
   if(!screen){x2dui::ScreenControlStyle style;style.rowHeight=m.settings.rowHeight;style.left=m.settings.leftMargin;style.right=m.settings.rightMargin;style.labelFont=m.settings.labelFont;style.valueFont=m.settings.valueFont;style.descriptionFont=32*m.scale;style.selectorLeft=m.settings.selectorLeft;style.selectorRight=m.settings.selectorRight;style.selectorTop=m.settings.selectorTop;style.selectorBottom=m.settings.selectorBottom;style.visibleChoices=m.settings.visibleChoices;style.background=m.settings.background;style.foreground=m.settings.foreground;style.highlight=m.settings.highlight;style.border=m.settings.border;
@@ -147,6 +158,8 @@ struct MenuSession: x2dui::LocalHeap {
   }
   liveviewPreferences.tick(now);
   afcPreferences.tick(now);
+  petPreferences.tick(now);
+  vehiclePreferences.tick(now);
   if(screen&&language<=10&&int(language)!=liveviewLanguage){x2dui::TranslationProfile tp;tp.translate=reinterpret_cast<decltype(tp.translate)>(image.base+translation_function.address);tp.deallocate=menu.deallocate;
    auto title=x2dui::factory_liveview_title(language);x2dui::UiText values[7];const char16_t*labels[7];bool valid=title.valid();for(unsigned i=0;i<7;i++){values[i]=x2dui::factory_liveview_choice(tp,i);valid=valid&&values[i].valid()&&!values[i].empty();labels[i]=values[i].data();}
    if(valid&&screen->configure_liveview({this,readLiveview,writeLiveview},title.data(),labels))liveviewLanguage=int(language);
@@ -154,6 +167,14 @@ struct MenuSession: x2dui::LocalHeap {
   if(screen&&language<=10&&int(language)!=afcLanguage){
    auto title=x2dui::factory_afc_title(language);x2dui::UiText values[3];const char16_t*labels[3];bool valid=title.valid();for(unsigned i=0;i<3;i++){values[i]=x2dui::factory_afc_choice(language,i);valid=valid&&values[i].valid()&&!values[i].empty();labels[i]=values[i].data();}
    if(valid&&screen->configure_afc({this,readAfc,writeAfc},title.data(),labels))afcLanguage=int(language);
+  }
+  if(screen&&language<=10&&int(language)!=petLanguage){
+   auto title=x2dui::factory_pet_detect_title(language);x2dui::UiText values[2];const char16_t*labels[2];bool valid=title.valid();for(unsigned i=0;i<2;i++){values[i]=x2dui::factory_afc_tracking_choice(language,i);valid=valid&&values[i].valid()&&!values[i].empty();labels[i]=values[i].data();}
+   if(valid&&screen->configure_pet_detect({this,readPet,writePet},title.data(),labels))petLanguage=int(language);
+  }
+  if(screen&&language<=10&&int(language)!=vehicleLanguage){
+   auto title=x2dui::factory_vehicle_detect_title(language);x2dui::UiText values[2];const char16_t*labels[2];bool valid=title.valid();for(unsigned i=0;i<2;i++){values[i]=x2dui::factory_afc_tracking_choice(language,i);valid=valid&&values[i].valid()&&!values[i].empty();labels[i]=values[i].data();}
+   if(valid&&screen->configure_vehicle_detect({this,readVehicle,writeVehicle},title.data(),labels))vehicleLanguage=int(language);
   }
   int64_t active=0;bool touch=factory_read(factory_proxy_profile(image.base),x2dui::FactoryField::ScreensActive,active)&&active!=2;
   if(screen)screen->tick(root,now,w,h,touch);if(screenMode){bool idle=!x2d_native_features_advanced(featureMask);
@@ -169,14 +190,14 @@ struct MenuSession: x2dui::LocalHeap {
  uint64_t capabilities(void*root)const {if(!root||closed)return 0;uint64_t mask=16;if(aboutHooks)mask|=64;if(pixel.ready_context())mask|=2|8;if(drive)mask|=4;if(screen&&screenMode&&screen->hooks_ready()&&screenMode->hooks_ready())mask|=32;if(facePopup&&facePopup->has_source()&&faceLive&&!faceClosing&&faceLive->hooks_ready())mask|=256;if(focusPopup&&focusPopup->has_source())mask|=512;if(passive)mask|=1024;if(receipt)mask|=2048;return mask;}
  void receiptTick(void*root){if(!receipt)return;if(receiptRoot!=root){x2d_ui_receipt_invalidate(receipt);receiptRoot=root;}X2dUiQuery q{};if(x2d_ui_receipt_take_query(receipt,&q)){uint64_t caps=capabilities(root);x2d_ui_receipt_reply(receipt,&q,closed?X2D_UI_STOPPED:((caps&x2d_native_required_capabilities(featureMask))==x2d_native_required_capabilities(featureMask)?X2D_UI_READY:X2D_UI_ATTACHING),caps,now);}}
  void observeUi(){if(!passive||now<lastObservation||now-lastObservation<500||now>UINT64_MAX-2000)return;lastObservation=now;auto*r=pixel.gui();bool page=r&&r->processing_item();char report[2048];const auto*fp=faceLive?&faceLive->session().point():nullptr;int n=std::snprintf(report,sizeof(report),"X2D_NATIVE_UI_OBSERVATION_V1 rawStackUI=3 popup=%u page=%u pageStatus=%u popupComponent=-1 pageCreated=%u routeVerified=0 parametersVerified=0 selectorVerified=0 iconVerified=0 factoryModel=%u\ndriveHooks=%u driveError=%u screenRows=%u screenMode=%u contextReady=%u selected_mask=%u sampled_ms=%llu\nfaceLive=%u facePopup=%u faceReady=%u faceTries=%u faceFound=%u faceStage=%u faceSnapshot=%u faceRc=%d faceFailures=%u faceDrag=%u faceSel=%u faceLocked=%u faceCount=%zu faceBlk=%u faceDispFail=%u faceRouteFail=%u faceSelAct=%u\nfocusRc=%d focusFailures=%u focusAttached=%u focusScans=%u\nscreenHooks=%u screenError=%d screenScans=%u screenModeHooks=%u screenModeError=%d screenModeState=%u screenModeClosed=%u\n",unsigned(drive&&drive->view.attached()),unsigned(page),unsigned(page),unsigned(page),unsigned(page),unsigned(drive!=nullptr),unsigned(drive&&drive->view.error()[0]),screen?screen->attached():0U,unsigned(screenMode!=nullptr),unsigned(pixel.ready_context()),featureMask,static_cast<unsigned long long>(now),unsigned(faceLive!=nullptr),unsigned(facePopup&&facePopup->has_source()),unsigned(faceLive&&faceLive->hooks_ready()),faceLive?faceLive->attempts():0U,faceLive?faceLive->found_mask():0U,faceLive?faceLive->stage():0U,faceLive?faceLive->snapshot_stage():0U,faceLive?faceLive->last_rc():0,faceLive?faceLive->failures():0U,unsigned(fp&&fp->can_drag()),unsigned(fp&&fp->selector_only()),unsigned(fp&&fp->state().personLocked),fp?fp->snapshot().count:size_t(0),unsigned(faceLive&&faceLive->is_blocked()),faceLive?faceLive->session().dispatch_failures():0U,faceLive?faceLive->route_failures():0U,unsigned(fp&&fp->snapshot().selectionActive),focusPopup?focusPopup->last_rc():0,focusPopup?focusPopup->failures():0U,unsigned(focusPopup&&focusPopup->attached()),focusPopup?focusPopup->scans():0U,unsigned(screen&&screen->hooks_ready()),screen?screen->error():0,screen?screen->scans():0U,unsigned(screenMode&&screenMode->hooks_ready()),screenMode?screenMode->error():0,unsigned(screenMode&&screenMode->has_state()),unsigned(screenMode&&screenMode->closed()));if(n>0&&size_t(n)<sizeof(report)){int f=std::snprintf(report+n,sizeof(report)-size_t(n),"flashReady=%u flashPending=%u flashProfile=%u flashDelayUs=%u flashRequested=%u flashSampling=%u flashFault=%u flashError=%u flashErrno=%u flashExposureValid=%u flashElectronic=%u flashDepth=%lld flashTv=%lld\n",unsigned(flashClient.ready),unsigned(flashClient.pending||flashClient.queued),flashClient.state.profile,flashClient.state.delay_us,flashClient.state.requested,flashClient.state.sampling,flashClient.state.fault,flashClient.state.error_code,flashClient.state.error_no,unsigned(observedExposure.valid),unsigned(observedExposure.electronic),(long long)observedExposure.depth,(long long)observedExposure.tv);if(f<=0||size_t(f)>=sizeof(report)-size_t(n))return;n+=f;int z=std::snprintf(report+n,sizeof(report)-size_t(n),"perfCount=%llu gapMaxUs=%llu tickMaxUs=%llu playbackAboutUs=%llu metricsUs=%llu pixelUs=%llu driveUs=%llu screenUs=%llu faceUs=%llu focusUs=%llu samplerUs=%llu discoveryUs=%llu driveViewUs=%llu driveProxyUs=%llu driveIntentUs=%llu driveActionUs=%llu guardFlashUs=%llu rootSelectUs=%llu\n",(unsigned long long)timing.count,(unsigned long long)timing.gapMax,(unsigned long long)timing.maximum[0],(unsigned long long)timing.maximum[1],(unsigned long long)timing.maximum[3],(unsigned long long)timing.maximum[4],(unsigned long long)timing.maximum[5],(unsigned long long)timing.maximum[6],(unsigned long long)timing.maximum[7],(unsigned long long)timing.maximum[8],(unsigned long long)timing.maximum[9],(unsigned long long)timing.maximum[10],(unsigned long long)(drive?drive->timing.maximum[0]:0),(unsigned long long)(drive?drive->timing.maximum[1]:0),(unsigned long long)(drive?drive->timing.maximum[2]:0),(unsigned long long)(drive?drive->timing.maximum[3]:0),(unsigned long long)timing.maximum[11],(unsigned long long)timing.maximum[12]);if(z>0&&size_t(z)<sizeof(report)-size_t(n)&&x2d_passive_publish(passive,X2D_PASSIVE_UI,report,size_t(n+z),now+2000)){for(auto&v:timing.maximum)v=0;if(drive)for(auto&v:drive->timing.maximum)v=0;timing.count=timing.gapMax=0;}}}
- bool drain(){bool done=pixel.drain();if(!liveviewPreferences.drain())done=false;if(!afcPreferences.drain())done=false;if(!drainFace())done=false;if(receipt){if(x2d_ui_receipt_release(receipt))receipt=nullptr;else done=false;}if(passive){if(x2d_passive_release(passive))passive=nullptr;else done=false;}return done;}
+ bool drain(){bool done=pixel.drain();if(!liveviewPreferences.drain())done=false;if(!afcPreferences.drain())done=false;if(!petPreferences.drain())done=false;if(!vehiclePreferences.drain())done=false;if(!drainFace())done=false;if(receipt){if(x2d_ui_receipt_release(receipt))receipt=nullptr;else done=false;}if(passive){if(x2d_passive_release(passive))passive=nullptr;else done=false;}return done;}
  static void released(void*opaque){auto*s=static_cast<MenuSession*>(opaque);if(!--s->refs)delete s;}
  static void timer(void*opaque){auto*s=static_cast<MenuSession*>(opaque);if(s->closed){if(!s->drain())s->schedule();return;}if(!s->running)return;
   timespec t{};if(clock_gettime(CLOCK_MONOTONIC,&t)||t.tv_sec<0){s->running=false;return;}
   int rc=x2d_native_effect_menu_tick_v1(s,1,static_cast<uint64_t>(t.tv_sec)*1000+static_cast<uint64_t>(t.tv_nsec)/1000000);
   if(rc==2||rc==3){s->running=false;return;}s->schedule();
  }
- bool schedule(){bool faceActive=faceLive&&!faceClosing&&faceLive->hooks_ready()&&faceLive->session().point().snapshot().present&&(faceLive->session().point().snapshot().faceMode||faceLive->session().point().snapshot().eyeMode);++refs;if(!x2d_ui_schedule_image(&image,faceActive?16:50,timer,released,this))return true;released(this);running=false;return false;}
+ bool schedule(){bool faceActive=faceLive&&!faceClosing&&faceLive->hooks_ready()&&faceLive->session().point().snapshot().present&&(faceLive->session().point().snapshot().faceMode||faceLive->session().point().snapshot().eyeMode||faceLive->subject_active());++refs;if(!x2d_ui_schedule_image(&image,faceActive?16:50,timer,released,this))return true;released(this);running=false;return false;}
  // Fresh global window enumeration: no cached foreign QObject is dereferenced.
  void*root(){
   auto windows=reinterpret_cast<x2dui::AbiArray(*)()>(image.base+window_windows)();void*roots[32]{};unsigned count=0;
@@ -211,7 +232,7 @@ extern "C" X2D_UI_INTERNAL_API int x2d_native_effect_menu_tick_v1(void*handle,in
 }
 extern "C" X2D_UI_INTERNAL_API int x2d_native_effect_menu_close_v1(void*handle){
  if(!handle)return 1;auto*s=static_cast<MenuSession*>(handle);if(x2d_ui_recheck_image(&s->image)||!profile_valid(s->image))return 2;
- if(s->closed)return 1;s->closed=true;s->running=false;s->liveviewPreferences.stop();s->afcPreferences.stop();s->closeFace();s->closeFocus();s->closeScreen();s->closeDrive();delete s->drive;s->drive=nullptr;s->pixel.stop(s->root());x2d_ui_receipt_invalidate(s->receipt);x2d_ui_receipt_stop(s->receipt);x2d_passive_stop(s->passive);s->sampler.close();s->about.close();s->metrics.close();if(!s->drain())s->schedule();s->playback.close();MenuSession::released(s);return 0;
+ if(s->closed)return 1;s->closed=true;s->running=false;s->liveviewPreferences.stop();s->afcPreferences.stop();s->petPreferences.stop();s->vehiclePreferences.stop();s->closeFace();s->closeFocus();s->closeScreen();s->closeDrive();delete s->drive;s->drive=nullptr;s->pixel.stop(s->root());x2d_ui_receipt_invalidate(s->receipt);x2d_ui_receipt_stop(s->receipt);x2d_passive_stop(s->passive);s->sampler.close();s->about.close();s->metrics.close();if(!s->drain())s->schedule();s->playback.close();MenuSession::released(s);return 0;
 }
 // Explicit bootstrap from an already validated GUI-thread integration point.
 // No constructor is installed; module remains resident until all Qt slots release.
