@@ -274,6 +274,7 @@ void* x2d_subdet_create(const char* param_path, const char* bin_path, int thread
     ctx->threads = threads;
     ctx->net.opt.use_vulkan_compute = false;
     ctx->net.opt.num_threads = threads;
+    ctx->net.opt.openmp_blocktime = 0; /* Never busy-spin OpenMP threads (PREEMPT_RT LiveView safety) */
     ctx->net.opt.use_fp16_packed = true;
     ctx->net.opt.use_fp16_storage = true;
     ctx->net.opt.use_fp16_arithmetic = true;
