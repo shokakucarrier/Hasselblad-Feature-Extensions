@@ -17,6 +17,7 @@ extern int nanosleep(const struct TS*,struct TS*),clock_gettime(int,struct TS*);
 
 #include "afc_startup_order.h"
 #include "afc_response_config.h"
+#include "afc_dfd_shadow.h"
 
 struct DlInfo { U addr; const char *name; const void *phdr; unsigned short phnum; };
 extern int dl_iterate_phdr(int(*)(struct DlInfo*,U,void*),void*);
@@ -27,6 +28,7 @@ static U base;
 static int current_mode = X2D_AFC_MODE_DEFAULT;
 static struct AfcPhaseState phase_state;
 static struct AfcAeState ae_state;
+static struct X2dDfdShadowState dfd_state;
 static uint32_t ae_hook_seen = 0;
 static int32_t ae_hook_diag = 0;
 static uint32_t g_af_fps_centi = 0;
@@ -123,6 +125,11 @@ __attribute__((noinline)) static int hook_pdaf_run(int ch){
     afc_phase_on_pdaf(&phase_state,mode,us,defocus,conf_level,raw_conf,periodic_flag,
                       is_multi_depth,fdelta,imu,haf_state==0,cur_fv,cur_pos,
                       inf_pos,near_pos,trk_mov,roi_p);
+    /* Phase 1 read-only shadow DFD observer: zero motor/AF impact.
+     * Pass raw_conf (0..1000) gated by conf_level (rlt >= 2) — NOT conf_level (0..3)! */
+    uint32_t dfd_pdaf_conf = (conf_level >= 2u && raw_conf > 0) ? (uint32_t)raw_conf : 0u;
+    afc_dfd_shadow_on_frame(&dfd_state,us,cur_pos,inf_pos,near_pos,spf,
+                            defocus,dfd_pdaf_conf,periodic_flag,roi_p);
     return rc;
 }
 
@@ -174,6 +181,16 @@ __attribute__((noinline)) static void hook_set_peak_info(int ch,int alg,int peak
                                             dir_peak_thr,direct_thr,peak_thr,check_peak_min,
                                             pdaf_conf,raw_conf,periodic_flag,is_multi_depth,
                                             defocus,track_face_active(),spf,us);
+            /* Phase 2 DFD-assisted PDAF-blind fallback: ONLY fires when PDAF is genuinely blind/low-conf
+             * AND DFD has a fresh high-SNR medium/large blur measurement (zero interference when PDAF works!). */
+            if(conf<direct_thr&&(pdaf_conf<2u||raw_conf<35||periodic_flag!=0)){
+                int32_t dfd_pk=cur_pos;
+                if(afc_dfd_query_blind_pdaf_target(&dfd_state,us,cur_pos,inf_pos,near_pos,spf,&dfd_pk)){
+                    adj_peak=dfd_pk;
+                    conf=direct_thr;
+                    __atomic_add_fetch(&dfd_state.assist_jumps,1u,__ATOMIC_RELAXED);
+                }
+            }
             peak_pos=adj_peak;
         }
     }
@@ -249,6 +266,21 @@ __attribute__((noinline)) static int hook_goto_peak_refine(void *policy_ctx){
         *(int32_t*)(ctx+0xa0)=new_peak;
         *(uint32_t*)(ctx+0xa4)=0u;
         return 1;
+    }
+    /* Phase 2 in-flight DFD fallback when PDAF is blind during a large defocus hop */
+    if(conf_level<2u||raw_conf<35||periodic_flag!=0){
+        int32_t dfd_pk=cur_pos;
+        if(afc_dfd_query_blind_pdaf_target(&dfd_state,us,cur_pos,inf_pos,near_pos,spf,&dfd_pk)){
+            *(uint8_t*)(ctx+0x8c)=1u;
+            *(uint8_t*)(ctx+0x8d)=1u;
+            *(uint8_t*)(ctx+0x94)=110u;
+            *(int32_t*)(ctx+0x98)=dfd_pk;
+            *(uint32_t*)(ctx+0x9c)=1u;
+            *(int32_t*)(ctx+0xa0)=dfd_pk;
+            *(uint32_t*)(ctx+0xa4)=0u;
+            __atomic_add_fetch(&dfd_state.assist_inflight,1u,__ATOMIC_RELAXED);
+            return 1;
+        }
     }
     return rc;
 }
@@ -415,7 +447,11 @@ __attribute__((noinline)) static int attach(void){
 }
 
 static void publish_state(int r,int mode){
-    char text[1792];
+    char text[2304];
+    uint32_t dfd_pairs=__atomic_load_n(&dfd_state.pairs_total,__ATOMIC_RELAXED);
+    uint32_t dfd_mean_err_centi=dfd_pairs?((uint32_t)((dfd_state.sum_abs_err_fd/(double)dfd_pairs)*100.0+0.5)):0u;
+    uint32_t dfd_k2_milli=(uint32_t)(dfd_state.kappa2_ema*1000.0+0.5);
+    uint32_t dfd_spf_centi=(uint32_t)(dfd_state.last_spf*100.0+0.5);
     int len=snprintf(text,sizeof(text),
         "{\"protocol\":1,\"ready\":%s,\"reason\":%d,\"pid\":%d,\"mode\":%d,"
         "\"freshPhaseRequired\":true,\"lowInformationRetriggerGate\":true,\"pdafFirstDirect\":true,"
@@ -436,7 +472,10 @@ static void publish_state(int r,int mode){
         "\"motionBlurScore\":%u,\"lvShutterUs\":%u,"
         "\"lvAeBoosted\":%u,\"lvAeClamped\":%u,\"lvAeDiag\":%d,\"lvStockShuIdx\":%d,\"lvBoostShuIdx\":%d,"
         "\"lvStockAgcIdx\":%d,\"lvBoostAgcIdx\":%d,\"lvHwMinAgcIdx\":%d,\"lvAntflk\":%d,"
-        "\"lastPdafRawConf\":%d,\"lastPdafRlt\":%u,\"dirPeakThr\":%u,\"nativeParametersModified\":false}\n",
+        "\"lastPdafRawConf\":%d,\"lastPdafRlt\":%u,\"dirPeakThr\":%u,"
+        "\"dfdShadow\":true,\"dfdPhase2Assist\":true,\"dfdPairs\":%u,\"dfdDirOk\":%u,\"dfdWithin25\":%u,\"dfdWithin50\":%u,"
+        "\"dfdMeanErrFdCenti\":%u,\"dfdKappa2Milli\":%u,\"dfdCalibN\":%u,\"dfdSpfCenti\":%u,"
+        "\"dfdLastSig2Milli\":%u,\"dfdCsvRows\":%u,\"dfdAssistJumps\":%u,\"dfdAssistInflight\":%u,\"nativeParametersModified\":false}\n",
         r?"false":"true",r,getpid(),mode,
         __atomic_load_n(&g_pdaf_roi_expanded,__ATOMIC_RELAXED),
         phase_state.suppressed_low_info,phase_state.suppressed_deadband,
@@ -468,7 +507,18 @@ static void publish_state(int r,int mode){
         __atomic_load_n(&ae_state.last_boost_agc_idx,__ATOMIC_RELAXED),
         __atomic_load_n(&ae_state.last_hw_min_agc_idx,__ATOMIC_RELAXED),
         __atomic_load_n(&ae_state.last_antflk_eff,__ATOMIC_RELAXED),
-        phase_state.last_raw_conf,phase_state.last_conf_level,(unsigned)phase_state.last_dir_peak_thr);
+        phase_state.last_raw_conf,phase_state.last_conf_level,(unsigned)phase_state.last_dir_peak_thr,
+        dfd_pairs,
+        __atomic_load_n(&dfd_state.dir_ok,__ATOMIC_RELAXED),
+        __atomic_load_n(&dfd_state.within_25pct,__ATOMIC_RELAXED),
+        __atomic_load_n(&dfd_state.within_50pct,__ATOMIC_RELAXED),
+        dfd_mean_err_centi,dfd_k2_milli,
+        __atomic_load_n(&dfd_state.calib_samples,__ATOMIC_RELAXED),
+        dfd_spf_centi,
+        __atomic_load_n(&dfd_state.last_sigma2_milli,__ATOMIC_RELAXED),
+        __atomic_load_n(&dfd_state.csv_rows,__ATOMIC_RELAXED),
+        __atomic_load_n(&dfd_state.assist_jumps,__ATOMIC_RELAXED),
+        __atomic_load_n(&dfd_state.assist_inflight,__ATOMIC_RELAXED));
     if(len<=0||(U)len>=sizeof(text))return;
     int f=open("/tmp/x2d-afc-phase.next",0x88241,0644);
     if(f>=0){
@@ -487,6 +537,7 @@ __attribute__((noinline)) static void* startup(void*unused){
     }
     int mode=afc_response_read_direct();
     __atomic_store_n(&current_mode,mode,__ATOMIC_RELEASE);
+    afc_dfd_shadow_init(&dfd_state,1);
     /* Fail-safe optional load of 3D-Tracking backend (RTLD_NOW|RTLD_GLOBAL|RTLD_NODELETE = 0x1102) */
     void *trk_h=dlopen("/system/lib64/libx2d_afc_track.so",0x1102);
     void *sym=dlsym(trk_h?trk_h:(void*)0,"x2d_afc_track_last_move_us");
@@ -536,7 +587,12 @@ __attribute__((noinline)) static void* startup(void*unused){
                      __atomic_load_n(&ae_hook_seen,__ATOMIC_RELAXED)+
                      (uint32_t)__atomic_load_n(&ae_hook_diag,__ATOMIC_RELAXED)+
                      (uint32_t)__atomic_load_n(&ae_state.last_hw_min_agc_idx,__ATOMIC_RELAXED)+
-                     __atomic_load_n(&g_pdaf_roi_expanded,__ATOMIC_RELAXED);
+                     __atomic_load_n(&g_pdaf_roi_expanded,__ATOMIC_RELAXED)+
+                     __atomic_load_n(&dfd_state.pairs_total,__ATOMIC_RELAXED)+
+                     __atomic_load_n(&dfd_state.calib_samples,__ATOMIC_RELAXED)+
+                     __atomic_load_n(&dfd_state.csv_rows,__ATOMIC_RELAXED)+
+                     __atomic_load_n(&dfd_state.assist_jumps,__ATOMIC_RELAXED)+
+                     __atomic_load_n(&dfd_state.assist_inflight,__ATOMIC_RELAXED);
         if(latest!=last_mode||sum!=last_sum){
             publish_state(0,latest);
             last_mode=latest;

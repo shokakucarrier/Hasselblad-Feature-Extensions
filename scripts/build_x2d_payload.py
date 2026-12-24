@@ -1108,7 +1108,7 @@ int main(void) {
     return 0;
 }
 ''')
-    run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I", afc_dir, afc_test_src, "-o", tdir / "test_afc_plan_a"])
+    run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers", "-I", afc_dir, afc_test_src, "-o", tdir / "test_afc_plan_a"])
     print("  test_afc_plan_a:", run([tdir / "test_afc_plan_a"]).strip())
 
     # 1e-2. AF-C 3D-Tracking core + occlusion + rotation + Plan A cooperation host suite

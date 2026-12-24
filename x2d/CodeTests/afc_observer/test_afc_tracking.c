@@ -8,8 +8,11 @@
 #include <time.h>
 
 #include "afc_track_config.h"
+#include <fcntl.h>
+#include <unistd.h>
 #include "afc_tracker_core.h"
 #include "afc_phase_policy.h"
+#include "afc_dfd_shadow.h"
 
 static uint32_t rng_state = 0x12345678u;
 static uint32_t xorshift32(void) {
@@ -409,6 +412,112 @@ static void test_whip_horizontal_pan_and_60hz_lead(void) {
     printf("  [PASS] whip_horizontal_pan_and_60hz_lead (instant +18px pan + 60Hz predictive ROI lead)\n");
 }
 
+static void test_dfd_shadow_calibration_and_prediction(void) {
+    /* 1) Verify multi-scale blur sigma^2 increases monotonically with blur & is exposure-invariant */
+    const int W = 1944, H = 1248;
+    uint8_t *img_sharp = (uint8_t *)malloc((size_t)W * H);
+    uint8_t *img_dark  = (uint8_t *)malloc((size_t)W * H);
+    uint8_t *img_blur1 = (uint8_t *)malloc((size_t)W * H);
+    uint8_t *img_blur2 = (uint8_t *)malloc((size_t)W * H);
+    assert(img_sharp && img_dark && img_blur1 && img_blur2);
+
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            uint8_t v = (((x / 24) + (y / 24)) & 1) ? 200u : 40u;
+            img_sharp[y * W + x] = v;
+            img_dark[y * W + x]  = (uint8_t)(v / 2);
+        }
+    }
+    memcpy(img_blur1, img_sharp, (size_t)W * H);
+    for (int y = 580; y < 670; ++y) {
+        for (int x = 920; x < 1020; ++x) {
+            int s = 0;
+            for (int dy = -2; dy <= 2; ++dy)
+                for (int dx = -2; dx <= 2; ++dx)
+                    s += img_sharp[(y + dy) * W + (x + dx)];
+            img_blur1[y * W + x] = (uint8_t)(s / 25);
+        }
+    }
+    memcpy(img_blur2, img_blur1, (size_t)W * H);
+    for (int y = 580; y < 670; ++y) {
+        for (int x = 920; x < 1020; ++x) {
+            int s = 0;
+            for (int dy = -3; dy <= 3; ++dy)
+                for (int dx = -3; dx <= 3; ++dx)
+                    s += img_blur1[(y + dy) * W + (x + dx)];
+            img_blur2[y * W + x] = (uint8_t)(s / 49);
+        }
+    }
+
+    struct X2dRoiSharpness rs, rd, rb1, rb2;
+    assert(afc_compute_roi_sharpness(img_sharp, W, W, H, 5000, 5000, 1000, 1000, 100000ULL, &rs));
+    assert(afc_compute_roi_sharpness(img_dark,  W, W, H, 5000, 5000, 1000, 1000, 120000ULL, &rd));
+    assert(afc_compute_roi_sharpness(img_blur1, W, W, H, 5000, 5000, 1000, 1000, 140000ULL, &rb1));
+    assert(afc_compute_roi_sharpness(img_blur2, W, W, H, 5000, 5000, 1000, 1000, 160000ULL, &rb2));
+    assert(rs.dfd_valid && rd.dfd_valid && rb1.dfd_valid && rb2.dfd_valid);
+    assert(rb1.dfd_sigma2_milli > rs.dfd_sigma2_milli + 500u);
+    assert(rb2.dfd_sigma2_milli > rb1.dfd_sigma2_milli + 1500u);
+    int32_t exp_diff = (int32_t)rs.dfd_sigma2_milli - (int32_t)rd.dfd_sigma2_milli;
+    if (exp_diff < 0) exp_diff = -exp_diff;
+    assert(exp_diff < 350);
+
+    free(img_sharp); free(img_dark); free(img_blur1); free(img_blur2);
+
+    /* 2) Verify online kappa_fd^2 self-calibration and exact p* recovery */
+    struct X2dDfdShadowState st;
+    afc_dfd_shadow_init(&st, 0);
+    const double true_k2 = 0.025;
+    const double spf = 10.0;
+    const int32_t p_star = 1200;
+    const int32_t positions[6] = { 1000, 1050, 1100, 1150, 1400, 1340 };
+    uint64_t ts = 1000000ULL;
+    for (int i = 0; i < 6; ++i) {
+        ts += 40000ULL;
+        int32_t p = positions[i];
+        double dz_star = (double)(p - p_star) / spf;
+        double sig2 = 0.4 + true_k2 * dz_star * dz_star;
+        struct X2dRoiSharpness roi;
+        memset(&roi, 0, sizeof(roi));
+        roi.timestamp_us = ts - 5000ULL;
+        roi.valid = 1;
+        roi.high_res = 1;
+        roi.dfd_valid = 1;
+        roi.dfd_sigma2_milli = (uint32_t)(sig2 * 1000.0 + 0.5);
+        roi.anisotropy_milli = 1050u;
+        roi.frame_motion_milli = 10u;
+        roi.mean_luma = 120u;
+        afc_dfd_shadow_on_frame(&st, ts, p, 0, 3000, spf, p_star - p, 85u, 0, &roi);
+    }
+    assert(st.calib_samples >= 3);
+    assert(x2d_dfd_fabs(st.kappa2_ema - true_k2) < 0.004);
+    assert(st.pairs_total >= 2);
+    assert(st.dir_ok == st.pairs_total);
+    assert(st.within_25pct == st.pairs_total);
+
+    /* 3) Verify Phase 2 blind-PDAF DFD assist target (75% damped jump, consumed once) */
+    struct X2dDfdShadowState st2;
+    afc_dfd_shadow_init(&st2, 0); /* Starts with universal prior kappa2 = 0.0175 */
+    const double spf135 = 5.30;
+    struct X2dRoiSharpness r1, r2;
+    memset(&r1, 0, sizeof(r1)); memset(&r2, 0, sizeof(r2));
+    r1.timestamp_us = 2000000ULL; r1.valid = 1; r1.high_res = 1; r1.dfd_valid = 1;
+    r1.dfd_sigma2_milli = 6270u;  r1.anisotropy_milli = 1100u; r1.frame_motion_milli = 6u; r1.mean_luma = 110u;
+    r2.timestamp_us = 2033000ULL; r2.valid = 1; r2.high_res = 1; r2.dfd_valid = 1;
+    r2.dfd_sigma2_milli = 2180u;  r2.anisotropy_milli = 1100u; r2.frame_motion_milli = 6u; r2.mean_luma = 110u;
+    /* Simulate real XCD 135/2.8 rows 6-7 with PDAF completely blind (conf=0)! */
+    afc_dfd_shadow_on_frame(&st2, 2005000ULL, 1499, -50, 2500, spf135, 0, 0u, 1, &r1);
+    afc_dfd_shadow_on_frame(&st2, 2038000ULL, 1544, -50, 2500, spf135, 0, 0u, 1, &r2);
+    int32_t assist_pk = 0;
+    assert(afc_dfd_query_blind_pdaf_target(&st2, 2045000ULL, 1544, -50, 2500, spf135, &assist_pk) == 1);
+    /* True target was 1607; damped 75% jump from 1544 should land cleanly between 1575 and 1615! */
+    assert(assist_pk >= 1575 && assist_pk <= 1615);
+    /* Consumed once: immediate second query must return 0 */
+    assert(afc_dfd_query_blind_pdaf_target(&st2, 2046000ULL, 1544, -50, 2500, spf135, &assist_pk) == 0);
+
+    printf("  [PASS] dfd_shadow_calibration_and_prediction (k2=%.3f vs %.3f, pairs=%u, dirOk=%u, w25=%u, assistPk=%d)\n",
+           st.kappa2_ema, true_k2, st.pairs_total, st.dir_ok, st.within_25pct, assist_pk);
+}
+
 int main(void) {
     printf("=== X2D AF-C 3D-Tracking Host Verification ===\n");
     test_config_parser();
@@ -422,6 +531,7 @@ int main(void) {
     test_roi_sharpness_invariance_and_blur();
     test_plan_a_cooperation();
     test_whip_horizontal_pan_and_60hz_lead();
+    test_dfd_shadow_calibration_and_prediction();
     printf("ALL_AFC_3D_TRACKING_HOST_TESTS_PASS\n");
     return 0;
 }
