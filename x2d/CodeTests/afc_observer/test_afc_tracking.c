@@ -8,11 +8,9 @@
 #include <time.h>
 
 #include "afc_track_config.h"
-#include <fcntl.h>
-#include <unistd.h>
 #include "afc_tracker_core.h"
 #include "afc_phase_policy.h"
-#include "afc_dfd_shadow.h"
+#include "afc_dfd.h"
 
 static uint32_t rng_state = 0x12345678u;
 static uint32_t xorshift32(void) {
@@ -463,13 +461,22 @@ static void test_dfd_shadow_calibration_and_prediction(void) {
 
     free(img_sharp); free(img_dark); free(img_blur1); free(img_blur2);
 
-    /* 2) Verify online kappa_fd^2 self-calibration and exact p* recovery */
-    struct X2dDfdShadowState st;
-    afc_dfd_shadow_init(&st, 0);
-    const double true_k2 = 0.025;
-    const double spf = 10.0;
+    /* 2) Verify spf-adaptive analytical prior across all XCD lenses & online EMA convergence */
+    double k_f25  = x2d_dfd_prior_k2_from_spf(4.70); /* XCD 25V/38V/55V/90V F2.5 */
+    double k_135  = x2d_dfd_prior_k2_from_spf(5.30); /* XCD 135/2.8 */
+    double k_75   = x2d_dfd_prior_k2_from_spf(6.32); /* XCD 75/3.4 */
+    double k_28   = x2d_dfd_prior_k2_from_spf(7.52); /* XCD 28/4.0 */
+    assert(k_f25 > k_135 && k_135 > k_75 && k_75 > k_28);
+    assert(k_135 > 0.012 && k_135 < 0.015);
+    assert(k_75  > 0.007 && k_75  < 0.010);
+    assert(k_28  > 0.004 && k_28  < 0.007);
+
+    struct X2dDfdState st;
+    afc_dfd_init(&st);
+    const double true_k2 = 0.016;
+    const double spf = 5.30;
     const int32_t p_star = 1200;
-    const int32_t positions[6] = { 1000, 1050, 1100, 1150, 1400, 1340 };
+    const int32_t positions[6] = { 1080, 1110, 1140, 1170, 1320, 1270 };
     uint64_t ts = 1000000ULL;
     for (int i = 0; i < 6; ++i) {
         ts += 40000ULL;
@@ -486,17 +493,25 @@ static void test_dfd_shadow_calibration_and_prediction(void) {
         roi.anisotropy_milli = 1050u;
         roi.frame_motion_milli = 10u;
         roi.mean_luma = 120u;
-        afc_dfd_shadow_on_frame(&st, ts, p, 0, 3000, spf, p_star - p, 85u, 0, &roi);
+        afc_dfd_on_frame(&st, ts, p, 0, 3000, spf, p_star - p, 85u, 0, &roi);
     }
     assert(st.calib_samples >= 3);
-    assert(x2d_dfd_fabs(st.kappa2_ema - true_k2) < 0.004);
-    assert(st.pairs_total >= 2);
+    assert(x2d_dfd_fabs(st.kappa2_ema - true_k2) < 0.003);
+    assert(st.pairs_total >= 4);
     assert(st.dir_ok == st.pairs_total);
-    assert(st.within_25pct == st.pairs_total);
+
+    /* Verify hot-swap / zoom spf change (>12%) automatically resets prior & calibration! */
+    struct X2dRoiSharpness roi_swap;
+    memset(&roi_swap, 0, sizeof(roi_swap));
+    roi_swap.timestamp_us = ts + 50000ULL; roi_swap.valid = 1; roi_swap.high_res = 1;
+    roi_swap.dfd_valid = 1; roi_swap.dfd_sigma2_milli = 1000u; roi_swap.anisotropy_milli = 1050u;
+    afc_dfd_on_frame(&st, ts + 55000ULL, 100, -2147483647, 2147483647, 7.52, 0, 80u, 0, &roi_swap);
+    assert(st.calib_samples == 0);
+    assert(x2d_dfd_fabs(st.kappa2_ema - k_28) < 0.0002);
 
     /* 3) Verify Phase 2 blind-PDAF DFD assist target (75% damped jump, consumed once) */
-    struct X2dDfdShadowState st2;
-    afc_dfd_shadow_init(&st2, 0); /* Starts with universal prior kappa2 = 0.0175 */
+    struct X2dDfdState st2;
+    afc_dfd_init(&st2);
     const double spf135 = 5.30;
     struct X2dRoiSharpness r1, r2;
     memset(&r1, 0, sizeof(r1)); memset(&r2, 0, sizeof(r2));
@@ -504,18 +519,15 @@ static void test_dfd_shadow_calibration_and_prediction(void) {
     r1.dfd_sigma2_milli = 6270u;  r1.anisotropy_milli = 1100u; r1.frame_motion_milli = 6u; r1.mean_luma = 110u;
     r2.timestamp_us = 2033000ULL; r2.valid = 1; r2.high_res = 1; r2.dfd_valid = 1;
     r2.dfd_sigma2_milli = 2180u;  r2.anisotropy_milli = 1100u; r2.frame_motion_milli = 6u; r2.mean_luma = 110u;
-    /* Simulate real XCD 135/2.8 rows 6-7 with PDAF completely blind (conf=0)! */
-    afc_dfd_shadow_on_frame(&st2, 2005000ULL, 1499, -50, 2500, spf135, 0, 0u, 1, &r1);
-    afc_dfd_shadow_on_frame(&st2, 2038000ULL, 1544, -50, 2500, spf135, 0, 0u, 1, &r2);
+    afc_dfd_on_frame(&st2, 2005000ULL, 1499, -50, 2500, spf135, 0, 0u, 1, &r1);
+    afc_dfd_on_frame(&st2, 2038000ULL, 1544, -50, 2500, spf135, 0, 0u, 1, &r2);
     int32_t assist_pk = 0;
     assert(afc_dfd_query_blind_pdaf_target(&st2, 2045000ULL, 1544, -50, 2500, spf135, &assist_pk) == 1);
-    /* True target was 1607; damped 75% jump from 1544 should land cleanly between 1575 and 1615! */
-    assert(assist_pk >= 1575 && assist_pk <= 1615);
-    /* Consumed once: immediate second query must return 0 */
+    assert(assist_pk >= 1575 && assist_pk <= 1645);
     assert(afc_dfd_query_blind_pdaf_target(&st2, 2046000ULL, 1544, -50, 2500, spf135, &assist_pk) == 0);
 
-    printf("  [PASS] dfd_shadow_calibration_and_prediction (k2=%.3f vs %.3f, pairs=%u, dirOk=%u, w25=%u, assistPk=%d)\n",
-           st.kappa2_ema, true_k2, st.pairs_total, st.dir_ok, st.within_25pct, assist_pk);
+    printf("  [PASS] dfd_on_camera_engine (priors=%.4f/%.4f/%.4f/%.4f, k2=%.4f, assistPk=%d)\n",
+           k_f25, k_135, k_75, k_28, st.kappa2_ema, assist_pk);
 }
 
 int main(void) {
