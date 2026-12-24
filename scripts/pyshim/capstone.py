@@ -1,10 +1,13 @@
 # Minimal AArch64 Capstone shim backed by NDK 30 llvm-objdump via minimal ELF64 wrapper.
-import re, struct, subprocess, tempfile
+import os, re, shutil, struct, subprocess, tempfile
 from pathlib import Path
 
 CS_ARCH_ARM64 = 1
 CS_MODE_LITTLE_ENDIAN = 0
-LLVM_OBJDUMP = "/home/kaine/Android/Sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+_DEFAULT_OBJDUMP = "/home/kaine/Android/Sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+LLVM_OBJDUMP = os.environ.get("LLVM_OBJDUMP") or (
+    _DEFAULT_OBJDUMP if Path(_DEFAULT_OBJDUMP).exists() else (shutil.which("llvm-objdump") or "/usr/bin/llvm-objdump")
+)
 
 def _wrap_elf64_aarch64(code: bytes, vaddr: int) -> bytes:
     shstr = b"\x00.text\x00.shstrtab\x00"

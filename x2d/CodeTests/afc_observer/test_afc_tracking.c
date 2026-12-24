@@ -572,6 +572,77 @@ static void test_multizone_weighted_pdaf(void) {
            r.fused_peak, 1u, r.fused_peak);
 }
 
+static void test_anchor_drift_and_frozen_pdaf_guard(void) {
+    struct AfcPhaseState s;
+    memset(&s, 0, sizeof(s));
+    struct X2dRoiSharpness roi;
+    memset(&roi, 0, sizeof(roi));
+    roi.valid = 1;
+    roi.high_res = 1;
+    roi.anisotropy_milli = 1050u;
+    roi.mean_luma = 120u;
+
+    /* 1) Establish sharp locked anchor at lens_pos = 226 */
+    uint64_t t = 1000000ULL;
+    roi.timestamp_us = t;
+    roi.hf_lf_milli = 400u;
+    roi.hflf_best_milli = 400u;
+    roi.norm_sml_milli = 300u;
+    afc_phase_on_pdaf(&s, 0, t, 0, 2u, 64, 0, 0, 0.0f, 0, 1, 1000ULL, 226, 0, 1000, 0, &roi);
+    assert(s.locked_lens_pos_valid == 1 && s.locked_lens_pos == 226);
+
+    /* 2) Minor 10% LiveView HF/LF noise while ISP cur_fv stays >= 92% must remain quiet (no twitch) */
+    t += 33000ULL;
+    roi.timestamp_us = t;
+    roi.hf_lf_milli = 355u; /* 88.75% of 400 -> vetoed by isp_fv_sharp >= 92% */
+    roi.hflf_best_milli = 355u;
+    afc_phase_on_pdaf(&s, 0, t, -4, 2u, 64, 0, 0, 0.6f, 0, 1, 950ULL, 226, 0, 1000, 0, &roi);
+    assert(afc_phase_contrast_drop_mild(&s, t) == 0);
+
+    /* 3) Real 24% LiveView HF/LF drop (<78%) must NOT be masked by lagging ISP cur_fv */
+    t += 33000ULL;
+    roi.timestamp_us = t;
+    roi.hf_lf_milli = 300u; /* 75% of 400 */
+    roi.hflf_best_milli = 300u;
+    afc_phase_on_pdaf(&s, 0, t, -9, 2u, 64, 0, 0, 1.4f, 0, 1, 950ULL, 226, 0, 1000, 0, &roi);
+    assert(afc_phase_contrast_drop_mild(&s, t) == 1);
+
+    /* 4) Simulate same-direction micro-step drift (3 steps x 2 runs = 6 steps from anchor)
+     * with softening ROI sharpness: must disarm hot_tracking/z_pursuit, learn same-dir bias,
+     * and trigger 1-shot CDAF rescue even though single-run moved_steps < 6! */
+    memset(&s, 0, sizeof(s));
+    t = 2000000ULL;
+    roi.timestamp_us = t;
+    roi.hf_lf_milli = 400u; roi.hflf_best_milli = 400u; roi.norm_sml_milli = 300u;
+    afc_phase_on_pdaf(&s, 0, t, 0, 2u, 64, 0, 0, 0.0f, 0, 1, 1000ULL, 226, 0, 1000, 0, &roi);
+    /* Active run 1: 226 -> 222 (4 steps) */
+    t += 20000ULL; roi.timestamp_us = t;
+    afc_phase_on_pdaf(&s, 0, t, -4, 2u, 64, 0, 0, 1.4f, 0, 0, 990ULL, 226, 0, 1000, 0, &roi);
+    s.last_run_promoted_pdaf = 1;
+    s.last_direct_promo_us = t;
+    s.last_direct_sign = -1;
+    for (int f = 0; f < 3; ++f) {
+        t += 16000ULL; roi.timestamp_us = t; roi.hf_lf_milli = 360u; roi.hflf_best_milli = 360u;
+        afc_phase_on_pdaf(&s, 0, t, -4, 2u, 64, 0, 0, 1.4f, 0, 1, 960ULL, 222, 0, 1000, 0, &roi);
+    }
+    /* Active run 2: 222 -> 218 (4 steps, cumulative 8 steps from anchor 226, ROI down to 320 = 80%) */
+    t += 20000ULL; roi.timestamp_us = t;
+    afc_phase_on_pdaf(&s, 0, t, -4, 2u, 64, 0, 0, 1.4f, 0, 0, 950ULL, 222, 0, 1000, 0, &roi);
+    s.last_run_promoted_pdaf = 1;
+    s.last_direct_promo_us = t;
+    s.last_direct_sign = -1;
+    for (int f = 0; f < 3; ++f) {
+        t += 16000ULL; roi.timestamp_us = t; roi.hf_lf_milli = 320u; roi.hflf_best_milli = 320u;
+        afc_phase_on_pdaf(&s, 0, t, -4, 2u, 64, 0, 0, 1.4f, 0, 1, 930ULL, 218, 0, 1000, 0, &roi);
+    }
+    assert(s.cdaf_verify_needed == 1);
+    assert(s.pdaf_bias_sign == -1);
+    assert(s.last_direct_promo_us == 0);
+    assert(s.z_vel_streak == 0u);
+    printf("  [PASS] anchor_drift_and_frozen_pdaf_guard (bias_sign=%d, cdaf_rescue=%d)\n",
+           s.pdaf_bias_sign, s.cdaf_verify_needed);
+}
+
 int main(void) {
     printf("=== X2D AF-C 3D-Tracking Host Verification ===\n");
     test_config_parser();
@@ -587,6 +658,7 @@ int main(void) {
     test_whip_horizontal_pan_and_60hz_lead();
     test_dfd_shadow_calibration_and_prediction();
     test_multizone_weighted_pdaf();
+    test_anchor_drift_and_frozen_pdaf_guard();
     printf("ALL_AFC_3D_TRACKING_HOST_TESTS_PASS\n");
     return 0;
 }

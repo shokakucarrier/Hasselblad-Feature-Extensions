@@ -36,7 +36,6 @@ static uint32_t g_af_fps_centi = 0;
 static uint32_t g_afc_ready_ms = 0;
 static uint32_t g_afc_interval_ms = 0;
 static uint32_t g_pdaf_roi_expanded = 0;
-static struct AfcPdafRoi24 g_mz_aux[X2D_MZ_AUX_COUNT];
 static int g_mz_aux_ready = 0;
 static int g_mz_stock_appended = 0;
 static uint32_t g_mz_appends = 0;
@@ -375,25 +374,16 @@ __attribute__((noinline)) static int hook_ae_shu_iris_iso_ctrl(
     return rc;
 }
 
-/* Rev 19: Implicit 5-Zone Dynamic-Area PDAF hooks (pdaf_type3_roi + pdaf_type3_append_roi +
- * pdaf_type3_statistics). Keeps center slot 0 compact (>= 8% x 10%) and implicitly appends 4
- * surrounding aux zones (slots 1..4) on every AF-C frame so ~10-15 physical IMX461 PDAF points
- * are always active in hardware, with background outlier rejection & blind-center relay. */
-static inline void mz_append_aux_zones(int ch){
-    int (*orig_append)(int,const void*)=(int(*)(int,const void*))(base+PDAF_TYPE3_APPEND_ROI_OFFSET);
-    if(!__atomic_load_n(&g_mz_aux_ready,__ATOMIC_ACQUIRE)||
-       __atomic_load_n(&g_mz_stock_appended,__ATOMIC_ACQUIRE))return;
-    for(int k=0;k<X2D_MZ_AUX_COUNT;++k){
-        orig_append(ch,&g_mz_aux[k]);
-    }
-    __atomic_add_fetch(&g_mz_appends,1u,__ATOMIC_RELAXED);
-}
-
+/* Rev 20: Keep single-ROI compact expansion (>= 8% x 10% for sparse IMX461 Eye/Face AF), but
+ * NEVER call pdaf_type3_append_roi! Stock libaaa.so calculate_pdaf_stat:818 (0xcbe48: cmp w8, #2)
+ * hard-rejects roi_count >= 2 ("Currently, support is only implemented for 1 roi area. Exiting")
+ * and aborts PDAF stat computation completely, freezing defocus at its last value and causing
+ * endless same-direction motor walk while reporting green lock! */
 __attribute__((noinline)) static int hook_pdaf_type3_roi(int ch,const void *roi){
     int (*orig)(int,const void*)=(int(*)(int,const void*))(base+PDAF_TYPE3_ROI_OFFSET);
     __atomic_store_n(&g_mz_stock_appended,0,__ATOMIC_RELEASE);
+    __atomic_store_n(&g_mz_aux_ready,0,__ATOMIC_RELEASE);
     if(!roi||!active_afc_still(ch)){
-        __atomic_store_n(&g_mz_aux_ready,0,__ATOMIC_RELEASE);
         return orig(ch,roi);
     }
     struct AfcPdafRoi24 center;
@@ -403,20 +393,14 @@ __attribute__((noinline)) static int hook_pdaf_type3_roi(int ch,const void *roi)
            center.h>((const struct AfcPdafRoi24*)roi)->h+0.001f){
             __atomic_add_fetch(&g_pdaf_roi_expanded,1u,__ATOMIC_RELAXED);
         }
-        int rc=orig(ch,&center);
-        for(int k=0;k<X2D_MZ_AUX_COUNT;++k)g_mz_aux[k]=aux[k];
-        __atomic_store_n(&g_mz_aux_ready,1,__ATOMIC_RELEASE);
-        mz_append_aux_zones(ch);
-        return rc;
+        return orig(ch,&center);
     }
-    __atomic_store_n(&g_mz_aux_ready,0,__ATOMIC_RELEASE);
     return orig(ch,roi);
 }
 
 __attribute__((noinline)) static int hook_pdaf_type3_append_roi(int ch,const void *roi){
     int (*orig)(int,const void*)=(int(*)(int,const void*))(base+PDAF_TYPE3_APPEND_ROI_OFFSET);
     if(roi&&active_afc_still(ch)){
-        /* Stock firmware itself is appending ROIs (e.g., multi-face): defer slots 1..9 to stock */
         __atomic_store_n(&g_mz_stock_appended,1,__ATOMIC_RELEASE);
     }
     return orig(ch,roi);
@@ -424,13 +408,7 @@ __attribute__((noinline)) static int hook_pdaf_type3_append_roi(int ch,const voi
 
 __attribute__((noinline)) static int hook_pdaf_type3_statistics(int ch,void *stats){
     int (*orig)(int,void*)=(int(*)(int,void*))(base+PDAF_TYPE3_STATS_OFFSET);
-    int rc=orig(ch,stats);
-    /* Stock pdaf_type3_statistics clears slots 1..9 after calling pdaf_type3_set_multi_peak;
-     * immediately re-append our 4 implicit Dynamic-Area aux zones for the next 60Hz frame! */
-    if(active_afc_still(ch)){
-        mz_append_aux_zones(ch);
-    }
-    return rc;
+    return orig(ch,stats);
 }
 
 static int patch_slot(U slot_off,U orig_off,U replacement){
@@ -492,7 +470,7 @@ static void publish_state(int r,int mode){
         "{\"protocol\":1,\"ready\":%s,\"reason\":%d,\"pid\":%d,\"mode\":%d,"
         "\"freshPhaseRequired\":true,\"lowInformationRetriggerGate\":true,\"pdafFirstDirect\":true,"
         "\"cdafFvScoring\":true,\"pdafActiveIndep\":true,\"passiveContrastGate\":true,"
-        "\"lvShutterFloor\":true,\"motionBlurSoftGate\":true,\"zPursuit\":true,\"inFlightServo\":true,\"twoScaleEyePdaf\":true,\"gateRevision\":17,"
+        "\"lvShutterFloor\":true,\"motionBlurSoftGate\":true,\"zPursuit\":true,\"inFlightServo\":true,\"twoScaleEyePdaf\":true,\"gateRevision\":20,"
         "\"pdafRoiExpanded\":%u,"
         "\"suppressedLowInfo\":%u,\"suppressedDeadband\":%u,\"suppressedStaticCdaf\":%u,"
         "\"suppressedContrastHold\":%u,\"suppressedCooldown\":%u,\"suppressedPdafBias\":%u,"
@@ -512,7 +490,7 @@ static void publish_state(int r,int mode){
         "\"dfdActive\":true,\"dfdPairs\":%u,\"dfdDirOk\":%u,\"dfdMeanErrFdCenti\":%u,"
         "\"dfdPriorK2Milli\":%u,\"dfdK2Milli\":%u,\"dfdCalibN\":%u,\"dfdSpfCenti\":%u,"
         "\"dfdLastSig2Milli\":%u,\"dfdAssistJumps\":%u,\"dfdAssistInflight\":%u,"
-        "\"mzActive\":true,\"mzAppends\":%u,\"mzValidAux\":%u,\"mzWeightedFusions\":%u,"
+        "\"mzActive\":false,\"mzAppends\":%u,\"mzValidAux\":%u,\"mzWeightedFusions\":%u,"
         "\"mzOutliersRejected\":%u,\"mzCenterRelays\":%u,\"nativeParametersModified\":false}\n",
         r?"false":"true",r,getpid(),mode,
         __atomic_load_n(&g_pdaf_roi_expanded,__ATOMIC_RELAXED),

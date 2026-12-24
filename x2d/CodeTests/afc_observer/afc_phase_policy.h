@@ -143,6 +143,9 @@ struct AfcPhaseState {
     unsigned blur_contrast_streak;    /* Consecutive contrast-drop frames while blurred */
 
     int32_t pre_run_lens_pos;
+    int32_t locked_lens_pos;
+    int locked_lens_pos_valid;
+    unsigned frozen_pdaf_moves;
     unsigned idle_frames_since_run;
     int pdaf_trust_initialized;
     int32_t pdaf_trust;               /* 0..100 passive-contrast-graded PDAF accuracy score (starts at 60) */
@@ -356,7 +359,7 @@ static inline int afc_phase_contrast_drop_mild(const struct AfcPhaseState *s, ui
     int isp_fv_sharp = (s->locked_fv >= 20ULL && s->last_fv > 0ULL &&
                         s->last_fv * 100ULL >= s->locked_fv * 92ULL);
     if (roi_drop && isp_fv_sharp &&
-        (!roi_hires_ref || s->last_roi_hflf * 100u >= s->locked_roi_hflf * 60u)) {
+        (!roi_hires_ref || s->last_roi_hflf * 100u >= s->locked_roi_hflf * 78u)) {
         roi_drop = 0;
     }
     /* Rev 13 ROI-Primary Invariance: raw ISP cur_fv is an unnormalized sum that drops 30-50%
@@ -402,7 +405,7 @@ static inline int afc_phase_contrast_drop_strong(const struct AfcPhaseState *s, 
     int isp_fv_sharp = (s->locked_fv >= 20ULL && s->last_fv > 0ULL &&
                         s->last_fv * 100ULL >= s->locked_fv * 92ULL);
     if (roi_drop && isp_fv_sharp &&
-        (!roi_hires_ref || s->last_roi_hflf * 100u >= s->locked_roi_hflf * 55u)) {
+        (!roi_hires_ref || s->last_roi_hflf * 100u >= s->locked_roi_hflf * 72u)) {
         roi_drop = 0;
     }
     int roi_veto = roi_hires_ref &&
@@ -465,6 +468,9 @@ static inline void afc_phase_reset_session_scene(struct AfcPhaseState *s) {
     s->pre_run_roi_hflf_best = 0;
     s->pre_run_roi_sml = 0;
     s->pre_run_roi_luma = 0;
+    s->locked_lens_pos = 0;
+    s->locked_lens_pos_valid = 0;
+    s->frozen_pdaf_moves = 0;
     s->motion_blur_score = 0;
     s->blur_contrast_streak = 0;
     s->idle_frames_since_run = 0;
@@ -540,6 +546,15 @@ static inline void afc_phase_on_pdaf(struct AfcPhaseState *s, int mode, uint64_t
     int continuous = s->last_pdaf_us != 0 && now_us >= s->last_pdaf_us &&
                      (now_us - s->last_pdaf_us) <= 120000ULL;
 
+    int32_t prev_lens_pos = s->last_lens_pos;
+    int32_t lens_step_diff = cur_lens_pos - prev_lens_pos;
+    if (lens_step_diff < 0) lens_step_diff = -lens_step_diff;
+    if (continuous && lens_step_diff >= 3 && defocus != 0 &&
+        defocus == s->last_defocus && raw_conf == s->last_raw_conf) {
+        if (s->frozen_pdaf_moves < 100u) ++s->frozen_pdaf_moves;
+    } else if (defocus != s->last_defocus || raw_conf != s->last_raw_conf || !continuous) {
+        s->frozen_pdaf_moves = 0u;
+    }
     s->last_fv = cur_fv;
     s->last_lens_pos = cur_lens_pos;
     s->last_inf_pos = inf_pos;
@@ -756,6 +771,10 @@ static inline void afc_phase_on_pdaf(struct AfcPhaseState *s, int mode, uint64_t
                 s->locked_roi_sml = s->last_roi_sml;
                 s->locked_roi_luma = s->last_roi_luma;
             }
+            if (!s->locked_lens_pos_valid && (s->locked_fv >= 20ULL || s->locked_roi_hflf >= 30u)) {
+                s->locked_lens_pos = cur_lens_pos;
+                s->locked_lens_pos_valid = 1;
+            }
         }
         if (s->had_active_run) {
             if (s->idle_frames_since_run < 1000u) ++s->idle_frames_since_run;
@@ -793,6 +812,19 @@ static inline void afc_phase_on_pdaf(struct AfcPhaseState *s, int mode, uint64_t
                     int fv_cum_dropped = (!pursuit_ok && !roi_still_sharp && s->locked_fv >= 20ULL &&
                                           moved_steps >= 6 && cur_fv > 0ULL && cur_fv < s->pre_run_fv &&
                                           cur_fv * 100ULL < s->locked_fv * 82ULL);
+                    /* Rev 20: Anchor-based cumulative drift & frozen-PDAF guard.
+                     * Catches same-direction micro-step drift (even when moved_steps < 6 or z_pursuit
+                     * was fooled by the motor's own walk), disarms z_pursuit/hot_tracking, and learns
+                     * same-direction pdaf_bias_sign so CDAF rescue snaps back cleanly with ZERO twitch! */
+                    int32_t cum_drift = s->locked_lens_pos_valid ? (cur_lens_pos - s->locked_lens_pos) : 0;
+                    if (cum_drift < 0) cum_drift = -cum_drift;
+                    int anchor_roi_soft = (roi_eval && s->locked_roi_hflf >= 30u &&
+                                           s->last_roi_hflf * 100u < s->locked_roi_hflf * 84u);
+                    int anchor_fv_soft  = (s->locked_fv >= 20ULL && cur_fv > 0ULL &&
+                                           cur_fv * 100ULL < s->locked_fv * 84ULL);
+                    int cum_drift_soft = (!tracked_pan_ok && !blur_active && s->locked_lens_pos_valid &&
+                                          cum_drift >= 6 && (anchor_roi_soft || anchor_fv_soft));
+                    int frozen_pdaf_walk = (s->frozen_pdaf_moves >= 2u && moved_steps >= 3);
                     /* Under active motion blur, only reject if BOTH axes collapsed deeply (<62%)
                      * or PDAF itself confirms large residual defocus (>= 2.5 f-deltas). */
                     if (blur_active && (fv_dropped || roi_dropped || fv_cum_dropped)) {
@@ -814,15 +846,26 @@ static inline void afc_phase_on_pdaf(struct AfcPhaseState *s, int mode, uint64_t
                                       (roi_eval && s->last_roi_hflf * 100u >= s->pre_run_roi_hflf * 104u);
                     int fv_held_in_focus = (s->pre_run_fv >= 15ULL && cur_fv * 100ULL >= s->pre_run_fv * 95ULL &&
                                             fdelta < (t.deadband_fdelta * 1.40f));
-                    if (fv_dropped || roi_dropped || fv_cum_dropped) {
-                        /* PDAF direct jump made THIS SAME SCENE noticeably softer!
-                         * Request 1-shot CDAF rescue (with 380ms TTL) without permanently banning PDAF. */
+                    if (fv_dropped || roi_dropped || fv_cum_dropped || cum_drift_soft || frozen_pdaf_walk) {
+                        /* PDAF direct jump made THIS SAME SCENE noticeably softer (or drifted from anchor)!
+                         * Request 1-shot CDAF rescue (with 380ms TTL) and disarm runaway pursuit. */
                         s->pdaf_trust -= 20;
                         if (s->pdaf_trust < 25) s->pdaf_trust = 25;
                         s->cdaf_verify_needed = 1;
                         s->cdaf_verify_set_us = now_us;
                         s->soft_direct_streak = 0;
                         s->pdaf_consec_direct = 0;
+                        if (cum_drift_soft || frozen_pdaf_walk) {
+                            s->z_vel_streak = 0u;
+                            s->z_vel_sign = 0;
+                            s->z_eff_vel_sps = 0.0;
+                            s->last_direct_promo_us = 0;
+                            if (sign != 0) {
+                                s->pdaf_bias_sign = sign;
+                                s->pdaf_bias_fdelta = (fdelta > 2.0f ? fdelta : 2.0f) + 0.5f;
+                                s->pdaf_bias_until_us = now_us + 2000000ULL;
+                            }
+                        }
                         ++s->pdaf_fv_rejects;
                     } else if (fv_improved) {
                         /* Passive sharpness confirms PDAF 1-step jump nailed sharpness! */
@@ -837,6 +880,8 @@ static inline void afc_phase_on_pdaf(struct AfcPhaseState *s, int mode, uint64_t
                                 s->locked_roi_sml = s->last_roi_sml;
                                 s->locked_roi_luma = s->last_roi_luma;
                             }
+                            s->locked_lens_pos = cur_lens_pos;
+                            s->locked_lens_pos_valid = 1;
                         }
                         ++s->pdaf_fv_passes;
                     } else if (fv_held_in_focus || tracked_pan_ok) {
@@ -852,14 +897,22 @@ static inline void afc_phase_on_pdaf(struct AfcPhaseState *s, int mode, uint64_t
                                     s->locked_roi_sml = s->last_roi_sml;
                                     s->locked_roi_luma = s->last_roi_luma;
                                 }
+                                s->locked_lens_pos = cur_lens_pos;
+                                s->locked_lens_pos_valid = 1;
                             } else {
-                                if (cur_fv > s->locked_fv || s->locked_fv == 0ULL) s->locked_fv = cur_fv;
+                                if (cur_fv > s->locked_fv || s->locked_fv == 0ULL) {
+                                    s->locked_fv = cur_fv;
+                                    s->locked_lens_pos = cur_lens_pos;
+                                    s->locked_lens_pos_valid = 1;
+                                }
                                 if (roi_ok && s->last_roi_hflf >= 30u &&
                                     (s->locked_roi_hflf == 0u || s->last_roi_hflf > s->locked_roi_hflf)) {
                                     s->locked_roi_hflf = s->last_roi_hflf;
                                     s->locked_roi_hflf_best = s->last_roi_hflf_best;
                                     s->locked_roi_sml = s->last_roi_sml;
                                     s->locked_roi_luma = s->last_roi_luma;
+                                    s->locked_lens_pos = cur_lens_pos;
+                                    s->locked_lens_pos_valid = 1;
                                 }
                             }
                         }
@@ -896,6 +949,8 @@ static inline void afc_phase_on_pdaf(struct AfcPhaseState *s, int mode, uint64_t
                         s->locked_roi_sml = s->last_roi_sml;
                         s->locked_roi_luma = s->last_roi_luma;
                     }
+                    s->locked_lens_pos = cur_lens_pos;
+                    s->locked_lens_pos_valid = 1;
                     s->cdaf_verify_needed = 0;
                     s->cdaf_verify_set_us = 0;
                     s->soft_direct_streak = 0;
@@ -1499,9 +1554,9 @@ static inline uint8_t afc_phase_filter_peak_conf(struct AfcPhaseState *s, int mo
         s->vel_prev_sign = sign;
     }
     if (sign != 0) s->last_direct_sign = sign;
-    /* Rev 18: Only refresh hot-tracking timer on genuine jumps (>= 2.2 F-delta or same-dir pursuit),
-     * preventing tiny post-lock corrections from self-renewing hot_tracking indefinitely! */
-    if (fdelta >= 2.2f || !is_new_jump || s->last_direct_promo_us == 0) {
+    /* Rev 20: Only refresh hot-tracking timer on genuine jumps (>= 2.2 F-delta or verified Z-pursuit
+     * >= 8 steps), preventing repeated sub-2.2 F-delta micro-steps from self-renewing hot_tracking! */
+    if (fdelta >= 2.2f || (z_pursuit_now && abs_eff >= 8) || s->last_direct_promo_us == 0) {
         s->last_direct_promo_us = now_us;
     }
     s->last_run_promoted_pdaf = 1;
