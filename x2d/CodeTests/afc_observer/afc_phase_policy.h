@@ -350,6 +350,15 @@ static inline int afc_phase_contrast_drop_mild(const struct AfcPhaseState *s, ui
 
     int fv_drop = (s->locked_fv >= 20ULL && s->last_fv > 0ULL &&
                    s->last_fv * 100ULL < s->locked_fv * (uint64_t)thr_fv);
+    /* Rev 18 Final-Lock ISP Trust: 1944x1248 LiveView is 6x downsampled from the 100MP sensor.
+     * When full-sensor ISP hardware cur_fv stays >= 92% sharp (and 1944x1248 hasn't collapsed <60%),
+     * trust full-sensor ISP cur_fv over minor 1944x1248 HF/LF noise at final focus lock! */
+    int isp_fv_sharp = (s->locked_fv >= 20ULL && s->last_fv > 0ULL &&
+                        s->last_fv * 100ULL >= s->locked_fv * 92ULL);
+    if (roi_drop && isp_fv_sharp &&
+        (!roi_hires_ref || s->last_roi_hflf * 100u >= s->locked_roi_hflf * 60u)) {
+        roi_drop = 0;
+    }
     /* Rev 13 ROI-Primary Invariance: raw ISP cur_fv is an unnormalized sum that drops 30-50%
      * whenever handheld sway or 3D-Tracking shifts edge density inside the AF box, OR AE shifts.
      * When native 1944x1248 exposure-&-density-invariant HF/LF stays >= 90% sharp (or orthogonal
@@ -390,6 +399,12 @@ static inline int afc_phase_contrast_drop_strong(const struct AfcPhaseState *s, 
 
     int fv_drop = (s->locked_fv >= 20ULL && s->last_fv > 0ULL &&
                    s->last_fv * 100ULL < s->locked_fv * (uint64_t)thr_fv);
+    int isp_fv_sharp = (s->locked_fv >= 20ULL && s->last_fv > 0ULL &&
+                        s->last_fv * 100ULL >= s->locked_fv * 92ULL);
+    if (roi_drop && isp_fv_sharp &&
+        (!roi_hires_ref || s->last_roi_hflf * 100u >= s->locked_roi_hflf * 55u)) {
+        roi_drop = 0;
+    }
     int roi_veto = roi_hires_ref &&
                    ((s->last_roi_hflf * 100u >= s->locked_roi_hflf * 88u) ||
                     (s->motion_blur_score >= 35u && s->last_roi_aniso >= 1450u &&
@@ -1017,11 +1032,23 @@ static inline int afc_phase_filter_score(struct AfcPhaseState *s, int mode, int 
         int z_pursuit = afc_phase_z_pursuit(s, now_us);
         int reversing = (s->last_direct_sign != 0 && s->last_sign == -s->last_direct_sign &&
                          s->last_direct_promo_us != 0 && now_us >= s->last_direct_promo_us &&
-                         (now_us - s->last_direct_promo_us) <= 600000ULL);
+                         (now_us - s->last_direct_promo_us) <= 750000ULL);
         uint32_t fast_hold = t.pdaf_followup_ms < 22u ? 22u : t.pdaf_followup_ms;
-        /* Require >= 55 ms settle before reversing direction so low-conf noise cannot ping-pong */
-        if (reversing && fast_hold < 55u) fast_hold = 55u;
+        /* Require >= 90 ms settle before reversing direction so post-lock noise cannot ping-pong */
+        if (reversing && fast_hold < 90u) fast_hold = 90u;
         int crisp_snr = (s->last_raw_conf >= t.pdaf_urgent_raw_conf);
+
+        /* Rev 18 Final-Lock Anti-Micro-Twitch Gate:
+         * Once locked, tiny opposite-direction PDAF jitter (< 2.0/2.4/3.0 F-delta or < 10 steps)
+         * within 750ms is suppressed completely (0 motor steps) unless full-sensor ISP contrast dropped! */
+        if (reversing && !contrast_strong) {
+            float rev_floor = (mode == 0) ? 2.00f : (mode == 1) ? 2.40f : 3.00f;
+            int32_t abs_rev_def = s->last_defocus < 0 ? -s->last_defocus : s->last_defocus;
+            if (s->last_fdelta < rev_floor || abs_rev_def < 10) {
+                ++s->suppressed_contrast_hold;
+                return 0;
+            }
+        }
 
         /* Priority 1: Passive contrast strongly dropped & PDAF is healthy -> 1-step PDAF rescue FIRST!
          * Require 2-frame consistency unless SNR is crisp (>= pdaf_urgent_raw_conf) or Z-pursuit active. */
@@ -1044,7 +1071,7 @@ static inline int afc_phase_filter_score(struct AfcPhaseState *s, int mode, int 
         if (sharp_hold_active) {
             eff_deadband = track_moving ? (t.sharp_hold_fdelta * 0.85f) : t.sharp_hold_fdelta;
         }
-        int32_t min_motor_steps = sharp_hold_active ? 6 : 4;
+        int32_t min_motor_steps = sharp_hold_active ? 8 : 5;
         if (s->last_fdelta < eff_deadband || abs_last_def < min_motor_steps) {
             if (sharp_hold_active && s->last_fdelta >= t.deadband_fdelta) {
                 ++s->suppressed_contrast_hold;
@@ -1055,7 +1082,9 @@ static inline int afc_phase_filter_score(struct AfcPhaseState *s, int mode, int 
         }
 
         unsigned confirm = sharp_hold_active ? t.sharp_confirm_frames : t.confirm_frames;
-        if (hot || z_pursuit) {
+        if (reversing && !contrast_strong) {
+            if (confirm < 3u) confirm = 3u;
+        } else if (hot || z_pursuit) {
             if (mode == 0) confirm = (crisp_snr || z_pursuit) ? 1u : 2u;
             else if (mode == 1) confirm = crisp_snr ? 1u : 2u;
             else if (confirm > 3u) confirm = 3u;
@@ -1063,7 +1092,6 @@ static inline int afc_phase_filter_score(struct AfcPhaseState *s, int mode, int 
             if (mode == 0) confirm = crisp_snr ? 1u : 2u;
             else if (mode == 1) confirm = 2u;
         }
-        if (reversing && !crisp_snr && confirm < 2u) confirm = 2u;
 
         /* Fast-lane (+12): urgent crisp defocus, hot-state continuous tracking, sustained Z-pursuit
          * (walking forward/backward!), or tracked lateral motion with real defocus */
@@ -1119,8 +1147,12 @@ static inline int afc_phase_filter_ready(struct AfcPhaseState *s, int mode, int 
         return 1;
     }
     uint32_t hold_ms = t.post_lock_ms;
-    if ((afc_phase_hot_tracking(s, now_us) || afc_phase_z_pursuit(s, now_us) || s->last_run_promoted_pdaf) &&
-        fresh && s->last_conf_level >= 2 &&
+    /* Rev 18: Honor post_lock_ms on stationary final lock (removed unconditional last_run_promoted_pdaf
+     * bypass which collapsed post_lock_ms to 22ms and caused post-lock micro-twitching!).
+     * Only shorten hold_ms when actively pursuing real motion (hot_tracking or z_pursuit) in same direction. */
+    int rev_now = (s->last_direct_sign != 0 && s->last_sign == -s->last_direct_sign);
+    if ((afc_phase_hot_tracking(s, now_us) || afc_phase_z_pursuit(s, now_us)) &&
+        !rev_now && fresh && s->last_conf_level >= 2 &&
         s->last_fdelta >= t.deadband_fdelta && t.pdaf_followup_ms < hold_ms) {
         hold_ms = t.pdaf_followup_ms;
     }
@@ -1264,13 +1296,18 @@ static inline uint8_t afc_phase_filter_peak_conf(struct AfcPhaseState *s, int mo
     int periodic_audit = (s->pdaf_consec_direct >= 10u && afc_phase_contrast_drop_mild(s, now_us));
     int contrast_sharp_now = afc_phase_contrast_sharp(s, now_us);
 
-    /* Rev 13 Silent Hold inside active run: if passive contrast is ALREADY razor sharp and this
-     * run turned out to be a tiny <=4-step micro-jitter or biased direction, DO NOT return 80
-     * (which hands the active run to a 216ms CDAF scan!). Instead promote cur_lens_pos (0 motor
-     * steps!) with target_thr so haf_machine finishes silently in 1 frame with ZERO CDAF scan! */
-    if (!cdaf_rescue && contrast_sharp_now &&
+    /* Rev 13 + Rev 18 Final-Lock Silent Hold inside active run:
+     * If passive contrast is sharp (or this is a tiny post-lock reversal < 2.0 F-delta),
+     * promote cur_lens_pos (0 motor steps!) with target_thr so haf_machine finishes silently
+     * in 1 frame with ZERO micro-twitch and ZERO CDAF scan! */
+    int rev_micro = (sign != 0 && s->last_direct_sign != 0 && sign == -s->last_direct_sign &&
+                     s->last_direct_promo_us != 0 && now_us >= s->last_direct_promo_us &&
+                     (now_us - s->last_direct_promo_us) <= 750000ULL &&
+                     fdelta < 2.0f && !afc_phase_contrast_drop_strong(s, now_us));
+    if (!cdaf_rescue &&
         inf_pos < near_pos && cur_lens_pos >= inf_pos && cur_lens_pos <= near_pos &&
-        (biased_dir || (abs_eff <= 4 && fdelta < t.deadband_fdelta))) {
+        (rev_micro ||
+         (contrast_sharp_now && (biased_dir || (abs_eff <= 6 && fdelta < t.sharp_hold_fdelta))))) {
         *peak_pos_io = cur_lens_pos;
         s->last_run_promoted_pdaf = 1;
         ++s->pdaf_silent_holds;
@@ -1462,7 +1499,11 @@ static inline uint8_t afc_phase_filter_peak_conf(struct AfcPhaseState *s, int mo
         s->vel_prev_sign = sign;
     }
     if (sign != 0) s->last_direct_sign = sign;
-    s->last_direct_promo_us = now_us;
+    /* Rev 18: Only refresh hot-tracking timer on genuine jumps (>= 2.2 F-delta or same-dir pursuit),
+     * preventing tiny post-lock corrections from self-renewing hot_tracking indefinitely! */
+    if (fdelta >= 2.2f || !is_new_jump || s->last_direct_promo_us == 0) {
+        s->last_direct_promo_us = now_us;
+    }
     s->last_run_promoted_pdaf = 1;
     ++s->pdaf_direct_promotions;
     return target_thr;
@@ -1577,6 +1618,12 @@ static inline int afc_phase_in_flight_retarget(struct AfcPhaseState *s, int mode
     double shift_fd = (double)abs_shift / steps_per_fdelta;
     double min_fd = (mode == 0) ? 1.6 : 2.2;
     if (abs_shift < 10 || shift_fd < min_fd) return 0;
+
+    /* Rev 18: Near landing (<= 1.5 F-delta from old_peak), suppress small micro-retargets (< 3.0 F-delta)
+     * so stationary subjects settle cleanly while fast same-direction motion still retargets! */
+    int32_t rem = old_peak - cur_lens_pos;
+    if (rem < 0) rem = -rem;
+    if ((double)rem / steps_per_fdelta <= 1.5 && shift_fd < 3.0) return 0;
 
     /* Anti-hunt guard: prefer same-direction continuation; mid-flight reversal requires crisp SNR + >=3.0 fdelta */
     int move_dir = (old_peak > cur_lens_pos) ? 1 : ((old_peak < cur_lens_pos) ? -1 : s->last_direct_sign);
