@@ -1,4 +1,4 @@
-# Hasselblad X2D 100C Feature Extensions (Rev 16 · ADB Edition)
+# Hasselblad X2D 100C Feature Extensions (ADB Edition)
 
 **简体中文** | [English](README.en.md)
 
