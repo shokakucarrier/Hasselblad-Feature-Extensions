@@ -2006,20 +2006,25 @@ def build_afc_settle_and_phase():
         AE_GAIN_BY_AGC_IDX="ae_get_gain_by_agc_idx",
         PDAF_TYPE3_ROI="pdaf_type3_roi",
         PDAF_TYPE3_APPEND_ROI="pdaf_type3_append_roi",
+        PDAF_TYPE3_STATS="pdaf_type3_statistics",
+        ALG_GET_MULTI_PEAK="alg_get_multi_peak",
+        AF_FRAME_ID="af_get_frame_id",
     )
     p_hdr = "".join(f"#define {k}_OFFSET 0x{syms[n]['st_value']:x}UL\n" for k, n in p_names.items())
     for k, n in [("PDAF_RUN", "_pdaf_lib_run"), ("AFC_SCORE", "alg_get_afc_score"),
                  ("IS_READY", "is_ready_to_afc"), ("SET_PEAK", "alg_set_peak_info"),
                  ("DIR_PEAK", "_dir_stage_get_peak"), ("GOTO_REFINE", "_goto_peak_stage_refine_peak"),
                  ("AE_SHU_CTRL", "ae_alg_shu_iris_iso_ctrl"), ("PDAF_TYPE3_ROI", "pdaf_type3_roi"),
-                 ("PDAF_TYPE3_APPEND_ROI", "pdaf_type3_append_roi")]:
+                 ("PDAF_TYPE3_APPEND_ROI", "pdaf_type3_append_roi"),
+                 ("PDAF_TYPE3_STATS", "pdaf_type3_statistics")]:
         p_hdr += f"#define {k}_SLOT 0x{got[n]:x}UL\n"
     p_checks = ["_pdaf_lib_run", "alg_get_afc_score", "is_ready_to_afc", "alg_set_peak_info",
                 "_dir_stage_get_peak", "_goto_peak_stage_refine_peak", "lens_ctrl_get_inf_pos", "lens_ctrl_get_near_pos",
                 "is_stand_afc_mode", "af_get_hybrid_param",
                 "af_get_liveview_shutter_us", "af_get_scenes_move_imu_motion_level",
                 "af_get_scenes_move_gmv_motion_level", "af_get_frame_rate",
-                "af_get_afc_param", "ae_alg_shu_iris_iso_ctrl", "pdaf_type3_roi", "pdaf_type3_append_roi"]
+                "af_get_afc_param", "ae_alg_shu_iris_iso_ctrl", "pdaf_type3_roi", "pdaf_type3_append_roi",
+                "pdaf_type3_statistics", "alg_get_multi_peak"]
     for i, n in enumerate(p_checks):
         s = syms[n]
         ck_len = min(s['st_size'], 256) if n == "ae_alg_shu_iris_iso_ctrl" else s['st_size']

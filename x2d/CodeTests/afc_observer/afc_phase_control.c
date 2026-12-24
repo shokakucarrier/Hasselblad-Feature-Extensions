@@ -18,6 +18,7 @@ extern int nanosleep(const struct TS*,struct TS*),clock_gettime(int,struct TS*);
 #include "afc_startup_order.h"
 #include "afc_response_config.h"
 #include "afc_dfd.h"
+#include "afc_multizone_pdaf.h"
 
 struct DlInfo { U addr; const char *name; const void *phdr; unsigned short phnum; };
 extern int dl_iterate_phdr(int(*)(struct DlInfo*,U,void*),void*);
@@ -35,6 +36,14 @@ static uint32_t g_af_fps_centi = 0;
 static uint32_t g_afc_ready_ms = 0;
 static uint32_t g_afc_interval_ms = 0;
 static uint32_t g_pdaf_roi_expanded = 0;
+static struct AfcPdafRoi24 g_mz_aux[X2D_MZ_AUX_COUNT];
+static int g_mz_aux_ready = 0;
+static int g_mz_stock_appended = 0;
+static uint32_t g_mz_appends = 0;
+static uint32_t g_mz_last_valid_aux = 0;
+static uint32_t g_mz_weighted_fusions = 0;
+static uint32_t g_mz_outliers_rejected = 0;
+static uint32_t g_mz_center_relays = 0;
 static uint64_t (*fn_track_last_move_us)(void);
 static int (*fn_track_face_active)(void);
 static int (*fn_track_session_active)(void);
@@ -177,12 +186,37 @@ __attribute__((noinline)) static void hook_set_peak_info(int ch,int alg,int peak
             int32_t inf_pos=((int(*)(int))(base+INF_POS_OFFSET))(ch);
             int32_t near_pos=((int(*)(int))(base+NEAR_POS_OFFSET))(ch);
             int32_t adj_peak=peak_pos;
+            /* Rev 19: Implicit 5-Zone Dynamic-Area Weighted PDAF Fusion!
+             * Read the 4 auxiliary PDAF zones from alg_get_multi_peak(ch, 1, &mp):
+             *  - Mode A (center healthy): 3x center + agreeing aux weighted average, reject background outliers
+             *  - Mode B (center blind/low-conf): seamless relay from agreeing aux cluster! */
+            struct AfcPdafMultiPeak84 mp;
+            memset(&mp,0,sizeof(mp));
+            ((void(*)(int,int,void*))(base+ALG_GET_MULTI_PEAK_OFFSET))(ch,1,&mp);
+            uint32_t fid=((uint32_t(*)(int))(base+AF_FRAME_ID_OFFSET))(ch);
+            struct X2dMzFusionResult mz;
+            afc_mz_fuse_peaks(adj_peak,cur_pos,inf_pos,near_pos,spf,
+                              pdaf_conf,raw_conf,periodic_flag,&mp,fid,&mz);
+            __atomic_store_n(&g_mz_last_valid_aux,mz.valid_aux,__ATOMIC_RELAXED);
+            if(mz.rejected_outliers){
+                __atomic_add_fetch(&g_mz_outliers_rejected,mz.rejected_outliers,__ATOMIC_RELAXED);
+            }
+            if(mz.weighted_used){
+                adj_peak=mz.fused_peak;
+                __atomic_add_fetch(&g_mz_weighted_fusions,1u,__ATOMIC_RELAXED);
+            }
             conf=afc_phase_filter_peak_conf(&phase_state,mode,&adj_peak,cur_pos,inf_pos,near_pos,conf,
                                             dir_peak_thr,direct_thr,peak_thr,check_peak_min,
                                             pdaf_conf,raw_conf,periodic_flag,is_multi_depth,
                                             defocus,track_face_active(),spf,us);
-            /* Phase 2 DFD-assisted PDAF-blind fallback: ONLY fires when PDAF is genuinely blind/low-conf
-             * AND DFD has a fresh high-SNR medium/large blur measurement (zero interference when PDAF works!). */
+            /* Mode B: Blind-center Dynamic-Area relay BEFORE DFD fallback! */
+            if(conf<direct_thr&&mz.relay_used){
+                adj_peak=mz.fused_peak;
+                conf=direct_thr;
+                __atomic_add_fetch(&g_mz_center_relays,1u,__ATOMIC_RELAXED);
+            }
+            /* Phase 2 DFD-assisted PDAF-blind fallback: ONLY fires when PDAF (center + aux) is blind
+             * AND DFD has a fresh high-SNR medium/large blur measurement. */
             if(conf<direct_thr&&(pdaf_conf<2u||raw_conf<35||periodic_flag!=0)){
                 int32_t dfd_pk=cur_pos;
                 if(afc_dfd_query_blind_pdaf_target(&dfd_state,us,cur_pos,inf_pos,near_pos,spf,&dfd_pk)){
@@ -341,62 +375,62 @@ __attribute__((noinline)) static int hook_ae_shu_iris_iso_ctrl(
     return rc;
 }
 
-/* Rev 17: 8th libaaa.so GOT hook on pdaf_type3_roi(int ch, const void *roi).
- * Two-scale hybrid Face/Eye AF for sparse-PDAF IMX461:
- *   - CDAF & our 1944x1248 passive sharpness stay tight on the exact Eye/Face ROI.
- *   - PDAF correlation window is guaranteed >= 10% x 12% centered on the exact Eye/Face
- *     (covering 6-9 sparse IMX461 PDAF zones instead of 0-1!), eliminating low-conf
- *     collapses and CDAF hunting during Eye AF and small-face tracking.
- *   - AF-S remains 100% stock untouched via active_afc_still(ch) gate. */
-struct AfcPdafRoi24 {
-    uint32_t type;
-    float x;
-    float y;
-    float w;
-    float h;
-    uint32_t extra;
-};
-
-static inline int expand_pdaf_roi_if_tiny(const void *roi,struct AfcPdafRoi24 *out){
-    *out=*(const struct AfcPdafRoi24*)roi;
-    if(out->w>0.001f&&out->w<0.99f&&out->h>0.001f&&out->h<0.99f&&
-       out->x>=0.0f&&out->x<=1.0f&&out->y>=0.0f&&out->y<=1.0f){
-        const float min_w=0.10f;
-        const float min_h=0.12f;
-        if(out->w<min_w||out->h<min_h){
-            float cx=out->x+out->w*0.5f;
-            float cy=out->y+out->h*0.5f;
-            if(out->w<min_w)out->w=min_w;
-            if(out->h<min_h)out->h=min_h;
-            float nx=cx-out->w*0.5f;
-            float ny=cy-out->h*0.5f;
-            if(nx<0.0f)nx=0.0f;
-            if(ny<0.0f)ny=0.0f;
-            if(nx+out->w>1.0f)nx=1.0f-out->w;
-            if(ny+out->h>1.0f)ny=1.0f-out->h;
-            if(nx<0.0f)nx=0.0f;
-            if(ny<0.0f)ny=0.0f;
-            out->x=nx;
-            out->y=ny;
-            __atomic_add_fetch(&g_pdaf_roi_expanded,1,__ATOMIC_RELAXED);
-            return 1;
-        }
+/* Rev 19: Implicit 5-Zone Dynamic-Area PDAF hooks (pdaf_type3_roi + pdaf_type3_append_roi +
+ * pdaf_type3_statistics). Keeps center slot 0 compact (>= 8% x 10%) and implicitly appends 4
+ * surrounding aux zones (slots 1..4) on every AF-C frame so ~10-15 physical IMX461 PDAF points
+ * are always active in hardware, with background outlier rejection & blind-center relay. */
+static inline void mz_append_aux_zones(int ch){
+    int (*orig_append)(int,const void*)=(int(*)(int,const void*))(base+PDAF_TYPE3_APPEND_ROI_OFFSET);
+    if(!__atomic_load_n(&g_mz_aux_ready,__ATOMIC_ACQUIRE)||
+       __atomic_load_n(&g_mz_stock_appended,__ATOMIC_ACQUIRE))return;
+    for(int k=0;k<X2D_MZ_AUX_COUNT;++k){
+        orig_append(ch,&g_mz_aux[k]);
     }
-    return 0;
+    __atomic_add_fetch(&g_mz_appends,1u,__ATOMIC_RELAXED);
 }
 
 __attribute__((noinline)) static int hook_pdaf_type3_roi(int ch,const void *roi){
     int (*orig)(int,const void*)=(int(*)(int,const void*))(base+PDAF_TYPE3_ROI_OFFSET);
-    if(!roi||!active_afc_still(ch))return orig(ch,roi);
-    struct AfcPdafRoi24 adj;
-    return expand_pdaf_roi_if_tiny(roi,&adj)?orig(ch,&adj):orig(ch,roi);
+    __atomic_store_n(&g_mz_stock_appended,0,__ATOMIC_RELEASE);
+    if(!roi||!active_afc_still(ch)){
+        __atomic_store_n(&g_mz_aux_ready,0,__ATOMIC_RELEASE);
+        return orig(ch,roi);
+    }
+    struct AfcPdafRoi24 center;
+    struct AfcPdafRoi24 aux[X2D_MZ_AUX_COUNT];
+    if(afc_mz_build_cluster((const struct AfcPdafRoi24*)roi,&center,aux)){
+        if(center.w>((const struct AfcPdafRoi24*)roi)->w+0.001f||
+           center.h>((const struct AfcPdafRoi24*)roi)->h+0.001f){
+            __atomic_add_fetch(&g_pdaf_roi_expanded,1u,__ATOMIC_RELAXED);
+        }
+        int rc=orig(ch,&center);
+        for(int k=0;k<X2D_MZ_AUX_COUNT;++k)g_mz_aux[k]=aux[k];
+        __atomic_store_n(&g_mz_aux_ready,1,__ATOMIC_RELEASE);
+        mz_append_aux_zones(ch);
+        return rc;
+    }
+    __atomic_store_n(&g_mz_aux_ready,0,__ATOMIC_RELEASE);
+    return orig(ch,roi);
 }
 
 __attribute__((noinline)) static int hook_pdaf_type3_append_roi(int ch,const void *roi){
     int (*orig)(int,const void*)=(int(*)(int,const void*))(base+PDAF_TYPE3_APPEND_ROI_OFFSET);
-    if(!roi||!active_afc_still(ch))return orig(ch,roi);
-    struct AfcPdafRoi24 adj;
-    return expand_pdaf_roi_if_tiny(roi,&adj)?orig(ch,&adj):orig(ch,roi);
+    if(roi&&active_afc_still(ch)){
+        /* Stock firmware itself is appending ROIs (e.g., multi-face): defer slots 1..9 to stock */
+        __atomic_store_n(&g_mz_stock_appended,1,__ATOMIC_RELEASE);
+    }
+    return orig(ch,roi);
+}
+
+__attribute__((noinline)) static int hook_pdaf_type3_statistics(int ch,void *stats){
+    int (*orig)(int,void*)=(int(*)(int,void*))(base+PDAF_TYPE3_STATS_OFFSET);
+    int rc=orig(ch,stats);
+    /* Stock pdaf_type3_statistics clears slots 1..9 after calling pdaf_type3_set_multi_peak;
+     * immediately re-append our 4 implicit Dynamic-Area aux zones for the next 60Hz frame! */
+    if(active_afc_still(ch)){
+        mz_append_aux_zones(ch);
+    }
+    return rc;
 }
 
 static int patch_slot(U slot_off,U orig_off,U replacement){
@@ -425,7 +459,7 @@ __attribute__((noinline)) static int attach(void){
     for(unsigned i=0;i<PHASE_CHECK_COUNT;++i)
         for(unsigned j=0;j<phase_checks[i].size;++j)
             if(((unsigned char*)(base+phase_checks[i].offset))[j]!=phase_checks[i].bytes[j])return 2;
-    struct { U slot, orig, fn; } hooks[9] = {
+    struct { U slot, orig, fn; } hooks[10] = {
         { PDAF_RUN_SLOT,              PDAF_RUN_OFFSET,              (U)hook_pdaf_run },
         { AFC_SCORE_SLOT,             AFC_SCORE_OFFSET,             (U)hook_afc_score },
         { IS_READY_SLOT,              IS_READY_OFFSET,              (U)hook_is_ready },
@@ -435,8 +469,9 @@ __attribute__((noinline)) static int attach(void){
         { AE_SHU_CTRL_SLOT,           AE_SHU_CTRL_OFFSET,           (U)hook_ae_shu_iris_iso_ctrl },
         { PDAF_TYPE3_ROI_SLOT,        PDAF_TYPE3_ROI_OFFSET,        (U)hook_pdaf_type3_roi },
         { PDAF_TYPE3_APPEND_ROI_SLOT, PDAF_TYPE3_APPEND_ROI_OFFSET, (U)hook_pdaf_type3_append_roi },
+        { PDAF_TYPE3_STATS_SLOT,      PDAF_TYPE3_STATS_OFFSET,      (U)hook_pdaf_type3_statistics },
     };
-    for(unsigned i=0;i<9;++i){
+    for(unsigned i=0;i<10;++i){
         int rc=patch_slot(hooks[i].slot,hooks[i].orig,hooks[i].fn);
         if(rc){
             for(unsigned k=0;k<i;++k)unpatch_slot(hooks[k].slot,hooks[k].orig);
@@ -476,7 +511,9 @@ static void publish_state(int r,int mode){
         "\"lastPdafRawConf\":%d,\"lastPdafRlt\":%u,\"dirPeakThr\":%u,"
         "\"dfdActive\":true,\"dfdPairs\":%u,\"dfdDirOk\":%u,\"dfdMeanErrFdCenti\":%u,"
         "\"dfdPriorK2Milli\":%u,\"dfdK2Milli\":%u,\"dfdCalibN\":%u,\"dfdSpfCenti\":%u,"
-        "\"dfdLastSig2Milli\":%u,\"dfdAssistJumps\":%u,\"dfdAssistInflight\":%u,\"nativeParametersModified\":false}\n",
+        "\"dfdLastSig2Milli\":%u,\"dfdAssistJumps\":%u,\"dfdAssistInflight\":%u,"
+        "\"mzActive\":true,\"mzAppends\":%u,\"mzValidAux\":%u,\"mzWeightedFusions\":%u,"
+        "\"mzOutliersRejected\":%u,\"mzCenterRelays\":%u,\"nativeParametersModified\":false}\n",
         r?"false":"true",r,getpid(),mode,
         __atomic_load_n(&g_pdaf_roi_expanded,__ATOMIC_RELAXED),
         phase_state.suppressed_low_info,phase_state.suppressed_deadband,
@@ -516,7 +553,12 @@ static void publish_state(int r,int mode){
         dfd_spf_centi,
         __atomic_load_n(&dfd_state.last_sigma2_milli,__ATOMIC_RELAXED),
         __atomic_load_n(&dfd_state.assist_jumps,__ATOMIC_RELAXED),
-        __atomic_load_n(&dfd_state.assist_inflight,__ATOMIC_RELAXED));
+        __atomic_load_n(&dfd_state.assist_inflight,__ATOMIC_RELAXED),
+        __atomic_load_n(&g_mz_appends,__ATOMIC_RELAXED),
+        __atomic_load_n(&g_mz_last_valid_aux,__ATOMIC_RELAXED),
+        __atomic_load_n(&g_mz_weighted_fusions,__ATOMIC_RELAXED),
+        __atomic_load_n(&g_mz_outliers_rejected,__ATOMIC_RELAXED),
+        __atomic_load_n(&g_mz_center_relays,__ATOMIC_RELAXED));
     if(len<=0||(U)len>=sizeof(text))return;
     int f=open("/tmp/x2d-afc-phase.next",0x88241,0644);
     if(f>=0){
@@ -589,7 +631,10 @@ __attribute__((noinline)) static void* startup(void*unused){
                      __atomic_load_n(&dfd_state.pairs_total,__ATOMIC_RELAXED)+
                      __atomic_load_n(&dfd_state.calib_samples,__ATOMIC_RELAXED)+
                      __atomic_load_n(&dfd_state.assist_jumps,__ATOMIC_RELAXED)+
-                     __atomic_load_n(&dfd_state.assist_inflight,__ATOMIC_RELAXED);
+                     __atomic_load_n(&dfd_state.assist_inflight,__ATOMIC_RELAXED)+
+                     __atomic_load_n(&g_mz_appends,__ATOMIC_RELAXED)+
+                     __atomic_load_n(&g_mz_weighted_fusions,__ATOMIC_RELAXED)+
+                     __atomic_load_n(&g_mz_center_relays,__ATOMIC_RELAXED);
         if(latest!=last_mode||sum!=last_sum){
             publish_state(0,latest);
             last_mode=latest;

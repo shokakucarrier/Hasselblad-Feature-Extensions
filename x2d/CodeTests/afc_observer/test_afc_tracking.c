@@ -11,6 +11,7 @@
 #include "afc_tracker_core.h"
 #include "afc_phase_policy.h"
 #include "afc_dfd.h"
+#include "afc_multizone_pdaf.h"
 
 static uint32_t rng_state = 0x12345678u;
 static uint32_t xorshift32(void) {
@@ -530,6 +531,47 @@ static void test_dfd_shadow_calibration_and_prediction(void) {
            k_f25, k_135, k_75, k_28, st.kappa2_ema, assist_pk);
 }
 
+static void test_multizone_weighted_pdaf(void) {
+    /* 1) Verify 5-zone cluster geometry & edge clamping */
+    struct AfcPdafRoi24 tiny = { 0, 0.49f, 0.49f, 0.02f, 0.02f, 0 };
+    struct AfcPdafRoi24 c;
+    struct AfcPdafRoi24 aux[X2D_MZ_AUX_COUNT];
+    assert(afc_mz_build_cluster(&tiny, &c, aux) == 1);
+    assert(c.w >= 0.079f && c.h >= 0.099f);
+    for (int k = 0; k < X2D_MZ_AUX_COUNT; ++k) {
+        assert(aux[k].x >= 0.009f && aux[k].x + aux[k].w <= 0.991f);
+        assert(aux[k].y >= 0.009f && aux[k].y + aux[k].h <= 0.991f);
+    }
+
+    /* 2) Mode A: Center healthy + 3 agreeing aux + 1 distant background outlier -> outlier rejected! */
+    struct AfcPdafMultiPeak84 mp;
+    memset(&mp, 0, sizeof(mp));
+    mp.frame_id = 100u;
+    mp.items[0].conf = 80;  mp.items[0].peak_pos = 1008; /* agrees */
+    mp.items[1].conf = 70;  mp.items[1].peak_pos = 1004; /* agrees */
+    mp.items[2].conf = 60;  mp.items[2].peak_pos = 996;  /* agrees */
+    mp.items[3].conf = 120; mp.items[3].peak_pos = 400;  /* high-conf background outlier! */
+    struct X2dMzFusionResult r;
+    afc_mz_fuse_peaks(1000, 950, 0, 3000, 6.32, 2u, 100, 0, &mp, 101u, &r);
+    assert(r.weighted_used == 1 && r.relay_used == 0);
+    assert(r.agreed_aux == 3u && r.rejected_outliers == 1u);
+    assert(r.fused_peak >= 1000 && r.fused_peak <= 1004); /* Background 400 completely ignored! */
+
+    /* 3) Mode B: Center blind (rlt=1, conf=10) -> 2 agreeing aux zones seamlessly relay focus! */
+    memset(&mp, 0, sizeof(mp));
+    mp.frame_id = 105u;
+    mp.items[0].conf = 65; mp.items[0].peak_pos = 1210;
+    mp.items[1].conf = 55; mp.items[1].peak_pos = 1220;
+    mp.items[2].conf = 45; mp.items[2].peak_pos = 500; /* distant background */
+    mp.items[3].conf = 10; mp.items[3].peak_pos = 900; /* low conf */
+    afc_mz_fuse_peaks(1000, 1180, 0, 3000, 6.32, 1u, 10, 0, &mp, 106u, &r);
+    assert(r.relay_used == 1 && r.agreed_aux == 2u);
+    assert(r.fused_peak >= 1212 && r.fused_peak <= 1218);
+
+    printf("  [PASS] multizone_weighted_pdaf (ModeA=%d outliers=%u, ModeB_relay=%d)\n",
+           r.fused_peak, 1u, r.fused_peak);
+}
+
 int main(void) {
     printf("=== X2D AF-C 3D-Tracking Host Verification ===\n");
     test_config_parser();
@@ -544,6 +586,7 @@ int main(void) {
     test_plan_a_cooperation();
     test_whip_horizontal_pan_and_60hz_lead();
     test_dfd_shadow_calibration_and_prediction();
+    test_multizone_weighted_pdaf();
     printf("ALL_AFC_3D_TRACKING_HOST_TESTS_PASS\n");
     return 0;
 }
