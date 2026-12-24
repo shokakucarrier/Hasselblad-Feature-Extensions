@@ -27,10 +27,10 @@
 | **扩展动态库** | `/system/lib64/libx2d_*.so` |
 | **扩展可执行程序** | `/system/bin/x2d-native-flow`、`x2d-native-setup`、`x2d-esflash`、`x2d-quarter-native-check` |
 | **扩展子目录** | `/system/bin/x2d-pixel-overclock/`、`x2d-native-disk400/`、`x2d-multi-resolution/`、`x2d-raw-stack/`、`x2d-memory-manual-r17/` |
-| **配置与资源** | `/system/etc/x2d-feature-mask`、`x2d-ciallo.wav`、`X2dShutterAnimation*.qml`、`/system/etc/x2d-pixel-overclock/`、`x2d-multi-resolution/`、`x2d-raw-stack/` |
+| **配置、模型与资源** | `/system/etc/x2d-feature-mask`、`x2d-ciallo.wav`、`X2dShutterAnimation*.qml`、`/system/etc/x2d-models/`（YOLO11n 模型）、`/system/etc/x2d-pixel-overclock/`、`x2d-multi-resolution/`、`x2d-raw-stack/` |
 | **扩展 init 服务** | `/system/etc/init/x2d-esflash.rc`、`x2d-shutter-audio.rc` |
 | **原厂 init 还原** | 使用 4.2.0 原厂基线原子覆写还原 `/system/etc/init/camera-service.rc`、`camera-gui.rc`、`camera-storage.rc` |
-| **遥测、偏好与临时文件** | `/tmp/x2d-*`（含全部 AF-C / 3D 追踪 / 人脸 / UI JSON 与 `/tmp/x2d-pixel-overclock/`）、`/blackbox/x2d-*`（AF-C 响应、3D 追踪开关、取景超时等偏好）、`/data/local/tmp/x2d_*` |
+| **遥测、偏好与临时文件** | `/tmp/x2d-*`（含全部 AF-C / 3D 追踪 / 主体识别 / 人脸 / UI JSON 与 `/tmp/x2d-pixel-overclock/`）、`/blackbox/x2d-*`（AF-C 响应、3D 追踪开关、宠物/车辆识别开关、取景超时等偏好）、`/data/local/tmp/x2d_*` |
 
 > **绝不触碰** `/mnt/media_rw/ssd/DCIM/` 内的任何照片或用户数据。
 

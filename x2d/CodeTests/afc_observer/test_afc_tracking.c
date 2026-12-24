@@ -10,8 +10,11 @@
 #include "afc_track_config.h"
 #include "afc_tracker_core.h"
 #include "afc_phase_policy.h"
+#include "afc_settle_policy.h"
+#include "afc_ae_policy.h"
 #include "afc_dfd.h"
 #include "afc_multizone_pdaf.h"
+#include "subject_tracker_core.h"
 
 static uint32_t rng_state = 0x12345678u;
 static uint32_t xorshift32(void) {
@@ -643,6 +646,106 @@ static void test_anchor_drift_and_frozen_pdaf_guard(void) {
            s.pdaf_bias_sign, s.cdaf_verify_needed);
 }
 
+static void test_response_mode_redesign(void) {
+    /* 1) Core AF focus-drive tuning MUST be identical across Fast(0), Medium(1), Steady(2) */
+    struct AfcPhaseTuning p0 = afc_phase_tuning(0);
+    struct AfcPhaseTuning p1 = afc_phase_tuning(1);
+    struct AfcPhaseTuning p2 = afc_phase_tuning(2);
+    assert(memcmp(&p0, &p1, sizeof(p0)) == 0);
+    assert(memcmp(&p1, &p2, sizeof(p1)) == 0);
+    assert(afc_settle_frames_for_mode(0) == 5u);
+    assert(afc_settle_frames_for_mode(1) == 5u);
+    assert(afc_settle_frames_for_mode(2) == 5u);
+    assert(afc_ae_target_shu_idx(0, 1, 0, 0) == afc_ae_target_shu_idx(1, 1, 0, 0));
+    assert(afc_ae_target_shu_idx(1, 1, 0, 0) == afc_ae_target_shu_idx(2, 1, 0, 0));
+
+    /* 2) 3D-Tracking tuning MUST clearly differentiate Fast vs Medium vs Steady */
+    struct AfcTrackTuning t0 = afc_tracker_tuning(0);
+    struct AfcTrackTuning t1 = afc_tracker_tuning(1);
+    struct AfcTrackTuning t2 = afc_tracker_tuning(2);
+    assert(t0.base_radius > t1.base_radius && t1.base_radius > t2.base_radius);
+    assert(t0.smooth_min > t1.smooth_min && t1.smooth_min > t2.smooth_min);
+    assert(t0.deadband_norm < t1.deadband_norm && t1.deadband_norm < t2.deadband_norm);
+    assert(t0.coast_max_frames < t1.coast_max_frames && t1.coast_max_frames < t2.coast_max_frames);
+    assert(t0.high_score < t1.high_score && t1.high_score < t2.high_score);
+
+    /* 3) YOLO Subject Detection confidence & anti-hijack gating across 3 modes */
+    struct X2dSubjTuning s0 = x2d_subj_tuning(0);
+    struct X2dSubjTuning s1 = x2d_subj_tuning(1);
+    struct X2dSubjTuning s2 = x2d_subj_tuning(2);
+    assert(s0.det_conf_milli < s1.det_conf_milli && s1.det_conf_milli < s2.det_conf_milli);
+    assert(s0.af_acquire_conf < s1.af_acquire_conf && s1.af_acquire_conf < s2.af_acquire_conf);
+    assert(s0.confirm_frames < s1.confirm_frames && s1.confirm_frames < s2.confirm_frames);
+
+    /* Low-confidence 0.30 false positive must NEVER hijack AF in ANY mode */
+    struct X2dSubjectDet low_fp = {3000, 3000, 6000, 6000, 4500, 4080, 300, 16, X2D_SUBJ_CAT_PET};
+    for (int m = 0; m <= 2; ++m) {
+        struct X2dSubjMultiTracker mt;
+        memset(&mt, 0, sizeof(mt));
+        x2d_subj_tracker_reset(&mt);
+        x2d_subj_tracker_set_mode(&mt, m);
+        for (int f = 0; f < 5; ++f) {
+            x2d_subj_tracker_update(&mt, &low_fp, 1, X2D_SUBJ_MASK_PET);
+        }
+        struct X2dSubjectBox prim;
+        assert(x2d_subj_tracker_pick_primary(&mt, 4500, 4500, &prim) == 0);
+    }
+
+    /* 0.48 normal pet: Fast confirms in 2 frames & acquires AF; Medium & Steady reject */
+    struct X2dSubjectDet mid_pet = {3000, 3000, 6000, 6000, 4500, 4080, 480, 16, X2D_SUBJ_CAT_PET};
+    struct X2dSubjMultiTracker mt_fast, mt_med, mt_steady;
+    struct X2dSubjectBox prim;
+    memset(&mt_fast, 0, sizeof(mt_fast)); x2d_subj_tracker_reset(&mt_fast); x2d_subj_tracker_set_mode(&mt_fast, 0);
+    memset(&mt_med, 0, sizeof(mt_med));   x2d_subj_tracker_reset(&mt_med);  x2d_subj_tracker_set_mode(&mt_med, 1);
+    memset(&mt_steady, 0, sizeof(mt_steady)); x2d_subj_tracker_reset(&mt_steady); x2d_subj_tracker_set_mode(&mt_steady, 2);
+    x2d_subj_tracker_update(&mt_fast, &mid_pet, 1, X2D_SUBJ_MASK_PET);
+    assert(x2d_subj_tracker_pick_primary(&mt_fast, 4500, 4500, &prim) == 0); /* frame 1: unconfirmed */
+    x2d_subj_tracker_update(&mt_fast, &mid_pet, 1, X2D_SUBJ_MASK_PET);
+    assert(x2d_subj_tracker_pick_primary(&mt_fast, 4500, 4500, &prim) == 1); /* frame 2: confirmed in Fast */
+    for (int f = 0; f < 5; ++f) {
+        x2d_subj_tracker_update(&mt_med, &mid_pet, 1, X2D_SUBJ_MASK_PET);
+        x2d_subj_tracker_update(&mt_steady, &mid_pet, 1, X2D_SUBJ_MASK_PET);
+    }
+    assert(x2d_subj_tracker_pick_primary(&mt_med, 4500, 4500, &prim) == 0);
+    assert(x2d_subj_tracker_pick_primary(&mt_steady, 4500, 4500, &prim) == 0);
+
+    /* 0.70 normal pet: instant-confirms frame 1 in Medium, requires 4 frames in Steady */
+    struct X2dSubjectDet hi_pet = {3000, 3000, 6000, 6000, 4500, 4080, 700, 16, X2D_SUBJ_CAT_PET};
+    x2d_subj_tracker_reset(&mt_med);
+    x2d_subj_tracker_reset(&mt_steady);
+    x2d_subj_tracker_update(&mt_med, &hi_pet, 1, X2D_SUBJ_MASK_PET);
+    assert(x2d_subj_tracker_pick_primary(&mt_med, 4500, 4500, &prim) == 1);
+    for (int f = 0; f < 3; ++f) {
+        x2d_subj_tracker_update(&mt_steady, &hi_pet, 1, X2D_SUBJ_MASK_PET);
+        assert(x2d_subj_tracker_pick_primary(&mt_steady, 4500, 4500, &prim) == 0);
+    }
+    x2d_subj_tracker_update(&mt_steady, &hi_pet, 1, X2D_SUBJ_MASK_PET);
+    assert(x2d_subj_tracker_pick_primary(&mt_steady, 4500, 4500, &prim) == 1);
+
+    /* Target-switching stickiness: Steady holds existing primary even when distractor is closer */
+    struct X2dSubjectDet two[2] = {
+        {1000, 3000, 3000, 6000, 2000, 4080, 820, 16, X2D_SUBJ_CAT_PET}, /* dist to (5000,4080) = 3000 */
+        {6500, 3000, 8500, 6000, 7500, 4080, 820, 16, X2D_SUBJ_CAT_PET}  /* dist to (5000,4080) = 2500 */
+    };
+    x2d_subj_tracker_reset(&mt_fast);
+    x2d_subj_tracker_reset(&mt_steady);
+    x2d_subj_tracker_update(&mt_fast, &two[0], 1, X2D_SUBJ_MASK_PET);
+    x2d_subj_tracker_update(&mt_steady, &two[0], 1, X2D_SUBJ_MASK_PET);
+    assert(x2d_subj_tracker_pick_primary(&mt_fast, 5000, 4080, &prim) == 1);
+    uint32_t fast_orig = prim.track_id;
+    mt_fast.last_primary_id = fast_orig;
+    assert(x2d_subj_tracker_pick_primary(&mt_steady, 5000, 4080, &prim) == 1);
+    uint32_t steady_orig = prim.track_id;
+    mt_steady.last_primary_id = steady_orig;
+    x2d_subj_tracker_update(&mt_fast, two, 2, X2D_SUBJ_MASK_PET);
+    x2d_subj_tracker_update(&mt_steady, two, 2, X2D_SUBJ_MASK_PET);
+    assert(x2d_subj_tracker_pick_primary(&mt_fast, 5000, 4080, &prim) == 1);
+    assert(prim.track_id != fast_orig); /* Fast switches to closer distractor (3000*0.85=2550 > 2500) */
+    assert(x2d_subj_tracker_pick_primary(&mt_steady, 5000, 4080, &prim) == 1);
+    assert(prim.track_id == steady_orig); /* Steady stays sticky on original (3000*0.40=1200 < 2500) */
+    printf("  [PASS] response_mode_redesign (AF unified; 3D-Track & YOLO conf/hysteresis differentiated)\n");
+}
+
 int main(void) {
     printf("=== X2D AF-C 3D-Tracking Host Verification ===\n");
     test_config_parser();
@@ -659,6 +762,7 @@ int main(void) {
     test_dfd_shadow_calibration_and_prediction();
     test_multizone_weighted_pdaf();
     test_anchor_drift_and_frozen_pdaf_guard();
+    test_response_mode_redesign();
     printf("ALL_AFC_3D_TRACKING_HOST_TESTS_PASS\n");
     return 0;
 }

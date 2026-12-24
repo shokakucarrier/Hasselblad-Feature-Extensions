@@ -27,10 +27,10 @@ Uninstall stops `camera-gui`, `camera-service`, `camera-storage`, `x2d-esflash`,
 | **Extension Shared Libraries** | `/system/lib64/libx2d_*.so` |
 | **Extension Binaries** | `/system/bin/x2d-native-flow`, `x2d-native-setup`, `x2d-esflash`, `x2d-quarter-native-check` |
 | **Extension Subdirectories** | `/system/bin/x2d-pixel-overclock/`, `x2d-native-disk400/`, `x2d-multi-resolution/`, `x2d-raw-stack/`, `x2d-memory-manual-r17/` |
-| **Config & Assets** | `/system/etc/x2d-feature-mask`, `x2d-ciallo.wav`, `X2dShutterAnimation*.qml`, `/system/etc/x2d-pixel-overclock/`, `x2d-multi-resolution/`, `x2d-raw-stack/` |
+| **Config, Models & Assets** | `/system/etc/x2d-feature-mask`, `x2d-ciallo.wav`, `X2dShutterAnimation*.qml`, `/system/etc/x2d-models/` (YOLO11n weights), `/system/etc/x2d-pixel-overclock/`, `x2d-multi-resolution/`, `x2d-raw-stack/` |
 | **Extension Init Services** | `/system/etc/init/x2d-esflash.rc`, `x2d-shutter-audio.rc` |
 | **Stock Init Restoration** | Atomically restores exact 4.2.0 stock `/system/etc/init/camera-service.rc`, `camera-gui.rc`, and `camera-storage.rc` from the 4.2.0 stock manifest |
-| **Telemetry, Preferences & Temp** | `/tmp/x2d-*` (all AF-C / 3D-Tracking / Face / UI JSONs and `/tmp/x2d-pixel-overclock/`), `/blackbox/x2d-*` (AF-C response, 3D-Tracking toggle, LiveView timeout, etc.), `/data/local/tmp/x2d_*` |
+| **Telemetry, Preferences & Temp** | `/tmp/x2d-*` (all AF-C / 3D-Tracking / Subject Det / Face / UI JSONs and `/tmp/x2d-pixel-overclock/`), `/blackbox/x2d-*` (AF-C response, 3D-Tracking toggle, Pet/Vehicle toggles, LiveView timeout, etc.), `/data/local/tmp/x2d_*` |
 
 > **Never touches** `/mnt/media_rw/ssd/DCIM/` or any user photos.
 

@@ -42,57 +42,25 @@ struct AfcPhaseTuning {
 };
 
 static inline struct AfcPhaseTuning afc_phase_tuning(int mode) {
+    /* Rev 21: Unified AF-C focus-drive tuning across all 3 response modes (Fast/Medium/Steady).
+     * Mode differentiation now lives exclusively in 3D-Tracking & YOLO Subject Detection.
+     * Uses the proven, drift-free balanced PDAF-primary profile across every mode. */
+    (void)mode;
     struct AfcPhaseTuning t;
-    if (mode == 0) {
-        /* 快速 (Fast): dead-silent when sharp, instant 1-frame PDAF (conf>=38 or Z-pursuit) on real motion,
-         * 22ms hot-state pursuit & latency-compensated Z-velocity predictive lead */
-        t.deadband_fdelta = 0.85f;
-        t.sharp_hold_fdelta = 1.65f;
-        t.urgent_fdelta = 2.20f;
-        t.confirm_frames = 2;
-        t.sharp_confirm_frames = 3;
-        t.post_lock_ms = 160;             /* Quiet stationary hold; hot/Z-pursuit/urgent/blur bypasses at 22ms */
-        t.pdaf_followup_ms = 22;
-        t.pdaf_direct_frames = 2;         /* 1-frame allowed when raw_conf >= 38 OR hot/Z-pursuit */
-        t.pdaf_min_raw_conf = 12;
-        t.pdaf_urgent_raw_conf = 38;
-        t.multi_depth_margin = 5;
-        t.ff_lead_s = 0.085f;             /* ~85ms end-to-end readout+motor predictive lead */
-        t.ff_max_ratio = 0.55f;
-        t.ff_max_fdelta = 5.5f;
-    } else if (mode == 2) {
-        /* 稳健 (Steady): rock-solid passive contrast hold + high-SNR PDAF 1-step direct drive */
-        t.deadband_fdelta = 1.65f;
-        t.sharp_hold_fdelta = 2.50f;
-        t.urgent_fdelta = 4.20f;
-        t.confirm_frames = 4;
-        t.sharp_confirm_frames = 4;
-        t.post_lock_ms = 400;
-        t.pdaf_followup_ms = 120;
-        t.pdaf_direct_frames = 2;
-        t.pdaf_min_raw_conf = 20;
-        t.pdaf_urgent_raw_conf = 48;
-        t.multi_depth_margin = 6;
-        t.ff_lead_s = 0.0f;
-        t.ff_max_ratio = 0.0f;
-        t.ff_max_fdelta = 0.0f;
-    } else {
-        /* 中等 (Medium, default): quiet lock + snappy PDAF-primary predictive pursuit */
-        t.deadband_fdelta = 1.15f;
-        t.sharp_hold_fdelta = 2.00f;
-        t.urgent_fdelta = 2.75f;
-        t.confirm_frames = 2;
-        t.sharp_confirm_frames = 3;
-        t.post_lock_ms = 240;
-        t.pdaf_followup_ms = 36;
-        t.pdaf_direct_frames = 2;
-        t.pdaf_min_raw_conf = 15;
-        t.pdaf_urgent_raw_conf = 42;
-        t.multi_depth_margin = 5;
-        t.ff_lead_s = 0.065f;
-        t.ff_max_ratio = 0.50f;
-        t.ff_max_fdelta = 4.0f;
-    }
+    t.deadband_fdelta = 1.15f;
+    t.sharp_hold_fdelta = 2.00f;
+    t.urgent_fdelta = 2.75f;
+    t.confirm_frames = 2;
+    t.sharp_confirm_frames = 3;
+    t.post_lock_ms = 240;
+    t.pdaf_followup_ms = 36;
+    t.pdaf_direct_frames = 2;
+    t.pdaf_min_raw_conf = 15;
+    t.pdaf_urgent_raw_conf = 42;
+    t.multi_depth_margin = 5;
+    t.ff_lead_s = 0.065f;
+    t.ff_max_ratio = 0.50f;
+    t.ff_max_fdelta = 4.0f;
     return t;
 }
 
@@ -1093,11 +1061,11 @@ static inline int afc_phase_filter_score(struct AfcPhaseState *s, int mode, int 
         if (reversing && fast_hold < 90u) fast_hold = 90u;
         int crisp_snr = (s->last_raw_conf >= t.pdaf_urgent_raw_conf);
 
-        /* Rev 18 Final-Lock Anti-Micro-Twitch Gate:
-         * Once locked, tiny opposite-direction PDAF jitter (< 2.0/2.4/3.0 F-delta or < 10 steps)
+        /* Rev 21 Unified Final-Lock Anti-Micro-Twitch Gate:
+         * Once locked, tiny opposite-direction PDAF jitter (< 2.40 F-delta or < 10 steps)
          * within 750ms is suppressed completely (0 motor steps) unless full-sensor ISP contrast dropped! */
         if (reversing && !contrast_strong) {
-            float rev_floor = (mode == 0) ? 2.00f : (mode == 1) ? 2.40f : 3.00f;
+            const float rev_floor = 2.40f;
             int32_t abs_rev_def = s->last_defocus < 0 ? -s->last_defocus : s->last_defocus;
             if (s->last_fdelta < rev_floor || abs_rev_def < 10) {
                 ++s->suppressed_contrast_hold;
@@ -1140,23 +1108,20 @@ static inline int afc_phase_filter_score(struct AfcPhaseState *s, int mode, int 
         if (reversing && !contrast_strong) {
             if (confirm < 3u) confirm = 3u;
         } else if (hot || z_pursuit) {
-            if (mode == 0) confirm = (crisp_snr || z_pursuit) ? 1u : 2u;
-            else if (mode == 1) confirm = crisp_snr ? 1u : 2u;
-            else if (confirm > 3u) confirm = 3u;
+            confirm = crisp_snr ? 1u : 2u;
         } else if (track_moving && !sharp_hold_active) {
-            if (mode == 0) confirm = crisp_snr ? 1u : 2u;
-            else if (mode == 1) confirm = 2u;
+            confirm = 2u;
         }
 
         /* Fast-lane (+12): urgent crisp defocus, hot-state continuous tracking, sustained Z-pursuit
          * (walking forward/backward!), or tracked lateral motion with real defocus */
-        unsigned urgent_req = (mode == 0 && crisp_snr && !reversing) ? 1u : 2u;
-        int z_fast = (z_pursuit && mode != 2 && s->same_sign_streak >= confirm);
+        const unsigned urgent_req = 2u;
+        int z_fast = (z_pursuit && s->same_sign_streak >= confirm);
         if (clean_snr && elapsed_since_done_ms >= fast_hold &&
             ((s->urgent_streak >= urgent_req) ||
              (hot && s->same_sign_streak >= confirm) ||
              z_fast ||
-             (track_moving && !sharp_hold_active && mode != 2 &&
+             (track_moving && !sharp_hold_active &&
               s->same_sign_streak >= confirm && crisp_snr))) {
             if (z_fast) ++s->z_pursuit_triggers;
             if (original_score < 12) ++s->pdaf_indep_triggers;
@@ -1171,9 +1136,9 @@ static inline int afc_phase_filter_score(struct AfcPhaseState *s, int mode, int 
             return original_score;
         }
 
-        /* Confirmed clean PDAF defocus -> +6 (+5 Steady) */
+        /* Confirmed clean PDAF defocus -> +6 */
         if (clean_snr) {
-            int indep_score = (mode == 2) ? 5 : 6;
+            const int indep_score = 6;
             if (original_score < indep_score) {
                 ++s->pdaf_indep_triggers;
                 return indep_score;
@@ -1198,12 +1163,11 @@ static inline int afc_phase_filter_ready(struct AfcPhaseState *s, int mode, int 
     if (afc_phase_cdaf_verify_active(s, now_us) || afc_phase_contrast_drop_strong(s, now_us)) {
         return 1;
     }
-    if (fresh && s->urgent_streak >= (mode == 0 ? 1u : 2u) && elapsed_since_done_ms >= 30u) {
+    if (fresh && s->urgent_streak >= 2u && elapsed_since_done_ms >= 30u) {
         return 1;
     }
     uint32_t hold_ms = t.post_lock_ms;
-    /* Rev 18: Honor post_lock_ms on stationary final lock (removed unconditional last_run_promoted_pdaf
-     * bypass which collapsed post_lock_ms to 22ms and caused post-lock micro-twitching!).
+    /* Rev 18/21: Honor post_lock_ms on stationary final lock.
      * Only shorten hold_ms when actively pursuing real motion (hot_tracking or z_pursuit) in same direction. */
     int rev_now = (s->last_direct_sign != 0 && s->last_sign == -s->last_direct_sign);
     if ((afc_phase_hot_tracking(s, now_us) || afc_phase_z_pursuit(s, now_us)) &&
@@ -1212,7 +1176,7 @@ static inline int afc_phase_filter_ready(struct AfcPhaseState *s, int mode, int 
         hold_ms = t.pdaf_followup_ms;
     }
     if (track_moving) {
-        uint32_t trk_hold = (mode == 0) ? 30u : (mode == 1) ? 55u : 150u;
+        const uint32_t trk_hold = 55u;
         if (trk_hold < hold_ms) hold_ms = trk_hold;
     }
     if (elapsed_since_done_ms < hold_ms) {
@@ -1403,9 +1367,8 @@ static inline uint8_t afc_phase_filter_peak_conf(struct AfcPhaseState *s, int mo
                          s->z_vel_sign != 0 && s->z_vel_sign == sign &&
                          s->z_trk_us != 0 && now_us >= s->z_trk_us &&
                          (now_us - s->z_trk_us) <= 140000ULL && s->pdaf_osc_count == 0);
-    if ((mode == 0 && raw_conf >= t.pdaf_urgent_raw_conf) ||
-        (afc_phase_hot_tracking(s, now_us) && raw_conf >= (min_conf + 6)) ||
-        (z_pursuit_now && mode != 2 && raw_conf >= (min_conf + 4))) {
+    if ((afc_phase_hot_tracking(s, now_us) && raw_conf >= (min_conf + 6)) ||
+        (z_pursuit_now && raw_conf >= (min_conf + 4))) {
         req_frames = 1u;
     }
     int ready_ok = (s->peak_streak >= req_frames) ||
@@ -1621,13 +1584,13 @@ static inline int afc_phase_in_flight_retarget(struct AfcPhaseState *s, int mode
                                                int32_t raw_conf, int32_t periodic_flag,
                                                int32_t is_multi_depth, double steps_per_fdelta,
                                                uint64_t now_us, int32_t *new_peak_out) {
-    if (!s || !new_peak_out || mode == 2) return 0; /* Steady mode stays stop-and-verify */
+    if (!s || !new_peak_out) return 0;
     if (cur_alg != 1u) return 0;                    /* Never interrupt CDAF 1-shot rescue */
     if (inf_pos >= near_pos || cur_lens_pos < inf_pos || cur_lens_pos > near_pos) return 0;
     if (!(steps_per_fdelta > 0.5 && steps_per_fdelta < 10000.0)) return 0;
 
-    unsigned max_retargets = (mode == 0) ? 5u : 3u;
-    uint64_t min_gap_us = (mode == 0) ? 28000ULL : 42000ULL;
+    const unsigned max_retargets = 3u;
+    const uint64_t min_gap_us = 42000ULL;
     if (s->retarget_count_in_run >= max_retargets) return 0;
     if (s->last_retarget_us != 0 && now_us >= s->last_retarget_us &&
         (now_us - s->last_retarget_us) < min_gap_us) return 0;
@@ -1671,7 +1634,7 @@ static inline int afc_phase_in_flight_retarget(struct AfcPhaseState *s, int mode
     int32_t shift = target - old_peak;
     int32_t abs_shift = shift < 0 ? -shift : shift;
     double shift_fd = (double)abs_shift / steps_per_fdelta;
-    double min_fd = (mode == 0) ? 1.6 : 2.2;
+    const double min_fd = 2.2;
     if (abs_shift < 10 || shift_fd < min_fd) return 0;
 
     /* Rev 18: Near landing (<= 1.5 F-delta from old_peak), suppress small micro-retargets (< 3.0 F-delta)

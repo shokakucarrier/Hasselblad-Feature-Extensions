@@ -56,8 +56,150 @@ struct X2dTrackResult {
     int pan_dy;        /* Rev 15: Detected global vertical camera pan (px) */
 };
 
+/* Rev 21: 3-mode AF-C 3D-Tracking tuning (Fast / Medium / Steady).
+ * Differentiates tracking agility, smoothing, occlusion hold, and anti-distractor stickiness. */
+struct AfcTrackTuning {
+    int base_radius;          /* Base locked search radius (px in 160x120) */
+    int speed_radius_cap;     /* Max extra radius added from subject velocity */
+    int coast_radius;         /* Search radius while coasting */
+    int lost_radius;          /* Search radius while lost */
+    float locked_beta_hi;     /* Spatial motion prior weight (textured target) */
+    float locked_beta_lo_tex; /* Spatial motion prior weight (low-texture target) */
+    float high_score;         /* High-confidence score floor (locked/coasting) */
+    float high_psr;           /* High-confidence PSR floor (locked/coasting) */
+    float lost_reacq_score;   /* Re-acquisition score floor from LOST */
+    float lost_reacq_psr;     /* Re-acquisition PSR floor from LOST */
+    float med_score;          /* Medium-confidence score floor */
+    float med_psr;            /* Medium-confidence PSR floor */
+    float max_jump_pan;       /* Max medium-conf jump during camera pan (px) */
+    float max_jump_static;    /* Max medium-conf jump when camera static (px) */
+    float vel_alpha_hi;       /* High-conf velocity filter alpha */
+    float vel_alpha_hi_pan;   /* High-conf velocity filter alpha during pan */
+    float vel_alpha_lo;       /* Med-conf velocity filter alpha */
+    float vel_alpha_lo_pan;   /* Med-conf velocity filter alpha during pan */
+    float smooth_min;         /* One-Euro min smoothing alpha when still */
+    float smooth_slope;       /* One-Euro speed-to-alpha slope */
+    float smooth_max_hi;      /* One-Euro max alpha on high-conf motion */
+    float smooth_max_lo;      /* One-Euro max alpha on med-conf motion */
+    float smooth_max_lo_pan;  /* One-Euro max alpha on med-conf pan */
+    float adapt_min_score;    /* Min score to adapt appearance template */
+    float adapt_min_psr;      /* Min PSR to adapt appearance template */
+    float lr_struct;          /* Structural template adaptation rate */
+    float lr_color;           /* Color histogram adaptation rate */
+    unsigned coast_max_frames;/* Occlusion coasting frames before LOST */
+    float lead_gain;          /* Kinematic velocity lead factor */
+    float lead_min_v;         /* Min speed (px/frame) to enable lead */
+    int32_t deadband_norm;    /* Output anti-jitter deadband in 0..10000 units */
+};
+
+static inline struct AfcTrackTuning afc_tracker_tuning(int mode) {
+    struct AfcTrackTuning p;
+    if (mode == 0) {
+        /* 快速 (Fast): wide search, agile velocity/pan pickup, light smoothing, short coast */
+        p.base_radius = 28;
+        p.speed_radius_cap = 12;
+        p.coast_radius = 36;
+        p.lost_radius = 44;
+        p.locked_beta_hi = 0.08f;
+        p.locked_beta_lo_tex = 0.11f;
+        p.high_score = 0.48f;
+        p.high_psr = 3.0f;
+        p.lost_reacq_score = 0.54f;
+        p.lost_reacq_psr = 3.5f;
+        p.med_score = 0.35f;
+        p.med_psr = 1.9f;
+        p.max_jump_pan = 16.0f;
+        p.max_jump_static = 12.0f;
+        p.vel_alpha_hi = 0.55f;
+        p.vel_alpha_hi_pan = 0.68f;
+        p.vel_alpha_lo = 0.30f;
+        p.vel_alpha_lo_pan = 0.44f;
+        p.smooth_min = 0.36f;
+        p.smooth_slope = 0.22f;
+        p.smooth_max_hi = 0.96f;
+        p.smooth_max_lo = 0.68f;
+        p.smooth_max_lo_pan = 0.78f;
+        p.adapt_min_score = 0.52f;
+        p.adapt_min_psr = 3.4f;
+        p.lr_struct = 0.055f;
+        p.lr_color = 0.075f;
+        p.coast_max_frames = 6u;
+        p.lead_gain = 0.80f;
+        p.lead_min_v = 1.6f;
+        p.deadband_norm = 28;
+    } else if (mode == 2) {
+        /* 稳健 (Steady): tight anti-distractor prior, strong smoothing, slow adaptation, long occlusion hold */
+        p.base_radius = 20;
+        p.speed_radius_cap = 8;
+        p.coast_radius = 30;
+        p.lost_radius = 36;
+        p.locked_beta_hi = 0.16f;
+        p.locked_beta_lo_tex = 0.21f;
+        p.high_score = 0.56f;
+        p.high_psr = 3.6f;
+        p.lost_reacq_score = 0.64f;
+        p.lost_reacq_psr = 4.2f;
+        p.med_score = 0.43f;
+        p.med_psr = 2.5f;
+        p.max_jump_pan = 10.0f;
+        p.max_jump_static = 6.5f;
+        p.vel_alpha_hi = 0.34f;
+        p.vel_alpha_hi_pan = 0.48f;
+        p.vel_alpha_lo = 0.18f;
+        p.vel_alpha_lo_pan = 0.28f;
+        p.smooth_min = 0.18f;
+        p.smooth_slope = 0.12f;
+        p.smooth_max_hi = 0.82f;
+        p.smooth_max_lo = 0.50f;
+        p.smooth_max_lo_pan = 0.60f;
+        p.adapt_min_score = 0.60f;
+        p.adapt_min_psr = 4.0f;
+        p.lr_struct = 0.025f;
+        p.lr_color = 0.035f;
+        p.coast_max_frames = 16u;
+        p.lead_gain = 0.40f;
+        p.lead_min_v = 2.2f;
+        p.deadband_norm = 52;
+    } else {
+        /* 中等 (Medium, default): balanced tracking agility and clutter rejection */
+        p.base_radius = 24;
+        p.speed_radius_cap = 10;
+        p.coast_radius = 34;
+        p.lost_radius = 40;
+        p.locked_beta_hi = 0.11f;
+        p.locked_beta_lo_tex = 0.15f;
+        p.high_score = 0.52f;
+        p.high_psr = 3.3f;
+        p.lost_reacq_score = 0.58f;
+        p.lost_reacq_psr = 3.8f;
+        p.med_score = 0.38f;
+        p.med_psr = 2.2f;
+        p.max_jump_pan = 13.0f;
+        p.max_jump_static = 9.0f;
+        p.vel_alpha_hi = 0.46f;
+        p.vel_alpha_hi_pan = 0.60f;
+        p.vel_alpha_lo = 0.24f;
+        p.vel_alpha_lo_pan = 0.36f;
+        p.smooth_min = 0.26f;
+        p.smooth_slope = 0.17f;
+        p.smooth_max_hi = 0.92f;
+        p.smooth_max_lo = 0.60f;
+        p.smooth_max_lo_pan = 0.70f;
+        p.adapt_min_score = 0.55f;
+        p.adapt_min_psr = 3.7f;
+        p.lr_struct = 0.040f;
+        p.lr_color = 0.055f;
+        p.coast_max_frames = 10u;
+        p.lead_gain = 0.65f;
+        p.lead_min_v = 1.8f;
+        p.deadband_norm = 38;
+    }
+    return p;
+}
+
 struct X2dTracker {
     int state;
+    int response_mode; /* 0=Fast, 1=Medium (default), 2=Steady */
     int tw, th;        /* Even template dimensions: [14..28] x [12..24] */
     int half_w, half_h;
 
@@ -542,6 +684,13 @@ static inline void afc_tracker_reset(struct X2dTracker *t) {
     if (!t) return;
     memset(t, 0, sizeof(*t));
     t->state = X2D_TRK_IDLE;
+    t->response_mode = 1;
+}
+
+static inline void afc_tracker_set_mode(struct X2dTracker *t, int mode) {
+    if (!t) return;
+    if (mode < 0 || mode > 2) mode = 1;
+    t->response_mode = mode;
 }
 
 /* Initialize tracker on first frame of AF-C session at normalized box (nx, ny, nw, nh) in 0..10000 */
@@ -666,11 +815,13 @@ static inline struct X2dTrackResult afc_tracker_update(struct X2dTracker *t,
     int ecx = (int)(ego_x + 0.5f);
     int ecy = (int)(ego_y + 0.5f);
 
+    const struct AfcTrackTuning tune = afc_tracker_tuning(t->response_mode);
+
     /* Dynamic search radius: expands smoothly with subject speed, coasting, or lost state */
     float cur_speed_30 = hypotf(t->vx, t->vy);
-    int locked_r = 24 + x2d_trk_clampi((int)(cur_speed_30 * 0.7f), 0, 10);
+    int locked_r = tune.base_radius + x2d_trk_clampi((int)(cur_speed_30 * 0.7f), 0, tune.speed_radius_cap);
     int radius = (t->state == X2D_TRK_LOCKED) ? locked_r :
-                 (t->state == X2D_TRK_COASTING) ? 34 : 40;
+                 (t->state == X2D_TRK_COASTING) ? tune.coast_radius : tune.lost_radius;
     int sx0 = x2d_trk_clampi(pcx - radius, t->half_w, X2D_TRK_W - t->half_w - 1);
     int sx1 = x2d_trk_clampi(pcx + radius, t->half_w, X2D_TRK_W - t->half_w - 1);
     int sy0 = x2d_trk_clampi(pcy - radius, t->half_h, X2D_TRK_H - t->half_h - 1);
@@ -703,9 +854,9 @@ static inline struct X2dTrackResult afc_tracker_update(struct X2dTracker *t,
     const float alpha_c = t->color_alpha;
     const float alpha_s = 1.0f - alpha_c;
     const float inv_r2 = 1.0f / (float)(radius * radius + 1);
-    const float locked_beta = (t->init_luma_energy < 10.0f) ? 0.14f : 0.10f;
+    const float locked_beta = (t->init_luma_energy < 10.0f) ? tune.locked_beta_lo_tex : tune.locked_beta_hi;
     const float motion_beta = (t->state == X2D_TRK_LOST) ? 0.03f :
-                              (t->state == X2D_TRK_COASTING) ? 0.08f : locked_beta;
+                              (t->state == X2D_TRK_COASTING) ? (locked_beta * 0.70f) : locked_beta;
     const int c_hw = x2d_trk_clampi((t->half_w * 4) / 5, 4, 14);
     const int c_hh = x2d_trk_clampi((t->half_h * 4) / 5, 4, 12);
 
@@ -918,10 +1069,10 @@ static inline struct X2dTrackResult afc_tracker_update(struct X2dTracker *t,
 
     /* Confidence state transitions & model updates */
     int high_conf = (t->state == X2D_TRK_LOST)
-        ? (best_raw_score >= 0.58f && psr >= 3.8f)
-        : (best_raw_score >= 0.50f && psr >= 3.2f);
+        ? (best_raw_score >= tune.lost_reacq_score && psr >= tune.lost_reacq_psr)
+        : (best_raw_score >= tune.high_score && psr >= tune.high_psr);
     int med_conf = (t->state != X2D_TRK_LOST) &&
-                   (best_raw_score >= 0.36f && psr >= 2.0f);
+                   (best_raw_score >= tune.med_score && psr >= tune.med_psr);
     /* Clutter/low-light jump guard: reject sudden marginal-confidence leaps onto background edges,
      * while respecting genuine ego-motion camera pans (jump measured from best of pred or ego). */
     if (!high_conf && med_conf && t->state == X2D_TRK_LOCKED) {
@@ -930,7 +1081,7 @@ static inline struct X2dTrackResult afc_tracker_update(struct X2dTracker *t,
             float ego_dist = hypotf(sub_x - ego_x, sub_y - ego_y);
             if (ego_dist < jump_dist) jump_dist = ego_dist;
         }
-        float max_jump = pan_active ? 14.0f : 10.0f;
+        float max_jump = pan_active ? tune.max_jump_pan : tune.max_jump_static;
         if (jump_dist > max_jump) {
             med_conf = 0;
         }
@@ -940,16 +1091,18 @@ static inline struct X2dTrackResult afc_tracker_update(struct X2dTracker *t,
         float meas_vx = (sub_x - t->cx) / dt_frames;
         float meas_vy = (sub_y - t->cy) / dt_frames;
         /* Alpha-beta velocity filter (fast spin-up during sudden camera pan) */
-        float vel_alpha = high_conf ? (pan_active ? 0.62f : 0.48f) : (pan_active ? 0.38f : 0.25f);
+        float vel_alpha = high_conf
+            ? (pan_active ? tune.vel_alpha_hi_pan : tune.vel_alpha_hi)
+            : (pan_active ? tune.vel_alpha_lo_pan : tune.vel_alpha_lo);
         t->vx = x2d_trk_clampf((1.0f - vel_alpha) * t->vx + vel_alpha * meas_vx, -28.0f, 28.0f);
         t->vy = x2d_trk_clampf((1.0f - vel_alpha) * t->vy + vel_alpha * meas_vy, -22.0f, 22.0f);
         t->cx = x2d_trk_clampf(sub_x, (float)t->half_w, (float)(X2D_TRK_W - t->half_w));
         t->cy = x2d_trk_clampf(sub_y, (float)t->half_h, (float)(X2D_TRK_H - t->half_h));
 
-        /* Adaptive One-Euro style output smoothing: rock-solid when still, ultra-snappy on pan/motion */
+        /* Adaptive One-Euro style output smoothing: tuned by Fast/Medium/Steady response mode */
         float speed = hypotf(t->cx - t->filt_x, t->cy - t->filt_y);
-        float max_s = high_conf ? 0.94f : (pan_active ? 0.72f : 0.62f);
-        float smooth = x2d_trk_clampf(0.28f + speed * 0.18f, 0.28f, max_s);
+        float max_s = high_conf ? tune.smooth_max_hi : (pan_active ? tune.smooth_max_lo_pan : tune.smooth_max_lo);
+        float smooth = x2d_trk_clampf(tune.smooth_min + speed * tune.smooth_slope, tune.smooth_min, max_s);
         t->filt_x += smooth * (t->cx - t->filt_x);
         t->filt_y += smooth * (t->cy - t->filt_y);
 
@@ -958,7 +1111,7 @@ static inline struct X2dTrackResult afc_tracker_update(struct X2dTracker *t,
         ++t->locked_frames;
 
         /* Scale-resilient conservative appearance adaptation on clean lock */
-        if (high_conf && best_raw_score >= 0.54f && psr >= 3.6f) {
+        if (high_conf && best_raw_score >= tune.adapt_min_score && psr >= tune.adapt_min_psr) {
             float cur_y[X2D_TRK_MAX_PATCH];
             float cur_g[X2D_TRK_MAX_PATCH];
             int n = t->tw * t->th;
@@ -967,19 +1120,19 @@ static inline struct X2dTrackResult afc_tracker_update(struct X2dTracker *t,
             if (min_ey < 3.0f) min_ey = 3.0f;
             if (cur_ey >= min_ey) {
                 x2d_trk_extract_patch(t->grad, best_x, best_y, t->tw, t->th, t->win, cur_g);
-                const float lr_s = 0.045f;
+                const float lr_s = tune.lr_struct;
                 for (int i = 0; i < n; ++i) {
                     t->adapt_y[i] = (1.0f - lr_s) * t->adapt_y[i] + lr_s * cur_y[i];
                     t->adapt_g[i] = (1.0f - lr_s) * t->adapt_g[i] + lr_s * cur_g[i];
                 }
                 x2d_trk_rebuild_blend(t);
-                x2d_trk_update_color_model(t, f, best_x, best_y, 0.06f, 0);
+                x2d_trk_update_color_model(t, f, best_x, best_y, tune.lr_color, 0);
             }
         }
     } else {
-        /* Occluded or lost: coast gently for up to 8 frames, then hold steady */
+        /* Occluded or lost: coast gently for up to mode-tuned frames, then hold steady */
         ++t->coast_frames;
-        if (t->coast_frames <= 8 && t->state != X2D_TRK_LOST) {
+        if (t->coast_frames <= tune.coast_max_frames && t->state != X2D_TRK_LOST) {
             t->state = X2D_TRK_COASTING;
             t->vx *= 0.78f;
             t->vy *= 0.78f;
@@ -997,15 +1150,14 @@ static inline struct X2dTrackResult afc_tracker_update(struct X2dTracker *t,
         }
     }
 
-    /* Rev 15: Bounded ~25ms kinematic lead on pushed AF ROI during steady fast motion so the
-     * PDAF box stays centered on the moving subject instead of trailing onto the background! */
+    /* Rev 15/21: Bounded kinematic lead on pushed AF ROI during steady fast motion */
     float push_x = t->filt_x;
     float push_y = t->filt_y;
     if (t->state == X2D_TRK_LOCKED && high_conf && t->locked_frames >= 3u) {
         float v_mag = hypotf(t->vx, t->vy);
-        if (v_mag >= 1.8f) {
-            float lead_x = x2d_trk_clampf(t->vx * 0.72f, -5.0f, 5.0f);
-            float lead_y = x2d_trk_clampf(t->vy * 0.72f, -4.0f, 4.0f);
+        if (v_mag >= tune.lead_min_v) {
+            float lead_x = x2d_trk_clampf(t->vx * tune.lead_gain, -5.0f, 5.0f);
+            float lead_y = x2d_trk_clampf(t->vy * tune.lead_gain, -4.0f, 4.0f);
             push_x = x2d_trk_clampf(push_x + lead_x, (float)t->half_w, (float)(X2D_TRK_W - t->half_w));
             push_y = x2d_trk_clampf(push_y + lead_y, (float)t->half_h, (float)(X2D_TRK_H - t->half_h));
         }
@@ -1014,11 +1166,11 @@ static inline struct X2dTrackResult afc_tracker_update(struct X2dTracker *t,
     int32_t out_nx = x2d_trk_clampi((int32_t)(push_x * (10000.0f / (float)X2D_TRK_W) + 0.5f), 0, 10000);
     int32_t out_ny = x2d_trk_clampi((int32_t)(push_y * (10000.0f / (float)X2D_TRK_H) + 0.5f), 0, 10000);
 
-    /* Anti-jitter deadband: ignore < 0.32% micro-drift so PDAF & UI box stay rock-steady */
+    /* Anti-jitter deadband tuned by response mode */
     int32_t dnx = out_nx - t->last_out_nx; if (dnx < 0) dnx = -dnx;
     int32_t dny = out_ny - t->last_out_ny; if (dny < 0) dny = -dny;
     int moved = (t->state == X2D_TRK_LOCKED || t->state == X2D_TRK_COASTING) &&
-                (dnx >= 32 || dny >= 32);
+                (dnx >= tune.deadband_norm || dny >= tune.deadband_norm);
     if (moved) {
         t->last_out_nx = out_nx;
         t->last_out_ny = out_ny;

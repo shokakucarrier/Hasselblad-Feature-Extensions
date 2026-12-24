@@ -14,8 +14,66 @@
  *  - Computes next dynamic ROI crop window for small-subject optical magnification. */
 
 #define X2D_SUBJ_TRACK_SLOTS        12
-#define X2D_SUBJ_MISS_GRACE         3
-#define X2D_SUBJ_INSTANT_CONF_MILLI 340
+#define X2D_SUBJ_MISS_GRACE         4
+#define X2D_SUBJ_INSTANT_CONF_MILLI 680
+
+/* Rev 21: 3-mode YOLO Subject Detection confidence & box-switching hysteresis tuning.
+ * Prevents low-confidence false positives from hijacking the AF box across all modes,
+ * with crisp differentiation between Fast (0), Medium (1), and Steady (2). */
+struct X2dSubjTuning {
+    int det_conf_milli;         /* Base confidence passed to YOLO11n detector */
+    uint16_t small_min_conf;    /* Min conf for distant birds/aircraft or small (<18%) targets */
+    uint16_t std_min_conf;      /* Min conf for normal-sized pets/vehicles */
+    uint16_t instant_conf;      /* Min conf for single-frame immediate confirmation */
+    uint16_t af_acquire_conf;   /* Min EMA conf required to acquire/jump primary AF box */
+    uint16_t confirm_frames;    /* Consecutive frames needed to confirm below instant_conf */
+    int miss_grace;             /* Unmatched frames before dropping a track */
+    int32_t ema_still;          /* Box EMA alpha (%) when stationary */
+    int32_t ema_move;           /* Box EMA alpha (%) when moving */
+    int32_t switch_hyst_pct;    /* Stickiness distance bonus (%) for current primary target */
+};
+
+static inline struct X2dSubjTuning x2d_subj_tuning(int mode) {
+    struct X2dSubjTuning p;
+    if (mode == 0) {
+        /* 快速 (Fast): nimble acquisition while still rejecting low-conf (<0.34/0.42) false triggers */
+        p.det_conf_milli = 340;
+        p.small_min_conf = 340;
+        p.std_min_conf = 420;
+        p.instant_conf = 580;
+        p.af_acquire_conf = 460;
+        p.confirm_frames = 2;
+        p.miss_grace = 2;
+        p.ema_still = 65;
+        p.ema_move = 85;
+        p.switch_hyst_pct = 15;
+    } else if (mode == 2) {
+        /* 稳健 (Steady): strict high-confidence gate + strong target stickiness */
+        p.det_conf_milli = 560;
+        p.small_min_conf = 560;
+        p.std_min_conf = 640;
+        p.instant_conf = 780;
+        p.af_acquire_conf = 680;
+        p.confirm_frames = 4;
+        p.miss_grace = 6;
+        p.ema_still = 35;
+        p.ema_move = 58;
+        p.switch_hyst_pct = 60;
+    } else {
+        /* 中等 (Medium, default): balanced confidence floor and box stability */
+        p.det_conf_milli = 440;
+        p.small_min_conf = 440;
+        p.std_min_conf = 520;
+        p.instant_conf = 680;
+        p.af_acquire_conf = 560;
+        p.confirm_frames = 3;
+        p.miss_grace = 4;
+        p.ema_still = 50;
+        p.ema_move = 72;
+        p.switch_hyst_pct = 35;
+    }
+    return p;
+}
 
 struct X2dSubjTrackSlot {
     int active;
@@ -23,9 +81,10 @@ struct X2dSubjTrackSlot {
     int32_t x1, y1, x2, y2;
     int32_t aim_x, aim_y;
     uint16_t conf_milli;
+    uint16_t ema_conf_milli;
     uint8_t coco_cls;
     uint8_t category;
-    uint8_t confirmed; /* 1 once conf >= 0.34 or matched across >= 2 frames */
+    uint8_t confirmed; /* 1 once conf >= instant_conf or matched across >= confirm_frames */
     uint16_t age_frames;
     uint16_t miss_frames;
 };
@@ -35,6 +94,8 @@ struct X2dSubjMultiTracker {
     uint32_t next_id;
     uint32_t locked_id;
     uint32_t active_af_id;
+    uint32_t last_primary_id;
+    int response_mode; /* 0=Fast, 1=Medium (default), 2=Steady */
 };
 
 struct X2dSubjCropBox {
@@ -119,8 +180,25 @@ static inline struct X2dSubjCropBox x2d_subj_make_crop(int32_t cx, int32_t cy, i
 }
 
 static inline void x2d_subj_tracker_reset(struct X2dSubjMultiTracker *t) {
+    int saved_mode = (t && t->response_mode >= 0 && t->response_mode <= 2) ? t->response_mode : 1;
     memset(t, 0, sizeof(*t));
     t->next_id = 1u;
+    t->response_mode = saved_mode;
+}
+
+static inline void x2d_subj_tracker_set_mode(struct X2dSubjMultiTracker *t, int mode) {
+    if (!t) return;
+    if (mode < 0 || mode > 2) mode = 1;
+    t->response_mode = mode;
+}
+
+static inline uint16_t x2d_st_det_min_conf(const struct X2dSubjTuning *tune,
+                                           const struct X2dSubjectDet *dt) {
+    int32_t w = dt->x2 - dt->x1;
+    int32_t h = dt->y2 - dt->y1;
+    int is_distant_cls = (dt->coco_cls == 14u || dt->coco_cls == 4u);
+    int is_small = (w < 1800 && h < 1800);
+    return (is_distant_cls || is_small) ? tune->small_min_conf : tune->std_min_conf;
 }
 
 static inline void x2d_subj_tracker_set_lock(struct X2dSubjMultiTracker *t, uint32_t track_id) {
@@ -151,6 +229,7 @@ static inline void x2d_subj_tracker_update_roi(struct X2dSubjMultiTracker *t,
     if (det_count < 0) det_count = 0;
     if (det_count > X2D_SUBJ_MAX_BOXES) det_count = X2D_SUBJ_MAX_BOXES;
     int zoomed = (crop && crop->is_zoomed) ? 1 : 0;
+    const struct X2dSubjTuning tune = x2d_subj_tuning(t->response_mode);
 
     /* Drop slots whose category was disabled */
     for (int s = 0; s < X2D_SUBJ_TRACK_SLOTS; ++s) {
@@ -160,6 +239,7 @@ static inline void x2d_subj_tracker_update_roi(struct X2dSubjMultiTracker *t,
         if (!keep) {
             if (t->locked_id == t->slots[s].track_id) t->locked_id = 0u;
             if (t->active_af_id == t->slots[s].track_id) t->active_af_id = 0u;
+            if (t->last_primary_id == t->slots[s].track_id) t->last_primary_id = 0u;
             t->slots[s].active = 0;
         }
     }
@@ -169,17 +249,24 @@ static inline void x2d_subj_tracker_update_roi(struct X2dSubjMultiTracker *t,
     memset(slot_matched, 0, sizeof(slot_matched));
     memset(det_matched, 0, sizeof(det_matched));
 
-    /* Greedy association: prefer highest IoU (same category), fallback to close center */
+    /* Greedy association: prefer highest IoU (same category), fallback to close center.
+     * Enforce mode-tuned confidence floor (giving active/locked tracks a small -60milli retention margin). */
     for (;;) {
         int best_s = -1, best_d = -1;
         int32_t best_score = 0;
         for (int s = 0; s < X2D_SUBJ_TRACK_SLOTS; ++s) {
             if (!t->slots[s].active || slot_matched[s]) continue;
+            int is_sticky = (t->slots[s].confirmed &&
+                             (t->slots[s].track_id == t->locked_id ||
+                              t->slots[s].track_id == t->active_af_id));
             int32_t scx = (t->slots[s].x1 + t->slots[s].x2) / 2;
             int32_t scy = (t->slots[s].y1 + t->slots[s].y2) / 2;
             for (int d = 0; d < det_count; ++d) {
                 if (det_matched[d]) continue;
                 if (dets[d].category != t->slots[s].category) continue;
+                uint16_t req_conf = x2d_st_det_min_conf(&tune, &dets[d]);
+                if (is_sticky && req_conf > 60u) req_conf = (uint16_t)(req_conf - 60u);
+                if (dets[d].conf_milli < req_conf) continue;
                 int32_t iou = x2d_st_iou_milli(
                     t->slots[s].x1, t->slots[s].y1, t->slots[s].x2, t->slots[s].y2,
                     dets[d].x1, dets[d].y1, dets[d].x2, dets[d].y2);
@@ -210,7 +297,7 @@ static inline void x2d_subj_tracker_update_roi(struct X2dSubjMultiTracker *t,
         int32_t new_cx = (dt->x1 + dt->x2) / 2;
         int32_t new_cy = (dt->y1 + dt->y2) / 2;
         int32_t move = x2d_st_abs(new_cx - old_cx) + x2d_st_abs(new_cy - old_cy);
-        int32_t alpha = (move >= 300) ? 78 : 55;
+        int32_t alpha = (move >= 300) ? tune.ema_move : tune.ema_still;
         int32_t inv = 100 - alpha;
         sl->x1 = (sl->x1 * inv + dt->x1 * alpha) / 100;
         sl->y1 = (sl->y1 * inv + dt->y1 * alpha) / 100;
@@ -218,10 +305,11 @@ static inline void x2d_subj_tracker_update_roi(struct X2dSubjMultiTracker *t,
         sl->y2 = (sl->y2 * inv + dt->y2 * alpha) / 100;
         x2d_st_compute_aim(sl->x1, sl->y1, sl->x2, sl->y2, sl->category, &sl->aim_x, &sl->aim_y);
         sl->conf_milli = dt->conf_milli;
+        sl->ema_conf_milli = (uint16_t)(((uint32_t)sl->ema_conf_milli * 45u + (uint32_t)dt->conf_milli * 55u) / 100u);
         sl->coco_cls = dt->coco_cls;
         sl->miss_frames = 0;
         if (sl->age_frames < 65000) sl->age_frames++;
-        if (sl->age_frames >= 2 || sl->conf_milli >= X2D_SUBJ_INSTANT_CONF_MILLI) {
+        if (sl->age_frames >= tune.confirm_frames || sl->conf_milli >= tune.instant_conf) {
             sl->confirmed = 1u;
         }
     }
@@ -247,19 +335,22 @@ static inline void x2d_subj_tracker_update_roi(struct X2dSubjMultiTracker *t,
         sl->miss_frames++;
         int is_small = (sw < 1600 && sh < 1600);
         int grace = (sl->track_id == t->locked_id || sl->track_id == t->active_af_id)
-                    ? (X2D_SUBJ_MISS_GRACE + 3)
-                    : (is_small && !zoomed ? (X2D_SUBJ_MISS_GRACE + 2) : X2D_SUBJ_MISS_GRACE);
-        if (!sl->confirmed) grace = 1; /* Unconfirmed low-conf candidates expire rapidly */
+                    ? (tune.miss_grace + 3)
+                    : (is_small && !zoomed ? (tune.miss_grace + 2) : tune.miss_grace);
+        if (!sl->confirmed) grace = 1; /* Unconfirmed candidates expire rapidly */
         if (sl->miss_frames > grace) {
             if (t->active_af_id == sl->track_id) t->active_af_id = 0u;
             if (t->locked_id == sl->track_id) t->locked_id = 0u;
+            if (t->last_primary_id == sl->track_id) t->last_primary_id = 0u;
             sl->active = 0;
         }
     }
 
-    /* Spawn new slots for unmatched detections */
+    /* Spawn new slots for unmatched detections that meet the mode-tuned confidence floor */
     for (int d = 0; d < det_count; ++d) {
         if (det_matched[d]) continue;
+        uint16_t req_conf = x2d_st_det_min_conf(&tune, &dets[d]);
+        if (dets[d].conf_milli < req_conf) continue;
         int free_s = -1;
         for (int s = 0; s < X2D_SUBJ_TRACK_SLOTS; ++s) {
             if (!t->slots[s].active) { free_s = s; break; }
@@ -276,9 +367,10 @@ static inline void x2d_subj_tracker_update_roi(struct X2dSubjMultiTracker *t,
         sl->category = dets[d].category;
         sl->coco_cls = dets[d].coco_cls;
         sl->conf_milli = dets[d].conf_milli;
+        sl->ema_conf_milli = dets[d].conf_milli;
         sl->age_frames = 1;
         sl->miss_frames = 0;
-        sl->confirmed = (sl->conf_milli >= X2D_SUBJ_INSTANT_CONF_MILLI) ? 1u : 0u;
+        sl->confirmed = (sl->conf_milli >= tune.instant_conf) ? 1u : 0u;
         x2d_st_compute_aim(sl->x1, sl->y1, sl->x2, sl->y2, sl->category, &sl->aim_x, &sl->aim_y);
     }
 }
@@ -291,11 +383,13 @@ static inline void x2d_subj_tracker_update(struct X2dSubjMultiTracker *t,
     x2d_subj_tracker_update_roi(t, dets, det_count, enabled_mask, &full);
 }
 
-/* Pick best confirmed target for AF: locked_id > active_af_id > nearest to (af_x, af_y). */
+/* Pick best confirmed target for AF: locked_id > active_af_id > high-confidence nearest to (af_x, af_y)
+ * with mode-tuned AF-acquisition confidence gate & target-switching stickiness hysteresis. */
 static inline int x2d_subj_tracker_pick_primary(const struct X2dSubjMultiTracker *t,
                                                 int32_t af_x, int32_t af_y,
                                                 struct X2dSubjectBox *out_box) {
     if (!t) return 0;
+    const struct X2dSubjTuning tune = x2d_subj_tuning(t->response_mode);
     int best_s = -1;
     if (t->locked_id != 0u) {
         for (int s = 0; s < X2D_SUBJ_TRACK_SLOTS; ++s) {
@@ -318,11 +412,24 @@ static inline int x2d_subj_tracker_pick_primary(const struct X2dSubjMultiTracker
         for (int s = 0; s < X2D_SUBJ_TRACK_SLOTS; ++s) {
             const struct X2dSubjTrackSlot *sl = &t->slots[s];
             if (!sl->active || !sl->confirmed) continue;
+            /* Anti-hijack confidence gate: low-confidence candidates never jump the AF box */
+            int is_prev_prim = (t->last_primary_id != 0u && sl->track_id == t->last_primary_id);
+            uint16_t req_acq = tune.af_acquire_conf;
+            if (is_prev_prim && req_acq > 50u) req_acq = (uint16_t)(req_acq - 50u);
+            uint16_t eff_conf = sl->ema_conf_milli > 0u ? sl->ema_conf_milli : sl->conf_milli;
+            if (eff_conf < req_acq) continue;
+
             int64_t dx = (int64_t)sl->aim_x - (int64_t)af_x;
             int64_t dy = (int64_t)sl->aim_y - (int64_t)af_y;
             int64_t d2 = dx * dx + dy * dy;
             if (af_x >= sl->x1 && af_x <= sl->x2 && af_y >= sl->y1 && af_y <= sl->y2) {
                 d2 /= 4;
+            }
+            /* Target-switching stickiness: favor current primary so distractions don't steal AF */
+            if (is_prev_prim && tune.switch_hyst_pct > 0) {
+                int64_t keep = 100 - tune.switch_hyst_pct;
+                if (keep < 20) keep = 20;
+                d2 = (d2 * keep * keep) / 10000LL;
             }
             if (d2 < best_dist2) {
                 best_dist2 = d2;

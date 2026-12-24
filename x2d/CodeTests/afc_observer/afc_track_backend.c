@@ -30,6 +30,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "afc_response_config.h"
 #include "afc_track_config.h"
 #include "afc_tracker_core.h"
 #include "afc_roi_sharpness.h"
@@ -199,6 +200,7 @@ static int32_t g_motion_grid_h = 0;
 static struct X2dTracker g_tracker;
 static struct X2dTrackFrame g_work_frame;
 static uint32_t g_worker_gen = 0;
+static int g_response_mode = X2D_AFC_MODE_MEDIUM;
 
 /* On-camera Pet & Vehicle/Aircraft subject detector state (YOLO11n FP16 NCNN via dlopen) */
 #define X2D_SUBJ_IN_W 320
@@ -646,9 +648,11 @@ static void session_begin_on_main(void *fsm) {
     memset(&subj_prim, 0, sizeof(subj_prim));
     if (!face_mode && __atomic_load_n(&g_subj_mask, __ATOMIC_ACQUIRE) != 0u) {
         pthread_mutex_lock(&g_subj_trk_mtx);
+        x2d_subj_tracker_set_mode(&g_subj_trk, __atomic_load_n(&g_response_mode, __ATOMIC_ACQUIRE));
         poll_subject_cmd_locked();
         if (x2d_subj_tracker_pick_primary(&g_subj_trk, inx, iny, &subj_prim)) {
             g_subj_trk.active_af_id = subj_prim.track_id;
+            g_subj_trk.last_primary_id = subj_prim.track_id;
             subj_acquired = 1;
         }
         pthread_mutex_unlock(&g_subj_trk_mtx);
@@ -1141,12 +1145,14 @@ static void *tracker_worker_thread(void *unused) {
         }
 
         uint64_t t0 = now_us();
+        int resp_mode = __atomic_load_n(&g_response_mode, __ATOMIC_ACQUIRE);
         if (g_worker_gen != fgen) {
             int32_t nx, ny, nw, nh;
             pthread_mutex_lock(&g_session_mtx);
             nx = g_init_nx; ny = g_init_ny; nw = g_init_nw; nh = g_init_nh;
             pthread_mutex_unlock(&g_session_mtx);
             afc_tracker_init(&g_tracker, &g_work_frame, nx, ny, nw, nh);
+            afc_tracker_set_mode(&g_tracker, resp_mode);
             g_worker_gen = fgen;
             g_worker_reanchor_seq = __atomic_load_n(&g_subj_reanchor_seq, __ATOMIC_ACQUIRE);
             __atomic_store_n(&g_tel_state, X2D_TRK_LOCKED, __ATOMIC_RELAXED);
@@ -1154,8 +1160,9 @@ static void *tracker_worker_thread(void *unused) {
             __atomic_store_n(&g_tel_src_h, g_work_frame.src_h, __ATOMIC_RELAXED);
             __atomic_add_fetch(&g_tel_frames_ok, 1, __ATOMIC_RELAXED);
         } else {
+            afc_tracker_set_mode(&g_tracker, resp_mode);
             struct X2dTrackResult r = afc_tracker_update(&g_tracker, &g_work_frame);
-            /* Fuse authoritative YOLO11n subject re-anchor into 60Hz tracker (eliminates drift!) */
+            /* Fuse authoritative YOLO11n subject re-anchor into 60Hz tracker (mode-tuned agility) */
             uint32_t rseq = __atomic_load_n(&g_subj_reanchor_seq, __ATOMIC_ACQUIRE);
             if (__atomic_load_n(&g_subj_af_active, __ATOMIC_ACQUIRE) &&
                 rseq != g_worker_reanchor_seq &&
@@ -1167,23 +1174,29 @@ static void *tracker_worker_thread(void *unused) {
                 int32_t rh = __atomic_load_n(&g_subj_reanchor_h, __ATOMIC_RELAXED);
                 int32_t ex = rx - r.norm_x; if (ex < 0) ex = -ex;
                 int32_t ey = ry - r.norm_y; if (ey < 0) ey = -ey;
-                if (r.state != X2D_TRK_LOCKED || ex > 350 || ey > 350) {
+                int32_t hard_thr = (resp_mode == 0) ? 320 : (resp_mode == 2 ? 460 : 380);
+                int32_t soft_thr = (resp_mode == 0) ? 70  : (resp_mode == 2 ? 120 : 90);
+                int32_t pull_pct = (resp_mode == 0) ? 50  : (resp_mode == 2 ? 25  : 38);
+                if (r.state != X2D_TRK_LOCKED || ex > hard_thr || ey > hard_thr) {
                     /* Tracker drifted or lost target: hard re-anchor onto fresh YOLO11n aim point */
                     afc_tracker_init(&g_tracker, &g_work_frame, rx, ry, rw, rh);
+                    afc_tracker_set_mode(&g_tracker, resp_mode);
                     r.state = X2D_TRK_LOCKED;
                     r.norm_x = rx;
                     r.norm_y = ry;
                     r.moved = 1;
-                } else if (ex > 80 || ey > 80) {
-                    /* Smooth 40% pull toward YOLO11n center for zero-jitter drift correction */
+                } else if (ex > soft_thr || ey > soft_thr) {
+                    /* Smooth mode-tuned pull toward YOLO11n center for zero-jitter drift correction */
+                    float pull = (float)pull_pct * 0.01f;
+                    float keep = 1.0f - pull;
                     float tx = ((float)rx / 10000.0f) * (float)(X2D_TRK_W - 1);
                     float ty = ((float)ry / 10000.0f) * (float)(X2D_TRK_H - 1);
-                    g_tracker.cx = g_tracker.cx * 0.60f + tx * 0.40f;
-                    g_tracker.cy = g_tracker.cy * 0.60f + ty * 0.40f;
-                    g_tracker.filt_x = g_tracker.filt_x * 0.60f + tx * 0.40f;
-                    g_tracker.filt_y = g_tracker.filt_y * 0.60f + ty * 0.40f;
-                    r.norm_x = (r.norm_x * 60 + rx * 40) / 100;
-                    r.norm_y = (r.norm_y * 60 + ry * 40) / 100;
+                    g_tracker.cx = g_tracker.cx * keep + tx * pull;
+                    g_tracker.cy = g_tracker.cy * keep + ty * pull;
+                    g_tracker.filt_x = g_tracker.filt_x * keep + tx * pull;
+                    g_tracker.filt_y = g_tracker.filt_y * keep + ty * pull;
+                    r.norm_x = (r.norm_x * (100 - pull_pct) + rx * pull_pct) / 100;
+                    r.norm_y = (r.norm_y * (100 - pull_pct) + ry * pull_pct) / 100;
                     r.moved = 1;
                 }
             }
@@ -1313,13 +1326,15 @@ static void *subject_det_thread(void *unused) {
         /* Adaptive resolution: 288x288 while searching/idle (same 2.3x-2.8x SAHI-lite optical detail),
          * 256x256 during active AF-C tracking for lowest single-thread re-anchor latency. */
         int afc_now = __atomic_load_n(&g_afc_session_active, __ATOMIC_ACQUIRE);
+        int resp_mode = __atomic_load_n(&g_response_mode, __ATOMIC_ACQUIRE);
+        struct X2dSubjTuning stune = x2d_subj_tuning(resp_mode);
         int target_sz = afc_now ? 256 : 288;
         struct X2dSubjectDet dets[X2D_SUBJ_MAX_BOXES];
         uint64_t t0 = now_us();
         int ndets = fn_detect(det_ctx, g_subj_work_y, X2D_SUBJ_IN_W,
                               g_subj_work_uv, X2D_SUBJ_IN_W,
                               X2D_SUBJ_IN_W, X2D_SUBJ_IN_H,
-                              target_sz, mask, 220, dets, X2D_SUBJ_MAX_BOXES);
+                              target_sz, mask, stune.det_conf_milli, dets, X2D_SUBJ_MAX_BOXES);
         uint32_t infer_ms = (uint32_t)((now_us() - t0) / 1000ULL);
         if (ndets < 0) {
             __atomic_store_n(&g_subj_slot_busy, 0, __ATOMIC_RELEASE);
@@ -1341,11 +1356,15 @@ static void *subject_det_thread(void *unused) {
         int32_t rx = 5000, ry = 5000, rw = 1000, rh = 1000;
 
         pthread_mutex_lock(&g_subj_trk_mtx);
+        x2d_subj_tracker_set_mode(&g_subj_trk, resp_mode);
         poll_subject_cmd_locked();
         x2d_subj_tracker_update_roi(&g_subj_trk, dets, ndets, mask, &g_subj_work_crop);
         next_crop = x2d_subj_plan_next_crop(&g_subj_trk, ref_x, ref_y, afc_now, ++g_subj_frame_idx);
         x2d_subj_tracker_export(&g_subj_trk, ref_x, ref_y, ++g_subj_pub_seq, mask,
                                 now_us() / 1000ULL, face_yield, infer_ms, 1u, &msg);
+        if (msg.count > 0u && msg.boxes[0].is_primary) {
+            g_subj_trk.last_primary_id = msg.boxes[0].track_id;
+        }
         if (afc_now && !face_yield && __atomic_load_n(&g_subj_af_active, __ATOMIC_ACQUIRE)) {
             uint32_t target_id = g_subj_trk.active_af_id;
             if (target_id == 0u && g_subj_trk.locked_id != 0u) target_id = g_subj_trk.locked_id;
@@ -1457,7 +1476,7 @@ static void publish_telemetry(int rc, int enabled) {
     memset(&sh, 0, sizeof(sh));
     x2d_afc_track_get_sharpness(&sh);
     int len = snprintf(text, sizeof(text),
-        "{\"protocol\":1,\"ready\":%s,\"reason\":%d,\"pid\":%d,\"enabled\":%d,"
+        "{\"protocol\":1,\"ready\":%s,\"reason\":%d,\"pid\":%d,\"enabled\":%d,\"responseMode\":%d,"
         "\"active\":%d,\"state\":%d,\"sessions\":%u,\"afcEntries\":%u,\"resets\":%u,\"faceDefers\":%u,"
         "\"framesOk\":%u,\"framesDrop\":%u,\"mapFail\":%u,\"updatesSent\":%u,"
         "\"srcW\":%d,\"srcH\":%d,\"lastUs\":%u,\"maxUs\":%u,"
@@ -1468,6 +1487,7 @@ static void publish_telemetry(int rc, int enabled) {
         "\"subjInferMs\":%u,\"subjLocked\":%u,\"subjAfId\":%u,\"subjZoom\":%u,"
         "\"subjGrabUs\":%u,\"subjGrabMaxUs\":%u}\n",
         rc == 0 ? "true" : "false", rc, getpid(), enabled,
+        __atomic_load_n(&g_response_mode, __ATOMIC_RELAXED),
         __atomic_load_n(&g_track_active, __ATOMIC_RELAXED),
         __atomic_load_n(&g_tel_state, __ATOMIC_RELAXED),
         __atomic_load_n(&g_tel_sessions, __ATOMIC_RELAXED),
@@ -1628,6 +1648,8 @@ static void *startup_thread(void *unused) {
 
     int enabled = afc_track_read_direct();
     __atomic_store_n(&g_config_enabled, enabled, __ATOMIC_RELEASE);
+    int resp_mode = afc_response_read_direct();
+    __atomic_store_n(&g_response_mode, resp_mode, __ATOMIC_RELEASE);
     uint32_t subj_mask = x2d_subject_read_enabled_mask();
     __atomic_store_n(&g_subj_mask, subj_mask, __ATOMIC_RELEASE);
 
@@ -1636,6 +1658,7 @@ static void *startup_thread(void *unused) {
     if (rc != 0) return NULL;
 
     int last_enabled = enabled;
+    int last_resp = resp_mode;
     uint32_t last_eff_subj = __atomic_load_n(&g_face_mode_enabled, __ATOMIC_ACQUIRE) ? 0u : subj_mask;
     uint32_t last_sig = 0;
     for (;;) {
@@ -1643,6 +1666,8 @@ static void *startup_thread(void *unused) {
         nanosleep(&ts, NULL);
         int latest = afc_track_read_direct();
         __atomic_store_n(&g_config_enabled, latest, __ATOMIC_RELEASE);
+        int latest_resp = afc_response_read_direct();
+        __atomic_store_n(&g_response_mode, latest_resp, __ATOMIC_RELEASE);
         uint32_t latest_subj = x2d_subject_read_enabled_mask();
         __atomic_store_n(&g_subj_mask, latest_subj, __ATOMIC_RELEASE);
         int latest_face_mode = __atomic_load_n(&g_face_mode_enabled, __ATOMIC_ACQUIRE);
@@ -1666,9 +1691,10 @@ static void *startup_thread(void *unused) {
                        __atomic_load_n(&g_tel_subj_frames, __ATOMIC_RELAXED) +
                        (uint32_t)latest_face_mode +
                        (__atomic_load_n(&g_sharp_seq, __ATOMIC_RELAXED) >> 1);
-        if (latest != last_enabled || latest_eff != last_eff_subj || sig != last_sig) {
+        if (latest != last_enabled || latest_resp != last_resp || latest_eff != last_eff_subj || sig != last_sig) {
             publish_telemetry(0, latest);
             last_enabled = latest;
+            last_resp = latest_resp;
             last_eff_subj = latest_eff;
             last_sig = sig;
         }

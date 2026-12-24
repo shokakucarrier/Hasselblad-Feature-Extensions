@@ -61,29 +61,24 @@ static inline int afc_ae_resolve_antflk(int antflk_mode, int detected_antflk) {
 }
 
 static inline int afc_ae_target_shu_idx(int mode, int afc_active, int moving, int eff_antflk) {
+    /* Rev 21: Unified LiveView shutter floor across all 3 response modes. */
+    (void)mode;
     if (eff_antflk == 1) {
-        /* 50Hz mains: 1/100s (1 full 100Hz ripple cycle) idle/steady;
-         * 1/200s (2x harmonic) during active AF-C Fast or Medium+moving to freeze motion blur. */
-        if (afc_active && (mode == 0 || (mode == 1 && moving))) {
+        /* 50Hz mains: 1/100s idle/static; 1/200s (2x harmonic) during active AF-C + motion. */
+        if (afc_active && moving) {
             return X2D_AE_SHU_1_200;
         }
         return X2D_AE_SHU_1_100;
     }
     if (eff_antflk == 2) {
-        /* 60Hz mains: 1/120s (1 full 120Hz ripple cycle) idle/steady;
-         * 1/240s (2x harmonic) during active AF-C Fast or Medium+moving. */
-        if (afc_active && (mode == 0 || (mode == 1 && moving))) {
+        /* 60Hz mains: 1/120s idle/static; 1/240s (2x harmonic) during active AF-C + motion. */
+        if (afc_active && moving) {
             return X2D_AE_SHU_1_240;
         }
         return X2D_AE_SHU_1_120;
     }
     /* Anti-flicker OFF (or outdoor/DC lighting) */
-    if (afc_active) {
-        if (mode == 0) return X2D_AE_SHU_1_250;
-        if (mode == 1) return X2D_AE_SHU_1_200;
-        return X2D_AE_SHU_1_160;
-    }
-    return (mode == 2) ? X2D_AE_SHU_1_125 : X2D_AE_SHU_1_160;
+    return afc_active ? X2D_AE_SHU_1_200 : X2D_AE_SHU_1_160;
 }
 
 /* Computes and applies an EV-neutral LiveView shutter floor shift (shu_idx += delta, agc_idx -= delta).

@@ -4,9 +4,9 @@
 #define X2D_AFC_SETTLE_POLICY_H
 
 static inline unsigned afc_settle_frames_for_mode(int mode) {
-    if (mode == 0) return 2;  /* 快速: ~33ms @ 60fps */
-    if (mode == 2) return 10; /* 稳健: ~167ms @ 60fps */
-    return 5;                 /* 中等(默认): ~83ms @ 60fps */
+    /* Rev 21: 统一三档 AFC 对焦稳定等待帧数 (~83ms @ 60fps)，区分点移至 3D 跟踪与 YOLO 置信度 */
+    (void)mode;
+    return 5;
 }
 
 static inline int afc_settle_result_for_mode(int original, unsigned channel, int afc,
