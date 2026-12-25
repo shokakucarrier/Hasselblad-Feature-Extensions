@@ -1392,11 +1392,13 @@ def op_diagnose(adb: AdbClient, auto_clean: bool = False) -> bool:
                         extra = (
                             f" rev={j.get('gateRevision')} mode={j.get('mode')}"
                             f" inFlight={j.get('pdafInflightRetargets', 0)}"
+                            f" busRoi={j.get('busRoiOverrides', 0)}/{j.get('busRoiStatPushes', 0)}"
+                            f" zBypass={j.get('trueZMotionBypasses', 0)}"
                             f" zPursuit={j.get('zPursuitTriggers', 0)} zLead={j.get('zLeadApplied', 0)}"
                             f" oor={j.get('pdafOorFastJumps', 0)} promo={j.get('pdafDirectPromotions', 0)}"
                             f" fv={j.get('pdafFvPasses', 0)}/{j.get('pdafFvRejects', 0)}"
-                            f" trust={j.get('pdafTrust', 0)} lvShu={j.get('lvShutterUs', 0)}us"
-                            f" aeBoost={j.get('lvAeBoosted', 0)}"
+                            f" trust={j.get('pdafTrust', 0)} trace={j.get('traceDumps', 0)}"
+                            f" lvShu={j.get('lvShutterUs', 0)}us aeBoost={j.get('lvAeBoosted', 0)}"
                         )
                     print(f"  模块[{label}]: {st}{extra}")
                 except ValueError:
@@ -2454,6 +2456,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--tui", action="store_true", help="打开交互式菜单 (诊断、快捷调参、安全卸载)")
     ap.add_argument("--enable-adb", action="store_true", help="仅开启机内 USB ADB 并等待上线")
     ap.add_argument("--diagnose", action="store_true", help="执行非交互式健康诊断")
+    ap.add_argument("--dump-trace", nargs="?", const="-", metavar="CSV_PATH", help="导出相机 /tmp/x2d-afc-trace.csv 逐帧黑匣子 ('-' 输出到终端)")
     ap.add_argument("--cleanup", action="store_true", help="诊断并自动清理调试残留 (不触碰 DCIM)")
     ap.add_argument("--install", action="store_true", help="非交互式通过 ADB 安装/更新 --payload 中的产物")
     ap.add_argument("--dry-run", action="store_true", help="只读预演安装计划，不修改相机任何文件")
@@ -2478,7 +2481,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0 if op_simulate_stock_dry_run(pdir) else 1
 
     has_explicit_mode = any([
-        args.tui, args.enable_adb, args.diagnose, args.cleanup, args.install,
+        args.tui, args.enable_adb, args.diagnose, args.dump_trace is not None, args.cleanup, args.install,
         args.dry_run, args.uninstall, args.set_afc_response is not None,
         args.set_3d_tracking is not None, args.set_liveview_timeout is not None,
     ])
@@ -2497,6 +2500,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if args.enable_adb:
             return 0 if op_enable_adb(adb) else 1
+        if args.dump_trace is not None:
+            res = _usb_batch(["cat /tmp/x2d-afc-trace.csv 2>&1; true"])
+            if not res:
+                print(red("错误: 无法通过 USB Interface 3 读取 /tmp/x2d-afc-trace.csv"))
+                return 1
+            csv_txt = res[0]
+            if not csv_txt.startswith("ts_ms,"):
+                print(yellow(f"暂无黑匣子记录 ({csv_txt.strip() or '空'})，请先在 AF-C 下半按对焦一次并松开。"))
+                return 1
+            if args.dump_trace == "-":
+                sys.stdout.write(csv_txt)
+            else:
+                out_p = Path(args.dump_trace).expanduser()
+                out_p.write_text(csv_txt, encoding="utf-8")
+                lines = max(0, len(csv_txt.splitlines()) - 1)
+                print(green(f"✓ 已导出 {lines} 帧 AF-C 黑匣子追踪记录 -> {out_p}"))
+            return 0
         if args.diagnose or args.cleanup:
             if not ensure_x2d_adb_ready(adb):
                 return 1

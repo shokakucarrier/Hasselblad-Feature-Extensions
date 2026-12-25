@@ -34,6 +34,7 @@
 #include "afc_track_config.h"
 #include "afc_tracker_core.h"
 #include "afc_roi_sharpness.h"
+#include "afc_bus.h"
 #include "x2d_subject_ipc.h"
 #include "subject_tracker_core.h"
 
@@ -148,6 +149,12 @@ static void *(*fn_operator_new)(size_t);
 
 static int (*orig_dcam_dequeue)(void *, void *, void **);
 static int (*fn_mem_map)(void *, void **);
+static int (*fn_phase_get_z_state)(struct X2dAfZState *);
+static uint32_t g_xy_seq;
+static struct X2dAfXyState g_xy_state;
+static uint64_t g_xy_target_switch_us;
+static int32_t g_xy_scale_rate_milli;
+static uint32_t g_tel_tpl_freeze_frames;
 static int (*fn_mem_sync)(void *, int);
 
 /* Shared runtime state */
@@ -515,6 +522,29 @@ int x2d_afc_track_get_sharpness(struct X2dRoiSharpness *out) {
     return 0;
 }
 
+static inline void publish_xy_state(const struct X2dAfXyState *s) {
+    uint32_t seq = __atomic_load_n(&g_xy_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_xy_seq, seq + 1u, __ATOMIC_RELEASE);
+    g_xy_state = *s;
+    __atomic_store_n(&g_xy_seq, seq + 2u, __ATOMIC_RELEASE);
+}
+
+__attribute__((visibility("default")))
+int x2d_afc_track_get_xy_state(struct X2dAfXyState *out) {
+    if (!out) return 0;
+    for (int tries = 0; tries < 4; ++tries) {
+        uint32_t s1 = __atomic_load_n(&g_xy_seq, __ATOMIC_ACQUIRE);
+        if (s1 == 0u || (s1 & 1u) != 0u) continue;
+        struct X2dAfXyState snap = g_xy_state;
+        uint32_t s2 = __atomic_load_n(&g_xy_seq, __ATOMIC_ACQUIRE);
+        if (s1 == s2) {
+            *out = snap;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int cam_focus_mode(void *cam) {
     if (!cam) return -1;
     U *vt = *(U **)cam;
@@ -640,6 +670,8 @@ static void session_begin_on_main(void *fsm) {
     if (face_owns) {
         update_face_roi_from_cam(cam, 0);
     }
+    __atomic_store_n(&g_xy_target_switch_us, now_us(), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_xy_scale_rate_milli, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_afc_session_active, 1, __ATOMIC_RELEASE);
 
     /* Pet / Vehicle subject AF ONLY when stock Face/Eye detection mode is OFF */
@@ -702,6 +734,18 @@ static void session_begin_on_main(void *fsm) {
         __atomic_add_fetch(&g_tel_sessions, 1, __ATOMIC_RELAXED);
         __atomic_store_n(&g_tel_out_x, nx, __ATOMIC_RELAXED);
         __atomic_store_n(&g_tel_out_y, ny, __ATOMIC_RELAXED);
+        /* Rev 27: Immediately publish initial tracked ROI onto lock-free XY->Z bus
+         * so even the very first PDAF frame uses zero-lag coordinates! */
+        struct X2dAfXyState init_xys;
+        memset(&init_xys, 0, sizeof(init_xys));
+        init_xys.ts_us = now_us();
+        init_xys.target_switch_us = __atomic_load_n(&g_xy_target_switch_us, __ATOMIC_ACQUIRE);
+        init_xys.roi_norm_x = nx;
+        init_xys.roi_norm_y = ny;
+        init_xys.track_state = X2D_TRK_LOCKED;
+        init_xys.subj_active = subj_acquired ? 1u : 0u;
+        init_xys.roi_valid = 1u;
+        publish_xy_state(&init_xys);
     }
     pthread_mutex_unlock(&g_session_mtx);
 
@@ -724,6 +768,15 @@ static void session_end_and_restore_on_main(void *fsm) {
     __atomic_store_n(&g_subj_af_active, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_tel_subj_af_id, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_motion_grid_valid, 0, __ATOMIC_RELEASE);
+    /* Rev 27: Clear live bus ROI immediately when AF-C session ends so stock ROI takes over cleanly */
+    {
+        struct X2dAfXyState idle_xys;
+        memset(&idle_xys, 0, sizeof(idle_xys));
+        idle_xys.ts_us = now_us();
+        idle_xys.track_state = X2D_TRK_IDLE;
+        idle_xys.roi_valid = 0u;
+        publish_xy_state(&idle_xys);
+    }
 
     pthread_mutex_lock(&g_subj_trk_mtx);
     g_subj_trk.active_af_id = 0u;
@@ -1159,8 +1212,40 @@ static void *tracker_worker_thread(void *unused) {
             __atomic_store_n(&g_tel_src_w, g_work_frame.src_w, __ATOMIC_RELAXED);
             __atomic_store_n(&g_tel_src_h, g_work_frame.src_h, __ATOMIC_RELAXED);
             __atomic_add_fetch(&g_tel_frames_ok, 1, __ATOMIC_RELAXED);
+            {
+                struct X2dAfXyState xys;
+                memset(&xys, 0, sizeof(xys));
+                xys.ts_us = t0;
+                xys.target_switch_us = __atomic_load_n(&g_xy_target_switch_us, __ATOMIC_ACQUIRE);
+                xys.box_scale_rate_milli = __atomic_load_n(&g_xy_scale_rate_milli, __ATOMIC_RELAXED);
+                xys.roi_norm_x = nx;
+                xys.roi_norm_y = ny;
+                xys.track_state = X2D_TRK_LOCKED;
+                xys.subj_active = (uint8_t)(__atomic_load_n(&g_subj_af_active, __ATOMIC_ACQUIRE) ? 1u : 0u);
+                xys.roi_valid = 1u;
+                publish_xy_state(&xys);
+            }
         } else {
             afc_tracker_set_mode(&g_tracker, resp_mode);
+            /* Rev 23: Read Z-axis state from libx2d_afc_phase.so to freeze template updates during
+             * lens transit / optical defocus blur (eliminates blur->template-poison->background-drift). */
+            int (*fn_z)(struct X2dAfZState *) = __atomic_load_n(&fn_phase_get_z_state, __ATOMIC_ACQUIRE);
+            if (!fn_z) {
+                void *sym = dlsym(RTLD_DEFAULT, "x2d_afc_phase_get_z_state");
+                if (sym) {
+                    fn_z = (int (*)(struct X2dAfZState *))sym;
+                    __atomic_store_n(&fn_phase_get_z_state, fn_z, __ATOMIC_RELEASE);
+                }
+            }
+            int freeze_tpl = 0;
+            if (fn_z) {
+                struct X2dAfZState zs;
+                if (fn_z(&zs) && zs.ts_us != 0 && t0 >= zs.ts_us && (t0 - zs.ts_us) <= 180000ULL) {
+                    freeze_tpl = zs.defocus_freeze_tpl ? 1 : 0;
+                }
+            }
+            afc_tracker_set_defocus_freeze(&g_tracker, freeze_tpl);
+            if (freeze_tpl) __atomic_add_fetch(&g_tel_tpl_freeze_frames, 1u, __ATOMIC_RELAXED);
             struct X2dTrackResult r = afc_tracker_update(&g_tracker, &g_work_frame);
             /* Fuse authoritative YOLO11n subject re-anchor into 60Hz tracker (mode-tuned agility) */
             uint32_t rseq = __atomic_load_n(&g_subj_reanchor_seq, __ATOMIC_ACQUIRE);
@@ -1174,13 +1259,22 @@ static void *tracker_worker_thread(void *unused) {
                 int32_t rh = __atomic_load_n(&g_subj_reanchor_h, __ATOMIC_RELAXED);
                 int32_t ex = rx - r.norm_x; if (ex < 0) ex = -ex;
                 int32_t ey = ry - r.norm_y; if (ey < 0) ey = -ey;
-                int32_t hard_thr = (resp_mode == 0) ? 320 : (resp_mode == 2 ? 460 : 380);
-                int32_t soft_thr = (resp_mode == 0) ? 70  : (resp_mode == 2 ? 120 : 90);
-                int32_t pull_pct = (resp_mode == 0) ? 50  : (resp_mode == 2 ? 25  : 38);
-                if (r.state != X2D_TRK_LOCKED || ex > hard_thr || ey > hard_thr) {
-                    /* Tracker drifted or lost target: hard re-anchor onto fresh YOLO11n aim point */
+                int32_t hard_thr = (resp_mode == 0) ? 380 : (resp_mode == 2 ? 560 : 460);
+                int32_t soft_thr = (resp_mode == 0) ? 90  : (resp_mode == 2 ? 160 : 120);
+                int32_t pull_pct = (resp_mode == 0) ? 42  : (resp_mode == 2 ? 20  : 30);
+                static unsigned g_hard_diverge_streak = 0u;
+                int hard_diverge = (ex > hard_thr || ey > hard_thr);
+                if (hard_diverge) {
+                    if (g_hard_diverge_streak < 10u) ++g_hard_diverge_streak;
+                } else {
+                    g_hard_diverge_streak = 0u;
+                }
+                if (r.state != X2D_TRK_LOCKED || (hard_diverge && g_hard_diverge_streak >= 2u)) {
+                    /* Tracker lost OR 2 consecutive YOLO frames confirm target moved: hard re-anchor */
+                    g_hard_diverge_streak = 0u;
                     afc_tracker_init(&g_tracker, &g_work_frame, rx, ry, rw, rh);
                     afc_tracker_set_mode(&g_tracker, resp_mode);
+                    __atomic_store_n(&g_xy_target_switch_us, now_us(), __ATOMIC_RELEASE);
                     r.state = X2D_TRK_LOCKED;
                     r.norm_x = rx;
                     r.norm_y = ry;
@@ -1213,6 +1307,28 @@ static void *tracker_worker_thread(void *unused) {
                 if (r.pan_dx != 0 || r.pan_dy != 0) {
                     __atomic_add_fetch(&g_tel_pan_events, 1, __ATOMIC_RELAXED);
                 }
+                /* Publish XY -> Z snapshot onto unified X2dAfBus (Rev 27: includes zero-lag sub-pixel ROI) */
+                int32_t live_nx = x2d_trk_clampi((int32_t)(g_tracker.filt_x * (10000.0f / (float)X2D_TRK_W) + 0.5f), 0, 10000);
+                int32_t live_ny = x2d_trk_clampi((int32_t)(g_tracker.filt_y * (10000.0f / (float)X2D_TRK_H) + 0.5f), 0, 10000);
+                uint8_t roi_ok_now = (r.state == X2D_TRK_LOCKED || r.state == X2D_TRK_COASTING) ? 1u : 0u;
+                if (roi_ok_now) {
+                    __atomic_store_n(&g_cur_roi_nx, live_nx, __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_cur_roi_ny, live_ny, __ATOMIC_RELAXED);
+                }
+                struct X2dAfXyState xys;
+                memset(&xys, 0, sizeof(xys));
+                xys.ts_us = t0;
+                xys.target_switch_us = __atomic_load_n(&g_xy_target_switch_us, __ATOMIC_ACQUIRE);
+                xys.box_scale_rate_milli = __atomic_load_n(&g_xy_scale_rate_milli, __ATOMIC_RELAXED);
+                xys.track_vel_x_milli = (int32_t)(g_tracker.vx * 1000.0f);
+                xys.track_vel_y_milli = (int32_t)(g_tracker.vy * 1000.0f);
+                xys.roi_norm_x = live_nx;
+                xys.roi_norm_y = live_ny;
+                xys.track_state = (uint8_t)r.state;
+                xys.pan_active = (r.pan_dx != 0 || r.pan_dy != 0) ? 1u : 0u;
+                xys.subj_active = (uint8_t)(__atomic_load_n(&g_subj_af_active, __ATOMIC_ACQUIRE) ? 1u : 0u);
+                xys.roi_valid = roi_ok_now;
+                publish_xy_state(&xys);
                 if (r.moved) {
                     post_tracked_point(r.norm_x, r.norm_y, fgen);
                 }
@@ -1354,6 +1470,10 @@ static void *subject_det_thread(void *unused) {
         struct X2dSubjCropBox next_crop;
         int have_reanchor = 0;
         int32_t rx = 5000, ry = 5000, rw = 1000, rh = 1000;
+        static uint32_t prev_scale_id = 0u;
+        static uint64_t prev_scale_us = 0ULL;
+        static float prev_scale_area = 0.0f;
+        static float ema_scale_rate = 0.0f;
 
         pthread_mutex_lock(&g_subj_trk_mtx);
         x2d_subj_tracker_set_mode(&g_subj_trk, resp_mode);
@@ -1374,12 +1494,39 @@ static void *subject_det_thread(void *unused) {
                     g_subj_trk.slots[s].miss_frames == 0) {
                     rx = g_subj_trk.slots[s].aim_x;
                     ry = g_subj_trk.slots[s].aim_y;
-                    rw = x2d_trk_clampi(g_subj_trk.slots[s].x2 - g_subj_trk.slots[s].x1, 600, 3500);
-                    rh = x2d_trk_clampi(g_subj_trk.slots[s].y2 - g_subj_trk.slots[s].y1, 600, 3500);
+                    int32_t bw = g_subj_trk.slots[s].x2 - g_subj_trk.slots[s].x1;
+                    int32_t bh = g_subj_trk.slots[s].y2 - g_subj_trk.slots[s].y1;
+                    rw = x2d_trk_clampi(bw, 600, 3500);
+                    rh = x2d_trk_clampi(bh, 600, 3500);
                     have_reanchor = 1;
+                    uint64_t now_s = now_us();
+                    float area = (float)(bw > 0 ? bw : 1) * (float)(bh > 0 ? bh : 1);
+                    if (target_id != prev_scale_id) {
+                        prev_scale_id = target_id;
+                        prev_scale_us = now_s;
+                        prev_scale_area = area;
+                        ema_scale_rate = 0.0f;
+                        __atomic_store_n(&g_xy_scale_rate_milli, 0, __ATOMIC_RELAXED);
+                        __atomic_store_n(&g_xy_target_switch_us, now_s, __ATOMIC_RELEASE);
+                    } else if (now_s > prev_scale_us && prev_scale_area > 100.0f) {
+                        float dt_s = (float)(now_s - prev_scale_us) * 1e-6f;
+                        if (dt_s >= 0.03f && dt_s <= 0.60f) {
+                            float rate = ((area - prev_scale_area) / prev_scale_area) / dt_s;
+                            if (rate > 1.5f) rate = 1.5f;
+                            if (rate < -1.5f) rate = -1.5f;
+                            ema_scale_rate = 0.65f * ema_scale_rate + 0.35f * rate;
+                            __atomic_store_n(&g_xy_scale_rate_milli, (int32_t)(ema_scale_rate * 1000.0f), __ATOMIC_RELAXED);
+                        }
+                        prev_scale_us = now_s;
+                        prev_scale_area = area;
+                    }
                     break;
                 }
             }
+        } else {
+            prev_scale_id = 0u;
+            ema_scale_rate = 0.0f;
+            __atomic_store_n(&g_xy_scale_rate_milli, 0, __ATOMIC_RELAXED);
         }
         uint32_t cur_locked = g_subj_trk.locked_id;
         pthread_mutex_unlock(&g_subj_trk_mtx);
@@ -1471,10 +1618,11 @@ static int find_modules_cb(struct dl_phdr_info *info, size_t size, void *data) {
 }
 
 static void publish_telemetry(int rc, int enabled) {
-    char text[896];
+    char text[1024];
     struct X2dRoiSharpness sh;
     memset(&sh, 0, sizeof(sh));
     x2d_afc_track_get_sharpness(&sh);
+    int bus_linked = (__atomic_load_n(&fn_phase_get_z_state, __ATOMIC_ACQUIRE) != NULL);
     int len = snprintf(text, sizeof(text),
         "{\"protocol\":1,\"ready\":%s,\"reason\":%d,\"pid\":%d,\"enabled\":%d,\"responseMode\":%d,"
         "\"active\":%d,\"state\":%d,\"sessions\":%u,\"afcEntries\":%u,\"resets\":%u,\"faceDefers\":%u,"
@@ -1483,6 +1631,7 @@ static void publish_telemetry(int rc, int enabled) {
         "\"scoreMilli\":%d,\"psrCenti\":%d,\"outX\":%d,\"outY\":%d,"
         "\"roiHfLf\":%u,\"roiSml\":%u,\"roiLuma\":%u,\"roiValid\":%d,\"roiHiRes\":%d,"
         "\"roiAniso\":%u,\"roiMotion\":%u,\"panEvents\":%u,"
+        "\"tplFreezeFrames\":%u,\"busLinked\":%s,"
         "\"faceMode\":%d,\"subjMask\":%u,\"subjReady\":%u,\"subjFrames\":%u,\"subjCount\":%u,"
         "\"subjInferMs\":%u,\"subjLocked\":%u,\"subjAfId\":%u,\"subjZoom\":%u,"
         "\"subjGrabUs\":%u,\"subjGrabMaxUs\":%u}\n",
@@ -1509,6 +1658,8 @@ static void publish_telemetry(int rc, int enabled) {
         sh.hf_lf_milli, sh.norm_sml_milli, sh.mean_luma, sh.valid, sh.high_res,
         sh.anisotropy_milli, sh.frame_motion_milli,
         __atomic_load_n(&g_tel_pan_events, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_tel_tpl_freeze_frames, __ATOMIC_RELAXED),
+        bus_linked ? "true" : "false",
         __atomic_load_n(&g_face_mode_enabled, __ATOMIC_RELAXED),
         __atomic_load_n(&g_subj_mask, __ATOMIC_RELAXED),
         __atomic_load_n(&g_tel_subj_ready, __ATOMIC_RELAXED),

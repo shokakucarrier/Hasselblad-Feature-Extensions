@@ -14,6 +14,7 @@
 #include "afc_ae_policy.h"
 #include "afc_dfd.h"
 #include "afc_multizone_pdaf.h"
+#include "afc_trace.h"
 #include "subject_tracker_core.h"
 
 static uint32_t rng_state = 0x12345678u;
@@ -746,6 +747,432 @@ static void test_response_mode_redesign(void) {
     printf("  [PASS] response_mode_redesign (AF unified; 3D-Track & YOLO conf/hysteresis differentiated)\n");
 }
 
+static void test_rev22_no_defocus_backtrack(void) {
+    /* 1. Cold-start Frame-1 direct promotion (StateAfSingle initial acquisition):
+     *    Even on frame 1 with crisp SNR (conf=212, defocus=-4) OR near-focus moderate SNR
+     *    (conf=13, defocus=+8), filter_peak_conf must promote to direct_thr immediately
+     *    instead of falling through to stock +/-157-step safe_range_start_pos CDAF scan! */
+    struct AfcPhaseState st;
+    memset(&st, 0, sizeof(st));
+    uint64_t t0 = 5000000ULL;
+    afc_phase_on_pdaf(&st, 1, t0, -4, 2u, 212, 0, 0, 0.63f, 0, 0, 18000ULL, 867, 0, 3500, 0, NULL);
+    int32_t pk1 = 863;
+    uint8_t c1 = afc_phase_filter_peak_conf(&st, 1, &pk1, 867, 0, 3500, 80u, 110u, 110u, 110u, 100u,
+                                            2u, 212, 0, 0, -4, 0, 6.32, t0);
+    assert(c1 >= 110u);
+    assert(pk1 == 863);
+
+    /* Near-focus rlt=2 conf=13 (defocus=+8, fdelta=1.27): must promote on frame 1, not CDAF-backtrack */
+    memset(&st, 0, sizeof(st));
+    afc_phase_on_pdaf(&st, 1, t0, 8, 2u, 13, 0, 0, 1.27f, 0, 0, 12000ULL, 854, 0, 3500, 0, NULL);
+    int32_t pk2 = 862;
+    uint8_t c2 = afc_phase_filter_peak_conf(&st, 1, &pk2, 854, 0, 3500, 75u, 110u, 110u, 110u, 100u,
+                                            2u, 13, 0, 0, 8, 0, 6.32, t0);
+    assert(c2 >= 110u);
+    assert(pk2 == 862);
+
+    /* 2. Panning / moving scene raw ISP FV drop (28254 -> 2273) while PDAF confirms in-focus:
+     *    Must NOT set cdaf_verify_needed, must re-anchor locked_fv, and must keep CDAF (alg=0) muted! */
+    memset(&st, 0, sizeof(st));
+    st.prev_haf_idle = 1;
+    afc_phase_on_pdaf(&st, 1, t0, 2, 2u, 55, 0, 0, 0.32f, 0, 1, 28254ULL, 890, 0, 3500, 0, NULL);
+    assert(st.locked_fv == 28254ULL);
+    /* Start active run and move 15 steps while panning (imu_moving=1) */
+    afc_phase_on_pdaf(&st, 1, t0 + 17000ULL, -15, 2u, 48, 0, 0, 2.37f, 1, 0, 28254ULL, 890, 0, 3500, 0, NULL);
+    int32_t pk3 = 875;
+    uint8_t c3 = afc_phase_filter_peak_conf(&st, 1, &pk3, 890, 0, 3500, 75u, 110u, 110u, 110u, 100u,
+                                            2u, 48, 0, 0, -15, 0, 6.32, t0 + 17000ULL);
+    assert(c3 >= 110u);
+    /* 3 settled idle frames on smoother target texture (cur_fv=2273) while PDAF confirms in-focus (def=-3) */
+    for (int i = 1; i <= 3; ++i) {
+        afc_phase_on_pdaf(&st, 1, t0 + (uint64_t)(17000 + i * 17000), -3, 2u, 48, 0, 0, 0.47f,
+                          1, 1, 2273ULL, 875, 0, 3500, 0, NULL);
+    }
+    assert(st.cdaf_verify_needed == 0);
+    assert(st.locked_fv == 2273ULL);
+    /* Even if a sudden FV drop happens on a fresh frame while PDAF confirms in-focus, alg=0 stays muted */
+    st.locked_fv = 28254ULL;
+    int cdaf_sc = afc_phase_filter_score(&st, 1, 0, 8, t0 + 68000ULL, 300u, 0);
+    assert(cdaf_sc == 0);
+
+    /* 3. Inter-session >350 ms gap resets stale locked_fv / cdaf_verify_needed / bias */
+    st.cdaf_verify_needed = 1;
+    st.cdaf_verify_set_us = t0 + 68000ULL;
+    st.pdaf_bias_sign = -1;
+    st.pdaf_bias_until_us = t0 + 2068000ULL;
+    afc_phase_on_pdaf(&st, 1, t0 + 500000ULL, -4, 2u, 180, 0, 0, 0.63f, 0, 0, 9000ULL, 875, 0, 3500, 0, NULL);
+    assert(st.cdaf_verify_needed == 0);
+    assert(st.pdaf_bias_sign == 0);
+    assert(st.locked_fv == 0ULL);
+    printf("  [PASS] rev22_no_defocus_backtrack (frame1_promo=ok, pan_fv_drop_cdaf=0, session_reset=ok)\n");
+}
+
+static void test_rev23_unified_architecture(void) {
+    /* 1. Dynamic Settle (1 frame in ACQUIRE/PURSUIT, 5 frames in LOCKED, AF-S untouched) */
+    assert(afc_settle_frames_for_state(1, 1) == 1);
+    assert(afc_settle_frames_for_state(1, 0) == 5);
+    assert(afc_settle_result_for_state(1, 0, 1, 1, 6000, 1, 1) == 0); /* 1-frame fast settle */
+    assert(afc_settle_result_for_state(1, 0, 1, 1, 6000, 1, 0) == 1); /* LOCKED holds at 1 frame */
+    assert(afc_settle_result_for_state(1, 0, 1, 5, 6000, 1, 0) == 0); /* LOCKED settles at 5 frames */
+    assert(afc_settle_result_for_state(1, 0, 0, 10, 6000, 1, 1) == 1); /* AF-S untouched */
+
+    /* 2. 3D-Tracking Defocus Template Freeze (bit-exact adapt_y preservation when frozen) */
+    struct X2dTracker trk;
+    struct X2dTrackFrame f1, f2;
+    render_scene(&f1, 1000000ULL, 80.0f, 60.0f, 20, 18, 1, 0, 0, 0, 3);
+    assert(afc_tracker_init(&trk, &f1, 5000, 5000, 1250, 1500) == 1);
+    render_scene(&f2, 1017000ULL, 80.0f, 60.0f, 20, 18, 1, 0, 1, 0, 3);
+    float saved_tpl[X2D_TRK_MAX_PATCH];
+    memcpy(saved_tpl, trk.adapt_y, sizeof(saved_tpl));
+    afc_tracker_set_defocus_freeze(&trk, 1);
+    struct X2dTrackResult r_frozen = afc_tracker_update(&trk, &f2);
+    assert(r_frozen.state == X2D_TRK_LOCKED);
+    assert(memcmp(saved_tpl, trk.adapt_y, sizeof(saved_tpl)) == 0);
+    afc_tracker_set_defocus_freeze(&trk, 0);
+    f2.timestamp_us = 1034000ULL;
+    struct X2dTrackResult r_live = afc_tracker_update(&trk, &f2);
+    assert(r_live.state == X2D_TRK_LOCKED);
+    assert(memcmp(saved_tpl, trk.adapt_y, sizeof(saved_tpl)) != 0);
+
+    /* 3. XY->Z Target Switch Reset + 5-State Machine + Adaptive Single-ROI Breathing */
+    struct AfcPhaseState st;
+    memset(&st, 0, sizeof(st));
+    uint64_t t0 = 5000000ULL;
+    st.locked_fv = 25000ULL;
+    st.pdaf_bias_sign = 1;
+    st.pdaf_bias_until_us = t0 + 1000000ULL;
+    st.cdaf_verify_needed = 1;
+    st.cdaf_verify_set_us = t0;
+    struct X2dAfXyState xy;
+    memset(&xy, 0, sizeof(xy));
+    xy.ts_us = t0;
+    xy.target_switch_us = t0;
+    xy.box_scale_rate_milli = 0;
+    afc_phase_on_xy_state(&st, &xy, t0);
+    assert(st.target_switch_resets == 1u);
+    assert(st.locked_fv == 0ULL && st.pdaf_bias_sign == 0 && st.cdaf_verify_needed == 0);
+    assert(st.af_state == X2D_AF_STATE_ACQUIRE);
+
+    struct X2dAfZState zs;
+    afc_phase_build_z_state(&st, 500u, t0, 1, &zs);
+    assert(zs.settle_fast == 1u);
+
+    /* After switch window (>300ms), settled clean in-focus frame transitions to LOCKED */
+    st.had_active_run = 1;
+    afc_phase_on_pdaf(&st, 1, t0 + 400000ULL, 1, 2u, 60, 0, 0, 0.2f, 0, 1, 20000ULL, 900, 0, 3500, 0, NULL);
+    assert(st.af_state == X2D_AF_STATE_LOCKED);
+    afc_phase_build_z_state(&st, 400u, t0 + 400000ULL, 1, &zs);
+    assert(zs.settle_fast == 0u && zs.defocus_freeze_tpl == 0u);
+
+    /* Adaptive Single-ROI Breathing (Rev 26): 4 stationary low-conf frames expand, 2 clean frames contract */
+    afc_phase_on_pdaf(&st, 1, t0 + 417000ULL, 0, 1u, 5, 0, 0, 0.0f, 0, 1, 20000ULL, 900, 0, 3500, 0, NULL);
+    afc_phase_on_pdaf(&st, 1, t0 + 434000ULL, 0, 1u, 5, 0, 0, 0.0f, 0, 1, 20000ULL, 900, 0, 3500, 0, NULL);
+    afc_phase_on_pdaf(&st, 1, t0 + 451000ULL, 0, 1u, 5, 0, 0, 0.0f, 0, 1, 20000ULL, 900, 0, 3500, 0, NULL);
+    assert(st.roi_breathing_expanded == 0 && st.af_state == X2D_AF_STATE_RESCUE);
+    afc_phase_build_z_state(&st, 400u, t0 + 451000ULL, 1, &zs);
+    assert(zs.defocus_freeze_tpl == 0u); /* Rev 26: stationary low-conf at focus does NOT over-freeze template */
+    afc_phase_on_pdaf(&st, 1, t0 + 468000ULL, 0, 1u, 5, 0, 0, 0.0f, 0, 1, 20000ULL, 900, 0, 3500, 0, NULL);
+    assert(st.roi_breathing_expanded == 1);
+    st.cdaf_verify_needed = 1; st.cdaf_verify_set_us = t0 + 468000ULL;
+    afc_phase_build_z_state(&st, 400u, t0 + 468000ULL, 1, &zs);
+    assert(zs.defocus_freeze_tpl == 1u); /* Active CDAF rescue sweep freezes template */
+    st.cdaf_verify_needed = 0;
+    afc_phase_on_pdaf(&st, 1, t0 + 485000ULL, 2, 2u, 60, 0, 0, 0.3f, 0, 1, 20000ULL, 900, 0, 3500, 0, NULL);
+    assert(st.roi_breathing_expanded == 1);
+    afc_phase_on_pdaf(&st, 1, t0 + 502000ULL, 2, 2u, 60, 0, 0, 0.3f, 0, 1, 20000ULL, 900, 0, 3500, 0, NULL);
+    assert(st.roi_breathing_expanded == 0);
+
+    /* 4. XCD STM 48ms In-Flight Lag Guard */
+    st.pdaf_osc_count = 0;
+    st.pdaf_trust = 75;
+    st.cdaf_verify_needed = 0;
+    st.retarget_count_in_run = 0;
+    st.last_retarget_us = 0;
+    st.last_cmd_target_pos = 1100;
+    st.last_cmd_ts_us = t0 + 500000ULL;
+    st.last_direct_sign = 1;
+    int32_t new_pk = 0;
+    /* At +20ms (<48ms), stale frame says target=1020 (pulling back short of 1100) -> guarded! */
+    int rt_guard = afc_phase_in_flight_retarget(&st, 1, 1u, 1100, 960, 0, 3500,
+                                                60, 2u, 80, 0, 0, 6.0, t0 + 520000ULL, &new_pk);
+    assert(rt_guard == 0 && st.inflight_lag_guarded == 1u);
+    /* Forward extension (cur=1020, defocus=+140 -> target=1160 > 1100) is still allowed! */
+    int rt_fwd = afc_phase_in_flight_retarget(&st, 1, 1u, 1100, 1020, 0, 3500,
+                                              140, 2u, 80, 0, 0, 6.0, t0 + 520000ULL, &new_pk);
+    assert(rt_fwd == 1 && new_pk == 1160);
+
+    printf("  [PASS] rev23_unified_architecture (settle=1/5, tpl_freeze=ok, 5state=ok, roi_breath=ok, stm_lag_guard=ok)\n");
+}
+
+static void test_rev24_anti_drift_and_steady_pan(void) {
+    /* 1. Twin-target / distractor anti-teleport across ALL 3 modes (Fast/Medium/Steady) */
+    for (int mode = 0; mode <= 2; ++mode) {
+        struct X2dTracker trk;
+        struct X2dTrackFrame f;
+        render_scene(&f, 1000000ULL, 70.0f, 60.0f, 20, 18, 1, 0, 0, 0, 3);
+        assert(afc_tracker_init(&trk, &f, (int32_t)(70.0f * 10000 / 160), (int32_t)(60.0f * 10000 / 120), 1250, 1500) == 1);
+        afc_tracker_set_mode(&trk, mode);
+        for (int i = 1; i <= 10; ++i) {
+            render_scene(&f, 1000000ULL + (uint64_t)i * 16667ULL, 70.0f, 60.0f, 20, 18, 1, 0, 0, 0, 3);
+            for (int r = 48; r <= 72; ++r) {
+                for (int c = 58; c <= 82; ++c) {
+                    int dc = c + 16;
+                    if (dc < X2D_TRK_W) {
+                        f.y[r * X2D_TRK_W + dc] = f.y[r * X2D_TRK_W + c];
+                        f.cb[r * X2D_TRK_W + dc] = f.cb[r * X2D_TRK_W + c];
+                        f.cr[r * X2D_TRK_W + dc] = f.cr[r * X2D_TRK_W + c];
+                    }
+                }
+            }
+            struct X2dTrackResult res = afc_tracker_update(&trk, &f);
+            assert(res.state == X2D_TRK_LOCKED);
+            assert(fabsf(res.raw_x - 70.0f) < 2.5f && fabsf(res.raw_y - 60.0f) < 2.5f);
+        }
+    }
+
+    /* 2. Steady mode (mode == 2) MUST smoothly track a moving subject without freezing */
+    struct X2dTracker st;
+    struct X2dTrackFrame fm;
+    float sx = 40.0f, sy = 55.0f;
+    render_scene(&fm, 2000000ULL, sx, sy, 20, 18, 1, 0, 0, 0, 3);
+    assert(afc_tracker_init(&st, &fm, (int32_t)(sx * 10000 / 160), (int32_t)(sy * 10000 / 120), 1250, 1500) == 1);
+    afc_tracker_set_mode(&st, 2);
+    for (int i = 1; i <= 20; ++i) {
+        sx += 3.2f;
+        sy += 1.2f;
+        render_scene(&fm, 2000000ULL + (uint64_t)i * 16667ULL, sx, sy, 20, 18, 1, 0, 0, 0, 3);
+        struct X2dTrackResult r = afc_tracker_update(&st, &fm);
+        assert(r.state == X2D_TRK_LOCKED);
+        double err = hypot((double)r.raw_x - (double)sx, (double)r.raw_y - (double)sy);
+        assert(err < 4.0);
+    }
+    assert(st.cx > 95.0f);
+    printf("  [PASS] rev24_anti_drift_and_steady_pan (3mode_twin_distractor=locked, steady_motion_follow=ok)\n");
+}
+
+static void test_rev25_sparse_pdaf_handoff_silent_hold(void) {
+    struct AfcPhaseState st;
+    memset(&st, 0, sizeof(st));
+    st.pdaf_trust = 70;
+    st.pdaf_trust_initialized = 1;
+    uint64_t t0 = 8000000ULL;
+
+    /* 1. Brief 1-2 frame sparse-PDAF handoff dip (rlt=1, raw_conf=0) during pan holds cur_lens_pos */
+    st.low_conf_streak = 2u;
+    int32_t pk = 1200;
+    uint8_t c1 = afc_phase_filter_peak_conf(&st, 1, &pk, 900, 0, 3500, 40u, 110u, 110u, 110u, 100u,
+                                            1u, 0, 0, 0, 0, 0, 6.0, t0);
+    assert(c1 >= 110u && pk == 900);
+
+    /* 2. Persistent >=6-frame blindness on a non-sharp, non-panning scene STILL falls back to CDAF */
+    st.low_conf_streak = 6u;
+    st.last_xy_pan_active = 0;
+    st.last_pan_us = 0;
+    st.motion_blur_score = 0u;
+    pk = 1200;
+    uint8_t c2 = afc_phase_filter_peak_conf(&st, 1, &pk, 900, 0, 3500, 40u, 110u, 110u, 110u, 100u,
+                                            1u, 0, 0, 0, 0, 0, 6.0, t0 + 17000ULL);
+    assert(c2 == 40u);
+
+    /* 3. Frame 1 of a 2-frame medium-defocus confirmation holds cur_lens_pos instead of CDAF sweep */
+    st.low_conf_streak = 0u;
+    st.pdaf_ready_streak = 1u;
+    st.peak_streak = 0u;
+    pk = 980;
+    uint8_t c3 = afc_phase_filter_peak_conf(&st, 1, &pk, 900, 0, 3500, 60u, 110u, 110u, 110u, 100u,
+                                            2u, 22, 0, 0, 80, 0, 6.0, t0 + 34000ULL);
+    assert(c3 >= 110u && pk == 900);
+    printf("  [PASS] rev25_sparse_pdaf_handoff_silent_hold (handoff_hold=ok, 4frame_blind_cdaf=ok, frame1_hold=ok)\n");
+}
+
+static void test_rev26_lowlight_pan_bg_lockon(void) {
+    struct AfcPhaseState st;
+    memset(&st, 0, sizeof(st));
+    st.pdaf_trust = 85;
+    st.pdaf_trust_initialized = 1;
+    st.locked_lens_pos = 1800;
+    st.locked_lens_pos_valid = 1;
+    st.had_active_run = 1;
+    uint64_t t0 = 9000000ULL;
+
+    /* 1. Pan-tail bridges shake turnaround zero-crossing (pan_active=0 100ms after pan) */
+    struct X2dAfXyState xy;
+    memset(&xy, 0, sizeof(xy));
+    xy.ts_us = t0;
+    xy.pan_active = 1u;
+    afc_phase_on_xy_state(&st, &xy, t0);
+    xy.ts_us = t0 + 100000ULL;
+    xy.pan_active = 0u;
+    afc_phase_on_xy_state(&st, &xy, t0 + 100000ULL);
+    assert(afc_phase_pan_recent(&st, t0 + 100000ULL) == 1);
+
+    /* 2. Low-light shake turnaround with low_conf_streak=8 holds cur_lens_pos (no CDAF sweep!) */
+    st.low_conf_streak = 8u;
+    int32_t pk = 600;
+    uint8_t c_hold = afc_phase_filter_peak_conf(&st, 1, &pk, 1800, 0, 3500, 30u, 110u, 110u, 110u, 100u,
+                                                1u, 0, 0, 0, 0, 0, 6.0, t0 + 100000ULL);
+    assert(c_hold >= 110u && pk == 1800);
+
+    /* 3. Sudden 1-4 frame distant-background jump during pan is suppressed (0 motor steps!), then
+     *    confirms cleanly on Frame 5 when user genuinely holds on the distant background! */
+    st.low_conf_streak = 0u;
+    st.pdaf_ready_streak = 5u;
+    for (int f = 1; f <= 4; ++f) {
+        pk = 1200; /* -600 steps = -100 F-deltas toward distant background */
+        uint8_t cf = afc_phase_filter_peak_conf(&st, 1, &pk, 1800, 0, 3500, 70u, 110u, 110u, 110u, 100u,
+                                                2u, 85, 0, 0, -600, 0, 6.0, t0 + 100000ULL + (uint64_t)f * 17000ULL);
+        assert(cf >= 110u && pk == 1800);
+    }
+    assert(st.pdaf_bg_jump_suppressed >= 4u);
+    pk = 1200;
+    uint8_t c5 = afc_phase_filter_peak_conf(&st, 1, &pk, 1800, 0, 3500, 70u, 110u, 110u, 110u, 100u,
+                                            2u, 85, 0, 0, -600, 0, 6.0, t0 + 185000ULL);
+    assert(c5 >= 110u && pk < 1800); /* Deliberate 5-frame hold confirms transition! */
+
+    /* 4. ROI Breathing stays compact during pan on a locked foreground subject */
+    st.roi_breathing_expanded = 1;
+    afc_phase_on_pdaf(&st, 1, t0 + 202000ULL, 0, 1u, 5, 0, 0, 0.0f, 1, 1, 3000ULL, 1800, 0, 3500, 1, NULL);
+    assert(st.roi_breathing_expanded == 0);
+    printf("  [PASS] rev26_lowlight_pan_bg_lockon (pan_tail=ok, bg_jump_5f_lockon=ok, compact_roi=ok)\n");
+}
+
+static void test_rev27_bus_roi_continuous_servo_smart_lockon_trace(void) {
+    /* 1. Zero-Latency Bus-Direct PDAF ROI with bounded 1-frame velocity feedforward */
+    uint64_t t0 = 12000000ULL;
+    struct X2dAfXyState xy;
+    memset(&xy, 0, sizeof(xy));
+    xy.ts_us = t0;
+    xy.roi_norm_x = 6500;
+    xy.roi_norm_y = 5500;
+    xy.track_vel_x_milli = 6000; /* +6.0 px / 33.3ms on 160-wide */
+    xy.track_vel_y_milli = -3000;/* -3.0 px / 33.3ms on 120-high */
+    xy.track_state = X2D_TRK_LOCKED;
+    xy.roi_valid = 1u;
+
+    float ox = 0.0f, oy = 0.0f, ow = 0.0f, oh = 0.0f;
+    int lead = 0;
+    /* Stock stale ROI at (0.20, 0.20) is overridden directly to bus (0.65, 0.55) + velocity lead! */
+    int used = afc_phase_compute_direct_pdaf_roi(0.16f, 0.15f, 0.08f, 0.10f,
+                                                 &xy, t0 + 10000ULL, 0, 0,
+                                                 &ox, &oy, &ow, &oh, &lead);
+    assert(used == 1 && lead == 1);
+    float cx = ox + ow * 0.5f;
+    float cy = oy + oh * 0.5f;
+    assert(cx > 0.665f && cx < 0.700f); /* 0.65 + lead (~+0.03) */
+    assert(cy < 0.540f && cy > 0.505f); /* 0.55 + lead (~-0.02) */
+    assert(fabsf(ow - 0.08f) < 1e-4f && fabsf(oh - 0.10f) < 1e-4f);
+
+    /* Face AF active OR stale bus (>80ms) OR roi_valid=0 falls back cleanly to stock ROI */
+    int used_face = afc_phase_compute_direct_pdaf_roi(0.16f, 0.15f, 0.08f, 0.10f,
+                                                      &xy, t0 + 10000ULL, 0, 1,
+                                                      &ox, &oy, &ow, &oh, &lead);
+    assert(used_face == 0 && lead == 0 && fabsf((ox + ow * 0.5f) - 0.20f) < 1e-4f);
+    int used_stale = afc_phase_compute_direct_pdaf_roi(0.16f, 0.15f, 0.08f, 0.10f,
+                                                       &xy, t0 + 100000ULL, 1, 0,
+                                                       &ox, &oy, &ow, &oh, &lead);
+    assert(used_stale == 0 && fabsf(ow - 0.14f) < 1e-4f && fabsf(oh - 0.16f) < 1e-4f);
+
+    /* Stationary locked target: overrides center, ZERO velocity lead */
+    xy.track_vel_x_milli = 300; xy.track_vel_y_milli = -200;
+    int used_still = afc_phase_compute_direct_pdaf_roi(0.16f, 0.15f, 0.08f, 0.10f,
+                                                       &xy, t0 + 5000ULL, 0, 0,
+                                                       &ox, &oy, &ow, &oh, &lead);
+    assert(used_still == 1 && lead == 0 && fabsf((ox + ow * 0.5f) - 0.65f) < 1e-4f);
+
+    /* 2. Continuous In-Flight Servo in PURSUIT state (28ms gap, 1.35 fd same-dir near landing, cap=14) */
+    struct AfcPhaseState st;
+    memset(&st, 0, sizeof(st));
+    st.pdaf_trust = 85;
+    st.pdaf_trust_initialized = 1;
+    st.af_state = X2D_AF_STATE_PURSUIT;
+    st.last_direct_sign = 1;
+    int32_t old_pk = 1000, new_pk = 0;
+    uint64_t ts = t0;
+    /* Near landing (cur=994, rem=6 steps = 1.0 fd <= 1.5), same-direction advance +9 steps (1.5 fd):
+     * Rev 26 rejected (min_fd=2.2 + rem<=1.5 wall); Rev 27 glides smoothly! */
+    assert(afc_phase_in_flight_retarget(&st, 1, 1u, old_pk, 994, 0, 3500,
+                                        15, 2u, 40, 0, 0, 6.0, ts, &new_pk) == 1);
+    assert(new_pk == 1009 && st.retarget_count_in_run == 1u);
+    /* Rate-limited at 20ms (<28ms), allowed at 28ms */
+    assert(afc_phase_in_flight_retarget(&st, 1, 1u, new_pk, 1002, 0, 3500,
+                                        16, 2u, 40, 0, 0, 6.0, ts + 20000ULL, &new_pk) == 0);
+    /* Run retargets #2..#14 continuously at 28ms spacing without braking! */
+    int32_t cur_pk = new_pk;
+    ts += 28000ULL;
+    for (int k = 2; k <= 14; ++k) {
+        int ok = afc_phase_in_flight_retarget(&st, 1, 1u, cur_pk, cur_pk - 5, 0, 3500,
+                                              15, 2u, 40, 0, 0, 6.0, ts, &new_pk);
+        assert(ok == 1 && new_pk == cur_pk + 10);
+        cur_pk = new_pk;
+        ts += 28000ULL;
+    }
+    assert(st.retarget_count_in_run == 14u);
+    /* 15th retarget capped cleanly */
+    assert(afc_phase_in_flight_retarget(&st, 1, 1u, cur_pk, cur_pk - 5, 0, 3500,
+                                        15, 2u, 40, 0, 0, 6.0, ts, &new_pk) == 0);
+
+    /* Non-pursuit (LOCKED): near-landing 1.5 fd is STILL suppressed so stationary targets settle cleanly */
+    st.af_state = X2D_AF_STATE_LOCKED;
+    st.retarget_count_in_run = 0u;
+    st.last_retarget_us = 0ULL;
+    assert(afc_phase_in_flight_retarget(&st, 1, 1u, 1000, 994, 0, 3500,
+                                        15, 2u, 40, 0, 0, 6.0, ts + 50000ULL, &new_pk) == 0);
+
+    /* 3. Smart Lock-On: true continuous depth motion bypasses 5-frame hold, 1-frame cliff still blocked */
+    memset(&st, 0, sizeof(st));
+    st.pdaf_trust = 85;
+    st.pdaf_trust_initialized = 1;
+    st.locked_lens_pos = 1800;
+    st.locked_lens_pos_valid = 1;
+    st.last_xy_pan_active = 1;
+    st.last_pan_us = t0;
+    st.last_xy_scale_rate_milli = -220; /* Subject visibly shrinking -> genuinely receding! */
+    st.pdaf_ready_streak = 1u;
+    int32_t pk_rec = 1740; /* -60 steps = -10 F-deltas (<= 15 fd) while panning */
+    uint8_t c_rec = afc_phase_filter_peak_conf(&st, 1, &pk_rec, 1800, 0, 3500, 70u, 110u, 110u, 110u, 100u,
+                                               2u, 50, 0, 0, -60, 0, 6.0, t0 + 17000ULL);
+    assert(c_rec >= 110u && pk_rec == 1740 && st.true_z_motion_bypasses == 1u);
+
+    /* Sudden >15 F-delta background cliff (-120 steps = -20 F-deltas) EVEN with scale_rate=-220 is STILL held! */
+    st.peak_streak = 0u;
+    int32_t pk_cliff = 1680;
+    uint8_t c_cliff = afc_phase_filter_peak_conf(&st, 1, &pk_cliff, 1800, 0, 3500, 70u, 110u, 110u, 110u, 100u,
+                                                 2u, 50, 0, 0, -120, 0, 6.0, t0 + 100000ULL);
+    assert(c_cliff >= 110u && pk_cliff == 1800 && st.pdaf_bg_jump_suppressed >= 1u);
+
+    /* 4. 2-Second 128-frame Blackbox Ring Buffer & CSV Formatter */
+    struct AfcTraceRing ring;
+    memset(&ring, 0, sizeof(ring));
+    for (uint32_t i = 0; i < 150u; ++i) {
+        struct AfcTraceEntry e;
+        memset(&e, 0, sizeof(e));
+        e.ts_us = 1000000ULL + (uint64_t)i * 16667ULL;
+        e.lens_pos = 1000 + (int32_t)i;
+        e.defocus = -12;
+        e.fdelta_centi = 190;
+        e.raw_conf = 52;
+        e.target_pos = 988 + (int32_t)i;
+        e.roi_x = 5100;
+        e.roi_y = 4900;
+        e.rlt = 2u;
+        e.af_state = X2D_AF_STATE_PURSUIT;
+        e.pan = 1u;
+        e.flags = X2D_TRC_FLG_BUS_ROI | X2D_TRC_FLG_Z_PURSUIT;
+        e.event = X2D_TRC_EV_TICK;
+        afc_trace_push(&ring, &e);
+    }
+    afc_trace_annotate_latest(&ring, 1000000ULL + 149ULL * 16667ULL + 2000ULL, 1200, X2D_TRC_EV_RETARGET);
+    static char csv[12288];
+    size_t csv_len = afc_trace_format_csv(&ring, csv, sizeof(csv));
+    assert(csv_len > 500u && strncmp(csv, "ts_ms,lens_pos,defocus,", 23) == 0);
+    unsigned lines = 0u;
+    for (size_t i = 0; i < csv_len; ++i) if (csv[i] == '\n') ++lines;
+    assert(lines == 129u); /* 1 header + 128 chronological frames */
+    assert(strstr(csv, ",1022,-12,") != NULL); /* Oldest kept frame = 150 - 128 = 22 -> lens_pos 1022 */
+    assert(strstr(csv, ",1149,-12,190,52,2,3,1200,1,24,5100,4900,RETARGET\n") != NULL);
+    printf("  [PASS] rev27_bus_roi_continuous_servo_smart_lockon_trace (bus_roi=ok, servo14=ok, smart_lockon=ok, trace128=ok)\n");
+}
+
 int main(void) {
     printf("=== X2D AF-C 3D-Tracking Host Verification ===\n");
     test_config_parser();
@@ -763,6 +1190,12 @@ int main(void) {
     test_multizone_weighted_pdaf();
     test_anchor_drift_and_frozen_pdaf_guard();
     test_response_mode_redesign();
+    test_rev22_no_defocus_backtrack();
+    test_rev23_unified_architecture();
+    test_rev24_anti_drift_and_steady_pan();
+    test_rev25_sparse_pdaf_handoff_silent_hold();
+    test_rev26_lowlight_pan_bg_lockon();
+    test_rev27_bus_roi_continuous_servo_smart_lockon_trace();
     printf("ALL_AFC_3D_TRACKING_HOST_TESTS_PASS\n");
     return 0;
 }

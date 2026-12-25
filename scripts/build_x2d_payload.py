@@ -1934,7 +1934,9 @@ def build_afc_settle_and_phase():
     }
     settle_hooks = {"cdaf_scene_change_quick"}
     phase_hooks = {"_pdaf_lib_run", "alg_get_afc_score", "is_ready_to_afc", "alg_set_peak_info",
-                   "_dir_stage_get_peak", "_goto_peak_stage_refine_peak", "ae_alg_shu_iris_iso_ctrl"}
+                   "_dir_stage_get_peak", "_goto_peak_stage_refine_peak", "ae_alg_shu_iris_iso_ctrl",
+                   "pdaf_type3_roi", "pdaf_type3_append_roi", "pdaf_type3_statistics",
+                   "pdaf_type3_get_stat_cfg"}
     assert not (probe_hooks & settle_hooks), f"GOT overlap probe/settle: {probe_hooks & settle_hooks}"
     assert not (probe_hooks & phase_hooks), f"GOT overlap probe/phase: {probe_hooks & phase_hooks}"
     assert not (settle_hooks & phase_hooks), f"GOT overlap settle/phase: {settle_hooks & phase_hooks}"
@@ -2007,6 +2009,7 @@ def build_afc_settle_and_phase():
         PDAF_TYPE3_ROI="pdaf_type3_roi",
         PDAF_TYPE3_APPEND_ROI="pdaf_type3_append_roi",
         PDAF_TYPE3_STATS="pdaf_type3_statistics",
+        PDAF_TYPE3_GET_STAT_CFG="pdaf_type3_get_stat_cfg",
         ALG_GET_MULTI_PEAK="alg_get_multi_peak",
         AF_FRAME_ID="af_get_frame_id",
     )
@@ -2016,7 +2019,8 @@ def build_afc_settle_and_phase():
                  ("DIR_PEAK", "_dir_stage_get_peak"), ("GOTO_REFINE", "_goto_peak_stage_refine_peak"),
                  ("AE_SHU_CTRL", "ae_alg_shu_iris_iso_ctrl"), ("PDAF_TYPE3_ROI", "pdaf_type3_roi"),
                  ("PDAF_TYPE3_APPEND_ROI", "pdaf_type3_append_roi"),
-                 ("PDAF_TYPE3_STATS", "pdaf_type3_statistics")]:
+                 ("PDAF_TYPE3_STATS", "pdaf_type3_statistics"),
+                 ("PDAF_TYPE3_GET_STAT_CFG", "pdaf_type3_get_stat_cfg")]:
         p_hdr += f"#define {k}_SLOT 0x{got[n]:x}UL\n"
     p_checks = ["_pdaf_lib_run", "alg_get_afc_score", "is_ready_to_afc", "alg_set_peak_info",
                 "_dir_stage_get_peak", "_goto_peak_stage_refine_peak", "lens_ctrl_get_inf_pos", "lens_ctrl_get_near_pos",
@@ -2024,7 +2028,7 @@ def build_afc_settle_and_phase():
                 "af_get_liveview_shutter_us", "af_get_scenes_move_imu_motion_level",
                 "af_get_scenes_move_gmv_motion_level", "af_get_frame_rate",
                 "af_get_afc_param", "ae_alg_shu_iris_iso_ctrl", "pdaf_type3_roi", "pdaf_type3_append_roi",
-                "pdaf_type3_statistics", "alg_get_multi_peak"]
+                "pdaf_type3_statistics", "pdaf_type3_get_stat_cfg", "alg_get_multi_peak"]
     for i, n in enumerate(p_checks):
         s = syms[n]
         ck_len = min(s['st_size'], 256) if n == "ae_alg_shu_iris_iso_ctrl" else s['st_size']
@@ -2073,7 +2077,7 @@ def build_afc_track():
     verify_elf(
         out_track, [libc, libdl, libm],
         expected_soname="libx2d_afc_track.so",
-        expected_exports={"x2d_afc_track_last_move_us", "x2d_afc_track_face_active", "x2d_afc_track_session_active", "x2d_afc_track_get_sharpness"},
+        expected_exports={"x2d_afc_track_last_move_us", "x2d_afc_track_face_active", "x2d_afc_track_session_active", "x2d_afc_track_get_sharpness", "x2d_afc_track_get_xy_state"},
         require_init=True,
     )
     return out_track

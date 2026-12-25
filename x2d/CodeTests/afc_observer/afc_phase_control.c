@@ -19,6 +19,7 @@ extern int nanosleep(const struct TS*,struct TS*),clock_gettime(int,struct TS*);
 #include "afc_response_config.h"
 #include "afc_dfd.h"
 #include "afc_multizone_pdaf.h"
+#include "afc_trace.h"
 
 struct DlInfo { U addr; const char *name; const void *phdr; unsigned short phnum; };
 extern int dl_iterate_phdr(int(*)(struct DlInfo*,U,void*),void*);
@@ -36,6 +37,16 @@ static uint32_t g_af_fps_centi = 0;
 static uint32_t g_afc_ready_ms = 0;
 static uint32_t g_afc_interval_ms = 0;
 static uint32_t g_pdaf_roi_expanded = 0;
+static uint32_t g_bus_roi_overrides = 0;
+static uint32_t g_bus_roi_lead_applied = 0;
+static uint32_t g_bus_roi_stat_pushes = 0;
+static int32_t  g_last_applied_roi_x = -1;
+static int32_t  g_last_applied_roi_y = -1;
+static uint32_t g_last_bus_roi_used = 0;
+static uint32_t g_base_roi_seq = 0;
+static struct AfcPdafRoi24 g_base_roi;
+static struct AfcTraceRing g_trace_ring;
+static char g_trace_csv_buf[12288];
 static int g_mz_aux_ready = 0;
 static int g_mz_stock_appended = 0;
 static uint32_t g_mz_appends = 0;
@@ -47,6 +58,29 @@ static uint64_t (*fn_track_last_move_us)(void);
 static int (*fn_track_face_active)(void);
 static int (*fn_track_session_active)(void);
 static int (*fn_track_get_sharpness)(struct X2dRoiSharpness *);
+static int (*fn_track_get_xy_state)(struct X2dAfXyState *);
+static uint32_t g_z_seq = 0;
+static struct X2dAfZState g_z_state;
+
+static inline void publish_z_state(const struct X2dAfZState *s){
+    uint32_t seq=__atomic_load_n(&g_z_seq,__ATOMIC_RELAXED);
+    __atomic_store_n(&g_z_seq,seq+1u,__ATOMIC_RELEASE);
+    g_z_state=*s;
+    __atomic_store_n(&g_z_seq,seq+2u,__ATOMIC_RELEASE);
+}
+
+__attribute__((visibility("default")))
+int x2d_afc_phase_get_z_state(struct X2dAfZState *out){
+    if(!out)return 0;
+    for(int tries=0;tries<4;++tries){
+        uint32_t s1=__atomic_load_n(&g_z_seq,__ATOMIC_ACQUIRE);
+        if(s1==0u||(s1&1u)!=0u)continue;
+        struct X2dAfZState snap=g_z_state;
+        uint32_t s2=__atomic_load_n(&g_z_seq,__ATOMIC_ACQUIRE);
+        if(s1==s2){*out=snap;return 1;}
+    }
+    return 0;
+}
 
 static inline int track_recently_moved(uint64_t us){
     uint64_t (*fn)(void)=__atomic_load_n(&fn_track_last_move_us,__ATOMIC_ACQUIRE);
@@ -71,6 +105,31 @@ static inline const struct X2dRoiSharpness *track_read_sharpness(struct X2dRoiSh
     return fn(buf) ? buf : 0;
 }
 
+static inline void save_base_roi(const struct AfcPdafRoi24 *r){
+    uint32_t seq=__atomic_load_n(&g_base_roi_seq,__ATOMIC_RELAXED);
+    __atomic_store_n(&g_base_roi_seq,seq+1u,__ATOMIC_RELEASE);
+    g_base_roi=*r;
+    __atomic_store_n(&g_base_roi_seq,seq+2u,__ATOMIC_RELEASE);
+}
+
+static inline int read_base_roi(struct AfcPdafRoi24 *out){
+    if(!out)return 0;
+    for(int tries=0;tries<4;++tries){
+        uint32_t s1=__atomic_load_n(&g_base_roi_seq,__ATOMIC_ACQUIRE);
+        if(s1==0u||(s1&1u)!=0u)continue;
+        struct AfcPdafRoi24 snap=g_base_roi;
+        uint32_t s2=__atomic_load_n(&g_base_roi_seq,__ATOMIC_ACQUIRE);
+        if(s1==s2){*out=snap;return 1;}
+    }
+    return 0;
+}
+
+static inline const struct X2dAfXyState *track_read_xy_state(struct X2dAfXyState *buf){
+    int (*fn)(struct X2dAfXyState *)=__atomic_load_n(&fn_track_get_xy_state,__ATOMIC_ACQUIRE);
+    if(!fn||!buf)return 0;
+    return fn(buf) ? buf : 0;
+}
+
 #include "phase_layout.h"
 
 static uint64_t now_us(void){
@@ -87,7 +146,7 @@ static int library(struct DlInfo *d,U n,void *x){(void)n;(void)x;
 
 static int active_afc_still(int ch){
     if(ch!=0)return 0;
-    if(!((int(*)(int))(base+AFC_MODE_OFFSET))(ch))return 0;
+    if(!((int(*)(int))(base+AFC_MODE_OFFSET))(ch)&&!track_session_active())return 0;
     if(((int(*)(int))(base+REC_MODE_OFFSET))(ch))return 0;
     return 1;
 }
@@ -129,15 +188,53 @@ __attribute__((noinline)) static int hook_pdaf_run(int ch){
         __atomic_store_n(&g_afc_ready_ms,*(uint32_t*)(afc_param+0x28),__ATOMIC_RELAXED);
         __atomic_store_n(&g_afc_interval_ms,*(uint32_t*)(afc_param+0x30),__ATOMIC_RELAXED);
     }
+    struct X2dAfXyState xy_buf;
+    const struct X2dAfXyState *xy_p=track_read_xy_state(&xy_buf);
+    if(xy_p)afc_phase_on_xy_state(&phase_state,xy_p,us);
     afc_phase_update_motion_blur(&phase_state,imu_lvl,gmv_lvl,lv_shu_us,trk_mov,roi_p);
     afc_phase_on_pdaf(&phase_state,mode,us,defocus,conf_level,raw_conf,periodic_flag,
                       is_multi_depth,fdelta,imu,haf_state==0,cur_fv,cur_pos,
                       inf_pos,near_pos,trk_mov,roi_p);
-    /* Production on-camera DFD engine: spf-adaptive prior + online kappa^2 self-calibration.
-     * Pass raw_conf (0..1000) gated by conf_level (rlt >= 2) — NOT conf_level (0..3)! */
+    /* Conservative DFD engine: spf-adaptive prior + online kappa^2 self-calibration.
+     * Also feeds optical blur sigma^2 into X2dAfZState to protect 3D-Tracking template! */
     uint32_t dfd_pdaf_conf = (conf_level >= 2u && raw_conf > 0) ? (uint32_t)raw_conf : 0u;
     afc_dfd_on_frame(&dfd_state,us,cur_pos,inf_pos,near_pos,spf,
                      defocus,dfd_pdaf_conf,periodic_flag,roi_p);
+    struct X2dAfZState zs;
+    afc_phase_build_z_state(&phase_state,__atomic_load_n(&dfd_state.last_sigma2_milli,__ATOMIC_RELAXED),
+                            us,haf_state==0,&zs);
+    publish_z_state(&zs);
+    /* Rev 27: Record 60Hz frame snapshot into 128-frame (~2s) lock-free blackbox ring buffer */
+    {
+        struct AfcTraceEntry te;
+        te.ts_us = us;
+        te.lens_pos = cur_pos;
+        te.defocus = defocus;
+        te.fdelta_centi = (int32_t)(fdelta * 100.0f + 0.5f);
+        te.raw_conf = raw_conf;
+        te.target_pos = phase_state.last_cmd_target_pos;
+        te.roi_x = (int16_t)__atomic_load_n(&g_last_applied_roi_x, __ATOMIC_RELAXED);
+        te.roi_y = (int16_t)__atomic_load_n(&g_last_applied_roi_y, __ATOMIC_RELAXED);
+        te.rlt = (uint8_t)(conf_level > 255u ? 255u : conf_level);
+        te.af_state = (uint8_t)phase_state.af_state;
+        te.pan = (uint8_t)(afc_phase_pan_recent(&phase_state, us) ? 1u : 0u);
+        uint8_t flg = 0u;
+        if (periodic_flag) flg |= X2D_TRC_FLG_PERIODIC;
+        if (is_multi_depth) flg |= X2D_TRC_FLG_MULTI_DEPTH;
+        if (haf_state == 0) flg |= X2D_TRC_FLG_HAF_IDLE;
+        if (afc_phase_z_pursuit(&phase_state, us)) flg |= X2D_TRC_FLG_Z_PURSUIT;
+        if (__atomic_load_n(&g_last_bus_roi_used, __ATOMIC_RELAXED)) flg |= X2D_TRC_FLG_BUS_ROI;
+        if (phase_state.roi_breathing_expanded) flg |= X2D_TRC_FLG_ROI_BREATH;
+        if (afc_phase_cdaf_verify_active(&phase_state, us)) flg |= X2D_TRC_FLG_CDAF_RESCUE;
+        int cur_sgn = defocus > 0 ? 1 : (defocus < 0 ? -1 : 0);
+        if (afc_phase_true_depth_motion(&phase_state, cur_sgn, fdelta, is_multi_depth, us)) {
+            flg |= X2D_TRC_FLG_TRUE_Z_MOT;
+        }
+        te.flags = flg;
+        te.event = X2D_TRC_EV_TICK;
+        te.pad[0] = 0u; te.pad[1] = 0u; te.pad[2] = 0u;
+        afc_trace_push(&g_trace_ring, &te);
+    }
     return rc;
 }
 
@@ -185,45 +282,17 @@ __attribute__((noinline)) static void hook_set_peak_info(int ch,int alg,int peak
             int32_t inf_pos=((int(*)(int))(base+INF_POS_OFFSET))(ch);
             int32_t near_pos=((int(*)(int))(base+NEAR_POS_OFFSET))(ch);
             int32_t adj_peak=peak_pos;
-            /* Rev 19: Implicit 5-Zone Dynamic-Area Weighted PDAF Fusion!
-             * Read the 4 auxiliary PDAF zones from alg_get_multi_peak(ch, 1, &mp):
-             *  - Mode A (center healthy): 3x center + agreeing aux weighted average, reject background outliers
-             *  - Mode B (center blind/low-conf): seamless relay from agreeing aux cluster! */
-            struct AfcPdafMultiPeak84 mp;
-            memset(&mp,0,sizeof(mp));
-            ((void(*)(int,int,void*))(base+ALG_GET_MULTI_PEAK_OFFSET))(ch,1,&mp);
-            uint32_t fid=((uint32_t(*)(int))(base+AF_FRAME_ID_OFFSET))(ch);
-            struct X2dMzFusionResult mz;
-            afc_mz_fuse_peaks(adj_peak,cur_pos,inf_pos,near_pos,spf,
-                              pdaf_conf,raw_conf,periodic_flag,&mp,fid,&mz);
-            __atomic_store_n(&g_mz_last_valid_aux,mz.valid_aux,__ATOMIC_RELAXED);
-            if(mz.rejected_outliers){
-                __atomic_add_fetch(&g_mz_outliers_rejected,mz.rejected_outliers,__ATOMIC_RELAXED);
-            }
-            if(mz.weighted_used){
-                adj_peak=mz.fused_peak;
-                __atomic_add_fetch(&g_mz_weighted_fusions,1u,__ATOMIC_RELAXED);
-            }
+            /* Rev 23: Removed dead per-frame multizone hot-path overhead (libaaa.so hardcodes 1 ROI).
+             * Replaced by Adaptive Single-ROI Breathing in hook_pdaf_type3_roi. */
             conf=afc_phase_filter_peak_conf(&phase_state,mode,&adj_peak,cur_pos,inf_pos,near_pos,conf,
                                             dir_peak_thr,direct_thr,peak_thr,check_peak_min,
                                             pdaf_conf,raw_conf,periodic_flag,is_multi_depth,
                                             defocus,track_face_active(),spf,us);
-            /* Mode B: Blind-center Dynamic-Area relay BEFORE DFD fallback! */
-            if(conf<direct_thr&&mz.relay_used){
-                adj_peak=mz.fused_peak;
-                conf=direct_thr;
-                __atomic_add_fetch(&g_mz_center_relays,1u,__ATOMIC_RELAXED);
+            if(phase_state.last_peak_event!=0u){
+                afc_trace_annotate_latest(&g_trace_ring,us,adj_peak,(uint8_t)phase_state.last_peak_event);
             }
-            /* Phase 2 DFD-assisted PDAF-blind fallback: ONLY fires when PDAF (center + aux) is blind
-             * AND DFD has a fresh high-SNR medium/large blur measurement. */
-            if(conf<direct_thr&&(pdaf_conf<2u||raw_conf<35||periodic_flag!=0)){
-                int32_t dfd_pk=cur_pos;
-                if(afc_dfd_query_blind_pdaf_target(&dfd_state,us,cur_pos,inf_pos,near_pos,spf,&dfd_pk)){
-                    adj_peak=dfd_pk;
-                    conf=direct_thr;
-                    __atomic_add_fetch(&dfd_state.assist_jumps,1u,__ATOMIC_RELAXED);
-                }
-            }
+            /* Rev 25: Keep DFD strictly in shadow/blur-sensor mode (zero uncalibrated motor jumps).
+             * Live telemetry showed 196 DFD jumps with 10.34 F-delta error during pan/motion blur! */
             peak_pos=adj_peak;
         }
     }
@@ -291,6 +360,7 @@ __attribute__((noinline)) static int hook_goto_peak_refine(void *policy_ctx){
     if(afc_phase_in_flight_retarget(&phase_state,mode,cur_alg,old_peak,cur_pos,inf_pos,near_pos,
                                     defocus,conf_level,raw_conf,periodic_flag,is_multi_depth,
                                     spf,us,&new_peak)){
+        afc_trace_annotate_latest(&g_trace_ring,us,new_peak,X2D_TRC_EV_RETARGET);
         *(uint8_t*)(ctx+0x8c)=1u;
         *(uint8_t*)(ctx+0x8d)=1u;
         *(uint8_t*)(ctx+0x94)=120u;
@@ -300,21 +370,11 @@ __attribute__((noinline)) static int hook_goto_peak_refine(void *policy_ctx){
         *(uint32_t*)(ctx+0xa4)=0u;
         return 1;
     }
-    /* Phase 2 in-flight DFD fallback when PDAF is blind during a large defocus hop */
-    if(conf_level<2u||raw_conf<35||periodic_flag!=0){
-        int32_t dfd_pk=cur_pos;
-        if(afc_dfd_query_blind_pdaf_target(&dfd_state,us,cur_pos,inf_pos,near_pos,spf,&dfd_pk)){
-            *(uint8_t*)(ctx+0x8c)=1u;
-            *(uint8_t*)(ctx+0x8d)=1u;
-            *(uint8_t*)(ctx+0x94)=110u;
-            *(int32_t*)(ctx+0x98)=dfd_pk;
-            *(uint32_t*)(ctx+0x9c)=1u;
-            *(int32_t*)(ctx+0xa0)=dfd_pk;
-            *(uint32_t*)(ctx+0xa4)=0u;
-            __atomic_add_fetch(&dfd_state.assist_inflight,1u,__ATOMIC_RELAXED);
-            return 1;
-        }
+    if(phase_state.last_peak_event!=0u){
+        afc_trace_annotate_latest(&g_trace_ring,us,old_peak,(uint8_t)phase_state.last_peak_event);
     }
+    /* Rev 25: Removed in-flight DFD blind-jump override — motion blur during pan/tracking
+     * dropped raw_conf<35 and triggered false 10-F-delta DFD jumps mid-flight! */
     return rc;
 }
 
@@ -386,16 +446,69 @@ __attribute__((noinline)) static int hook_pdaf_type3_roi(int ch,const void *roi)
     if(!roi||!active_afc_still(ch)){
         return orig(ch,roi);
     }
-    struct AfcPdafRoi24 center;
-    struct AfcPdafRoi24 aux[X2D_MZ_AUX_COUNT];
-    if(afc_mz_build_cluster((const struct AfcPdafRoi24*)roi,&center,aux)){
-        if(center.w>((const struct AfcPdafRoi24*)roi)->w+0.001f||
-           center.h>((const struct AfcPdafRoi24*)roi)->h+0.001f){
-            __atomic_add_fetch(&g_pdaf_roi_expanded,1u,__ATOMIC_RELAXED);
-        }
-        return orig(ch,&center);
+    const struct AfcPdafRoi24 *in=(const struct AfcPdafRoi24*)roi;
+    if(!(in->w>0.001f&&in->w<0.99f&&in->h>0.001f&&in->h<0.99f&&
+         in->x>=0.0f&&in->x<=1.0f&&in->y>=0.0f&&in->y<=1.0f)){
+        return orig(ch,roi);
     }
-    return orig(ch,roi);
+    save_base_roi(in);
+    /* Rev 23+27: Zero-Latency Bus-Direct PDAF ROI + Adaptive Single-ROI Breathing (100% legal 1-ROI path):
+     *  - Reads live 60Hz (roi_norm_x, roi_norm_y) + 1-frame velocity lead straight from lock-free
+     *    X2dAfXyState (<1 us), bypassing 50-67ms Qt/IPC/ISP lag without altering UI display box!
+     *  - Keeps compact 0.08 x 0.10 floor normally, breathing to 0.14 x 0.16 on stationary starvation. */
+    struct X2dAfXyState xy_buf;
+    const struct X2dAfXyState *xy_p=track_read_xy_state(&xy_buf);
+    uint64_t us=now_us();
+    int breathe=__atomic_load_n(&phase_state.roi_breathing_expanded,__ATOMIC_RELAXED);
+    int face_act=track_face_active();
+    struct AfcPdafRoi24 out=*in;
+    int lead_used=0;
+    int bus_used=afc_phase_compute_direct_pdaf_roi(
+        in->x,in->y,in->w,in->h,xy_p,us,breathe,face_act,
+        &out.x,&out.y,&out.w,&out.h,&lead_used);
+    int32_t cx_n=(int32_t)((out.x+out.w*0.5f)*10000.0f+0.5f);
+    int32_t cy_n=(int32_t)((out.y+out.h*0.5f)*10000.0f+0.5f);
+    __atomic_store_n(&g_last_applied_roi_x,cx_n,__ATOMIC_RELAXED);
+    __atomic_store_n(&g_last_applied_roi_y,cy_n,__ATOMIC_RELAXED);
+    __atomic_store_n(&g_last_bus_roi_used,bus_used?1u:0u,__ATOMIC_RELAXED);
+    if(bus_used)__atomic_add_fetch(&g_bus_roi_overrides,1u,__ATOMIC_RELAXED);
+    if(lead_used)__atomic_add_fetch(&g_bus_roi_lead_applied,1u,__ATOMIC_RELAXED);
+    if(out.w>in->w+0.001f||out.h>in->h+0.001f){
+        __atomic_add_fetch(&g_pdaf_roi_expanded,1u,__ATOMIC_RELAXED);
+    }
+    return orig(ch,&out);
+}
+
+/* Rev 27: Per-frame hardware PDAF stat config hook (runs every 60Hz frame in AFTsk right before
+ * DSP/ISP computes PDAF stats). Refreshes pdaf_type3_ctx[ch]'s ROI directly from lock-free bus
+ * even on frames where Qt/IPC hasn't sent setFocus_point yet! */
+__attribute__((noinline)) static int hook_pdaf_type3_get_stat_cfg(int ch,int arg1,void *wh,void **out_cfg){
+    int (*orig_cfg)(int,int,void*,void**)=(int(*)(int,int,void*,void**))(base+PDAF_TYPE3_GET_STAT_CFG_OFFSET);
+    int rc=orig_cfg(ch,arg1,wh,out_cfg);
+    if(rc!=0||!active_afc_still(ch)||track_face_active())return rc;
+    struct AfcPdafRoi24 base_r;
+    if(!read_base_roi(&base_r))return rc;
+    struct X2dAfXyState xy_buf;
+    const struct X2dAfXyState *xy_p=track_read_xy_state(&xy_buf);
+    if(!xy_p||!xy_p->roi_valid)return rc;
+    uint64_t us=now_us();
+    int breathe=__atomic_load_n(&phase_state.roi_breathing_expanded,__ATOMIC_RELAXED);
+    struct AfcPdafRoi24 out=base_r;
+    int lead_used=0;
+    int bus_used=afc_phase_compute_direct_pdaf_roi(
+        base_r.x,base_r.y,base_r.w,base_r.h,xy_p,us,breathe,0,
+        &out.x,&out.y,&out.w,&out.h,&lead_used);
+    if(bus_used){
+        ((int(*)(int,const void*))(base+PDAF_TYPE3_ROI_OFFSET))(ch,&out);
+        int32_t cx_n=(int32_t)((out.x+out.w*0.5f)*10000.0f+0.5f);
+        int32_t cy_n=(int32_t)((out.y+out.h*0.5f)*10000.0f+0.5f);
+        __atomic_store_n(&g_last_applied_roi_x,cx_n,__ATOMIC_RELAXED);
+        __atomic_store_n(&g_last_applied_roi_y,cy_n,__ATOMIC_RELAXED);
+        __atomic_store_n(&g_last_bus_roi_used,1u,__ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_bus_roi_stat_pushes,1u,__ATOMIC_RELAXED);
+        if(lead_used)__atomic_add_fetch(&g_bus_roi_lead_applied,1u,__ATOMIC_RELAXED);
+    }
+    return rc;
 }
 
 __attribute__((noinline)) static int hook_pdaf_type3_append_roi(int ch,const void *roi){
@@ -437,7 +550,7 @@ __attribute__((noinline)) static int attach(void){
     for(unsigned i=0;i<PHASE_CHECK_COUNT;++i)
         for(unsigned j=0;j<phase_checks[i].size;++j)
             if(((unsigned char*)(base+phase_checks[i].offset))[j]!=phase_checks[i].bytes[j])return 2;
-    struct { U slot, orig, fn; } hooks[10] = {
+    struct { U slot, orig, fn; } hooks[11] = {
         { PDAF_RUN_SLOT,              PDAF_RUN_OFFSET,              (U)hook_pdaf_run },
         { AFC_SCORE_SLOT,             AFC_SCORE_OFFSET,             (U)hook_afc_score },
         { IS_READY_SLOT,              IS_READY_OFFSET,              (U)hook_is_ready },
@@ -448,8 +561,9 @@ __attribute__((noinline)) static int attach(void){
         { PDAF_TYPE3_ROI_SLOT,        PDAF_TYPE3_ROI_OFFSET,        (U)hook_pdaf_type3_roi },
         { PDAF_TYPE3_APPEND_ROI_SLOT, PDAF_TYPE3_APPEND_ROI_OFFSET, (U)hook_pdaf_type3_append_roi },
         { PDAF_TYPE3_STATS_SLOT,      PDAF_TYPE3_STATS_OFFSET,      (U)hook_pdaf_type3_statistics },
+        { PDAF_TYPE3_GET_STAT_CFG_SLOT, PDAF_TYPE3_GET_STAT_CFG_OFFSET, (U)hook_pdaf_type3_get_stat_cfg },
     };
-    for(unsigned i=0;i<10;++i){
+    for(unsigned i=0;i<11;++i){
         int rc=patch_slot(hooks[i].slot,hooks[i].orig,hooks[i].fn);
         if(rc){
             for(unsigned k=0;k<i;++k)unpatch_slot(hooks[k].slot,hooks[k].orig);
@@ -459,8 +573,22 @@ __attribute__((noinline)) static int attach(void){
     return 0;
 }
 
+static void dump_trace_csv(void){
+    size_t len=afc_trace_format_csv(&g_trace_ring,g_trace_csv_buf,sizeof(g_trace_csv_buf));
+    if(len==0u)return;
+    int f=open("/tmp/x2d-afc-trace.next",0x88241,0644);
+    if(f>=0){
+        long w=write(f,g_trace_csv_buf,(U)len);
+        close(f);
+        if(w==(long)len){
+            rename("/tmp/x2d-afc-trace.next","/tmp/x2d-afc-trace.csv");
+            __atomic_add_fetch(&g_trace_ring.dumps_written,1u,__ATOMIC_RELAXED);
+        }
+    }
+}
+
 static void publish_state(int r,int mode){
-    char text[2304];
+    char text[2560];
     uint32_t dfd_pairs=__atomic_load_n(&dfd_state.pairs_total,__ATOMIC_RELAXED);
     uint32_t dfd_mean_err_centi=dfd_pairs?((uint32_t)((dfd_state.sum_abs_err_fd/(double)dfd_pairs)*100.0+0.5)):0u;
     uint32_t dfd_prior_k2_milli=(uint32_t)(dfd_state.prior_kappa2*1000.0+0.5);
@@ -470,14 +598,18 @@ static void publish_state(int r,int mode){
         "{\"protocol\":1,\"ready\":%s,\"reason\":%d,\"pid\":%d,\"mode\":%d,"
         "\"freshPhaseRequired\":true,\"lowInformationRetriggerGate\":true,\"pdafFirstDirect\":true,"
         "\"cdafFvScoring\":true,\"pdafActiveIndep\":true,\"passiveContrastGate\":true,"
-        "\"lvShutterFloor\":true,\"motionBlurSoftGate\":true,\"zPursuit\":true,\"inFlightServo\":true,\"twoScaleEyePdaf\":true,\"gateRevision\":20,"
+        "\"lvShutterFloor\":true,\"motionBlurSoftGate\":true,\"zPursuit\":true,\"inFlightServo\":true,\"twoScaleEyePdaf\":true,"
+        "\"directBusRoi\":true,\"traceBlackbox\":true,\"gateRevision\":27,"
+        "\"afState\":%u,\"roiBreathExp\":%u,\"inflightLagGuard\":%u,\"targetSwitchResets\":%u,"
+        "\"busRoiOverrides\":%u,\"busRoiLeadApplied\":%u,\"busRoiStatPushes\":%u,"
+        "\"trueZMotionBypasses\":%u,\"traceDumps\":%u,"
         "\"pdafRoiExpanded\":%u,"
         "\"suppressedLowInfo\":%u,\"suppressedDeadband\":%u,\"suppressedStaticCdaf\":%u,"
         "\"suppressedContrastHold\":%u,\"suppressedCooldown\":%u,\"suppressedPdafBias\":%u,"
         "\"pdafDirectPromotions\":%u,\"pdafFallbackLowConf\":%u,\"pdafFallbackOsc\":%u,"
         "\"pdafScanCmdSanitized\":%u,\"pdafBacktrackEliminated\":%u,\"pdafSpikeClamped\":%u,"
         "\"pdafLargeDamped\":%u,\"pdafOorFastJumps\":%u,\"pdafInflightRetargets\":%u,"
-        "\"pdafSilentHolds\":%u,\"blurContrastDownweighted\":%u,"
+        "\"pdafSilentHolds\":%u,\"pdafBgJumpSuppressed\":%u,\"blurContrastDownweighted\":%u,"
         "\"pdafIndepTriggers\":%u,\"pdafFeedforwardApplied\":%u,"
         "\"zPursuitTriggers\":%u,\"zLeadApplied\":%u,\"zVelSps\":%d,"
         "\"afFpsCenti\":%u,\"afcReadyMs\":%u,\"afcIntervalMs\":%u,"
@@ -493,6 +625,13 @@ static void publish_state(int r,int mode){
         "\"mzActive\":false,\"mzAppends\":%u,\"mzValidAux\":%u,\"mzWeightedFusions\":%u,"
         "\"mzOutliersRejected\":%u,\"mzCenterRelays\":%u,\"nativeParametersModified\":false}\n",
         r?"false":"true",r,getpid(),mode,
+        phase_state.af_state,phase_state.roi_breathing_events,
+        phase_state.inflight_lag_guarded,phase_state.target_switch_resets,
+        __atomic_load_n(&g_bus_roi_overrides,__ATOMIC_RELAXED),
+        __atomic_load_n(&g_bus_roi_lead_applied,__ATOMIC_RELAXED),
+        __atomic_load_n(&g_bus_roi_stat_pushes,__ATOMIC_RELAXED),
+        phase_state.true_z_motion_bypasses,
+        __atomic_load_n(&g_trace_ring.dumps_written,__ATOMIC_RELAXED),
         __atomic_load_n(&g_pdaf_roi_expanded,__ATOMIC_RELAXED),
         phase_state.suppressed_low_info,phase_state.suppressed_deadband,
         phase_state.suppressed_static_cdaf,phase_state.suppressed_contrast_hold,
@@ -502,6 +641,7 @@ static void publish_state(int r,int mode){
         phase_state.pdaf_backtrack_eliminated,phase_state.pdaf_spike_clamped,
         phase_state.pdaf_large_damped,phase_state.pdaf_oor_fast_jumps,
         phase_state.pdaf_inflight_retargets,phase_state.pdaf_silent_holds,
+        phase_state.pdaf_bg_jump_suppressed,
         phase_state.contrast_blur_downweighted,phase_state.pdaf_indep_triggers,
         phase_state.pdaf_feedforward_applied,
         phase_state.z_pursuit_triggers,phase_state.z_lead_applied,(int)phase_state.z_eff_vel_sps,
@@ -566,6 +706,8 @@ __attribute__((noinline)) static void* startup(void*unused){
     if(sasym)__atomic_store_n(&fn_track_session_active,(int(*)(void))sasym,__ATOMIC_RELEASE);
     void *ssym=dlsym(trk_h?trk_h:(void*)0,"x2d_afc_track_get_sharpness");
     if(ssym)__atomic_store_n(&fn_track_get_sharpness,(int(*)(struct X2dRoiSharpness*))ssym,__ATOMIC_RELEASE);
+    void *xysym=dlsym(trk_h?trk_h:(void*)0,"x2d_afc_track_get_xy_state");
+    if(xysym)__atomic_store_n(&fn_track_get_xy_state,(int(*)(struct X2dAfXyState*))xysym,__ATOMIC_RELEASE);
     int rc=!base?1:!afc_wait_predecessors(3)?10:attach();
     publish_state(rc,mode);
     if(rc)return 0;
@@ -576,6 +718,15 @@ __attribute__((noinline)) static void* startup(void*unused){
         nanosleep(&delay,0);
         int latest=afc_response_read_direct();
         __atomic_store_n(&current_mode,latest,__ATOMIC_RELEASE);
+        /* Rev 27: Export 2-second frame-by-frame blackbox CSV once when AF-C session finishes */
+        if(__atomic_load_n(&g_trace_ring.dirty,__ATOMIC_ACQUIRE)&&!track_session_active()){
+            uint64_t now_t=now_us();
+            uint64_t last_t=__atomic_load_n(&g_trace_ring.last_ts_us,__ATOMIC_ACQUIRE);
+            if(last_t!=0ULL&&now_t>=last_t&&(now_t-last_t)>=350000ULL){
+                __atomic_store_n(&g_trace_ring.dirty,0u,__ATOMIC_RELEASE);
+                dump_trace_csv();
+            }
+        }
         uint32_t sum=__atomic_load_n(&phase_state.suppressed_low_info,__ATOMIC_RELAXED)+
                      __atomic_load_n(&phase_state.suppressed_deadband,__ATOMIC_RELAXED)+
                      __atomic_load_n(&phase_state.suppressed_static_cdaf,__ATOMIC_RELAXED)+
@@ -606,6 +757,10 @@ __attribute__((noinline)) static void* startup(void*unused){
                      (uint32_t)__atomic_load_n(&ae_hook_diag,__ATOMIC_RELAXED)+
                      (uint32_t)__atomic_load_n(&ae_state.last_hw_min_agc_idx,__ATOMIC_RELAXED)+
                      __atomic_load_n(&g_pdaf_roi_expanded,__ATOMIC_RELAXED)+
+                     __atomic_load_n(&g_bus_roi_overrides,__ATOMIC_RELAXED)+
+                     __atomic_load_n(&g_bus_roi_stat_pushes,__ATOMIC_RELAXED)+
+                     __atomic_load_n(&phase_state.true_z_motion_bypasses,__ATOMIC_RELAXED)+
+                     __atomic_load_n(&g_trace_ring.dumps_written,__ATOMIC_RELAXED)+
                      __atomic_load_n(&dfd_state.pairs_total,__ATOMIC_RELAXED)+
                      __atomic_load_n(&dfd_state.calib_samples,__ATOMIC_RELAXED)+
                      __atomic_load_n(&dfd_state.assist_jumps,__ATOMIC_RELAXED)+

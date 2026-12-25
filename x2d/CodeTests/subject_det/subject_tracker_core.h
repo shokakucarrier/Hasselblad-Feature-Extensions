@@ -44,8 +44,8 @@ static inline struct X2dSubjTuning x2d_subj_tuning(int mode) {
         p.af_acquire_conf = 460;
         p.confirm_frames = 2;
         p.miss_grace = 2;
-        p.ema_still = 65;
-        p.ema_move = 85;
+        p.ema_still = 40;
+        p.ema_move = 78;
         p.switch_hyst_pct = 15;
     } else if (mode == 2) {
         /* 稳健 (Steady): strict high-confidence gate + strong target stickiness */
@@ -56,9 +56,9 @@ static inline struct X2dSubjTuning x2d_subj_tuning(int mode) {
         p.af_acquire_conf = 680;
         p.confirm_frames = 4;
         p.miss_grace = 6;
-        p.ema_still = 35;
-        p.ema_move = 58;
-        p.switch_hyst_pct = 60;
+        p.ema_still = 18;
+        p.ema_move = 52;
+        p.switch_hyst_pct = 65;
     } else {
         /* 中等 (Medium, default): balanced confidence floor and box stability */
         p.det_conf_milli = 440;
@@ -68,9 +68,9 @@ static inline struct X2dSubjTuning x2d_subj_tuning(int mode) {
         p.af_acquire_conf = 560;
         p.confirm_frames = 3;
         p.miss_grace = 4;
-        p.ema_still = 50;
-        p.ema_move = 72;
-        p.switch_hyst_pct = 35;
+        p.ema_still = 28;
+        p.ema_move = 65;
+        p.switch_hyst_pct = 42;
     }
     return p;
 }

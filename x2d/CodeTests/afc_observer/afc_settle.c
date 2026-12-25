@@ -14,12 +14,16 @@ extern int nanosleep(const struct TS*,struct TS*),clock_gettime(int,struct TS*);
 
 #include "afc_startup_order.h"
 #include "afc_response_config.h"
+#include "afc_bus.h"
 
 struct DlInfo { U addr; const char *name; const void *phdr; unsigned short phnum; };
 extern int dl_iterate_phdr(int(*)(struct DlInfo*,U,void*),void*);
+extern void *dlsym(void*,const char*);
 
 static U base;
 static int current_mode = X2D_AFC_MODE_DEFAULT;
+static int (*fn_phase_get_z_state)(struct X2dAfZState *);
+static uint32_t g_fast_settles = 0;
 
 #include "settle_layout.h"
 
@@ -39,7 +43,15 @@ __attribute__((noinline)) static int quick(int channel){
     unsigned stable=*(unsigned*)(common+16);
     unsigned fps100=((unsigned(*)(int))(base+FPS_OFFSET))(channel);
     int mode=__atomic_load_n(&current_mode,__ATOMIC_ACQUIRE);
-    return afc_settle_result_for_mode(original,(unsigned)channel,afc,stable,fps100,mode);
+    int settle_fast=0;
+    int (*fn_z)(struct X2dAfZState *)=__atomic_load_n(&fn_phase_get_z_state,__ATOMIC_ACQUIRE);
+    if(fn_z){
+        struct X2dAfZState z;
+        if(fn_z(&z)&&z.settle_fast)settle_fast=1;
+    }
+    int res=afc_settle_result_for_state(original,(unsigned)channel,afc,stable,fps100,mode,settle_fast);
+    if(settle_fast&&res==0)__atomic_add_fetch(&g_fast_settles,1u,__ATOMIC_RELAXED);
+    return res;
 }
 __attribute__((noinline)) static int attach(void){
     for(unsigned i=0;i<CHECK_COUNT;++i)
@@ -56,11 +68,13 @@ __attribute__((noinline)) static int attach(void){
     return 0;
 }
 static void publish_state(int r,int mode){
-    char text[256];
+    char text[320];
     unsigned frames=afc_settle_frames_for_mode(mode);
+    int bus_linked=(__atomic_load_n(&fn_phase_get_z_state,__ATOMIC_ACQUIRE)!=0);
+    uint32_t fast_n=__atomic_load_n(&g_fast_settles,__ATOMIC_RELAXED);
     int len=snprintf(text,sizeof(text),
-        "{\"protocol\":1,\"ready\":%s,\"reason\":%d,\"pid\":%d,\"mode\":%d,\"settleFrames\":%u,\"nativeParametersModified\":false}\n",
-        r?"false":"true",r,getpid(),mode,frames);
+        "{\"protocol\":1,\"ready\":%s,\"reason\":%d,\"pid\":%d,\"mode\":%d,\"settleFrames\":%u,\"busLinked\":%s,\"fastSettles\":%u,\"nativeParametersModified\":false}\n",
+        r?"false":"true",r,getpid(),mode,frames,bus_linked?"true":"false",fast_n);
     if(len<=0||(U)len>=sizeof(text))return;
     /* AArch64 O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW = 0x88241 */
     int f=open("/tmp/x2d-afc-settle.next",0x88241,0644);
@@ -83,14 +97,25 @@ __attribute__((noinline)) static void* startup(void*unused){
     publish_state(rc,mode);
     if(rc)return 0;
     int last_published=mode;
+    uint32_t last_fast=0;
+    int last_linked=0;
     for(;;){
         struct TS delay={0,250000000};
         nanosleep(&delay,0);
+        if(!__atomic_load_n(&fn_phase_get_z_state,__ATOMIC_ACQUIRE)){
+            /* RTLD_DEFAULT on Android AArch64 is (void*)0 */
+            void *sym=dlsym((void*)0,"x2d_afc_phase_get_z_state");
+            if(sym)__atomic_store_n(&fn_phase_get_z_state,(int(*)(struct X2dAfZState*))sym,__ATOMIC_RELEASE);
+        }
         int latest=afc_response_read_direct();
         __atomic_store_n(&current_mode,latest,__ATOMIC_RELEASE);
-        if(latest!=last_published){
+        uint32_t cur_fast=__atomic_load_n(&g_fast_settles,__ATOMIC_RELAXED);
+        int cur_linked=(__atomic_load_n(&fn_phase_get_z_state,__ATOMIC_ACQUIRE)!=0);
+        if(latest!=last_published||cur_fast!=last_fast||cur_linked!=last_linked){
             publish_state(0,latest);
             last_published=latest;
+            last_fast=cur_fast;
+            last_linked=cur_linked;
         }
     }
     return 0;
