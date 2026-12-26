@@ -1390,6 +1390,7 @@ def op_diagnose(adb: AdbClient, auto_clean: bool = False) -> bool:
                     elif key == "phase":
                         extra = (
                             f" rev={j.get('gateRevision')} mode={j.get('mode')}"
+                            f" fwBlk={j.get('cdafRangeBlocks', 0)} kzVel={j.get('kalmanVelFdCenti', 0)}"
                             f" inFlight={j.get('pdafInflightRetargets', 0)}"
                             f" busRoi={j.get('busRoiOverrides', 0)}/{j.get('busRoiStatPushes', 0)}"
                             f" zBypass={j.get('trueZMotionBypasses', 0)}"
@@ -1698,13 +1699,18 @@ def op_simulate_stock_dry_run(payload_dir: Path) -> bool:
         print(red("  ✗ 产物目录为空"))
         return False
 
-    print(bold(f"  [1/3] 校验本地 {len(items)} 个 AArch64 ELF 产物..."))
+    print(bold(f"  [1/3] 校验本地 {len(items)} 个 AArch64 产物与模型文件..."))
     for it in items:
         p = Path(it["local"])
-        ok, msg = verify_aarch64_elf(p)
-        if not ok:
-            print(red(f"    ✗ {p.name}: {msg}"))
-            return False
+        if p.suffix.lower() in (".param", ".bin", ".svg"):
+            if not p.is_file() or p.stat().st_size == 0:
+                print(red(f"    ✗ {p.name}: 非法或空的模型/资源文件"))
+                return False
+        else:
+            ok, msg = verify_aarch64_elf(p)
+            if not ok:
+                print(red(f"    ✗ {p.name}: {msg}"))
+                return False
         it["sha256"] = sha256_file(p)
         it["size"] = str(p.stat().st_size)
     print(green(f"    ✓ 全部 {len(items)} 个 ELF64 AArch64 产物校验通过"))
@@ -1726,7 +1732,7 @@ def op_simulate_stock_dry_run(payload_dir: Path) -> bool:
     print(f"    计划操作: CREATE={cnt['CREATE']}  UPDATE={cnt['UPDATE']}  UNCHANGED={cnt['UNCHANGED']}  REMOVE={cnt['REMOVE']}")
     print(f"    预计写入总量: {plan['total_write_bytes'] / (1024 * 1024):.2f} MB (原厂 /system 剩余约 42 MB)")
 
-    print(bold("  [3/3] 校验最终软件状态是否与目标 Rev 16 机身完全一致..."))
+    print(bold("  [3/3] 校验最终软件状态是否与目标 Rev 28 机身完全一致..."))
     projected = plan["projected_files"]
     expected_ext = set(manifest["target_extension_files"])
     actual_ext = projected - stock_files
@@ -1768,10 +1774,10 @@ def op_simulate_stock_dry_run(payload_dir: Path) -> bool:
             return False
 
     print(green(f"    ✓ 原厂文件完整度: {len(stock_files)}/{len(stock_files)} (5/5 原厂核心二进制零改动)"))
-    print(green(f"    ✓ 目标扩展文件完整度: {len(actual_ext)}/{len(expected_ext)} (含 Rev 16 AF-C / 3D 追踪 / 人脸人眼 / 400MP 合成 / 完整伴随组件)"))
+    print(green(f"    ✓ 目标扩展文件完整度: {len(actual_ext)}/{len(expected_ext)} (含 Rev 28 AF-C / 3D 追踪 / YOLO 主体识别 / 人脸人眼 / 400MP 合成 / 完整伴随组件)"))
     print(green("    ✓ 3 项 init 配置 (camera-service.rc / camera-gui.rc / camera-storage.rc) 渲染准确"))
-    print(green("    ✓ 快门声/快门动画/X1D 残留: 0 项"))
-    print(green("  ✓ [DRY-RUN SIMULATE-STOCK PASS] 任意一台原厂 4.2.0 X2D 100C 均可无损同步至与目标机一致的 Rev 16 软件状态！"))
+    print(green("    ✓ 快门声/快门动画/X1D/旧版 4x ROI 残留: 0 项"))
+    print(green("  ✓ [DRY-RUN SIMULATE-STOCK PASS] 任意一台原厂 4.2.0 X2D 100C 均可无损同步至与目标机一致的 Rev 28 软件状态！"))
     return True
 
 
@@ -1795,13 +1801,18 @@ def op_install(
         print(red("  ✗ 产物目录中未发现任何可安装的 X2D 扩展二进制 (如 libx2d_native_menu.so / libx2d_afc_track.so)。"))
         return False
 
-    print(bold(f"  [1/5] 预校验 {len(items)} 个本地 AArch64 产物..."))
+    print(bold(f"  [1/5] 预校验 {len(items)} 个本地 AArch64 产物与模型文件..."))
     for it in items:
         p = Path(it["local"])
-        ok, msg = verify_aarch64_elf(p)
-        if not ok:
-            print(red(f"    ✗ {p.name}: {msg}"))
-            return False
+        if p.suffix.lower() in (".param", ".bin", ".svg"):
+            if not p.is_file() or p.stat().st_size == 0:
+                print(red(f"    ✗ {p.name}: 非法或空的模型/资源文件"))
+                return False
+        else:
+            ok, msg = verify_aarch64_elf(p)
+            if not ok:
+                print(red(f"    ✗ {p.name}: {msg}"))
+                return False
         it["sha256"] = sha256_file(p)
         it["size"] = str(p.stat().st_size)
     print(green(f"    ✓ 全部 {len(items)} 个本地 ELF64 AArch64 产物校验通过"))

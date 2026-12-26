@@ -1131,13 +1131,14 @@
     "/system/bin/x2d-raw-stack/stack-pack",
     "/system/etc/init/x2d-esflash.rc",
     "/system/etc/x2d-feature-mask",
+    "/system/etc/x2d-models/yolo11n.ncnn.bin",
+    "/system/etc/x2d-models/yolo11n.ncnn.param",
     "/system/etc/x2d-pixel-overclock/multishot.svg",
     "/system/etc/x2d-pixel-overclock/stack-disabled.svg",
     "/system/etc/x2d-pixel-overclock/stack.svg",
     "/system/lib64/libx2d_af_base0.so",
     "/system/lib64/libx2d_af_probe.so",
     "/system/lib64/libx2d_afc_phase.so",
-    "/system/lib64/libx2d_afc_roi.so",
     "/system/lib64/libx2d_afc_settle.so",
     "/system/lib64/libx2d_afc_track.so",
     "/system/lib64/libx2d_esflash_hotshoe.so",
@@ -1146,7 +1147,8 @@
     "/system/lib64/libx2d_face_publication.so",
     "/system/lib64/libx2d_godox_ttl.so",
     "/system/lib64/libx2d_native_menu.so",
-    "/system/lib64/libx2d_quarter_native.so"
+    "/system/lib64/libx2d_quarter_native.so",
+    "/system/lib64/libx2d_subject_det.so"
   ],
   "legacy_removed_files": [
     "/system/bin/x2d-native-setup",
@@ -1154,6 +1156,7 @@
     "/system/etc/X2dShutterAnimationHost.qml",
     "/system/etc/init/x2d-shutter-audio.rc",
     "/system/etc/x2d-ciallo.wav",
+    "/system/lib64/libx2d_afc_roi.so",
     "/system/lib64/libx2d_audio_preview.so"
   ],
   "runtime_hidden_stock_paths": [
