@@ -84,13 +84,27 @@
 
 运行 `./install.sh --diagnose` 或通过特权通道读取以下 JSON 可实时核对机内运行状态：
 
-- `/tmp/x2d-afc-phase.json`：`ready`、`reason`、`mode`、`gateRevision`（当前 `20`）、`dfdActive`、`pdafDirectPromotions`、`suppressedContrastHold`、`suppressedPdafBias`、`mzActive`（`false`，已禁用原厂不支持的多 ROI）。
-- `/tmp/x2d-afc-settle.json`：`ready`、`reason`、`mode`、`settleFrames`（统一 `5`）。
-- `/tmp/x2d-afc-track.json`：`ready`、`reason`、`enabled`、`responseMode`（Rev 21 新增，与 `/blackbox/x2d-afc-response.txt` 同步）、`state`、`scoreMilli`、`psrCenti`、`panEvents`、`subjMask`、`subjReady`、`subjCount`、`subjInferMs`、`subjAfId`。
+- `/tmp/x2d-afc-phase.json`：`ready`、`reason`、`mode`、`gateRevision`（当前 `28`）、`cdafRangeFirewall`、`cdafRangeBlocks`、`kalmanZ`、`kalmanVelFdCenti`、`dfdActive`、`pdafDirectPromotions`、`suppressedContrastHold`、`suppressedPdafBias`、`mzActive`（`false`，已禁用原厂不支持的多 ROI）。
+- `/tmp/x2d-afc-settle.json`：`ready`、`reason`、`mode`、`settleFrames`（静止锁焦态 `5`，追焦态 `1`）。
+- `/tmp/x2d-afc-track.json`：`ready`、`reason`、`enabled`、`busLinked`、`responseMode`（Rev 21 新增，与 `/blackbox/x2d-afc-response.txt` 同步）、`state`、`scoreMilli`、`psrCenti`、`panEvents`、`subjMask`、`subjReady`、`subjCount`、`subjInferMs`、`subjAfId`。
 
 ---
 
-## 6. 参考项目与无反 AF-C 设计启发
+## 6. Rev 28 有机硬件耦合架构与闭环虚拟对焦模拟器
+
+基于实机 191 次 AF-C HAF 运行日志（`cam.log`）与原厂 `libaaa.so` 反汇编取证，Rev 28 定位并修复了 5 项根因：
+
+1. **原厂多深度前景和偏移 bug + `orig_conf >= 100` 旁路（`TRACE A`）**：`libaaa.so` 的 `pdaf_type3_run`（`0x8dba0`）在除以计数前减去 `frame_start_pos`，导致高置信度（`conf=161`）下仍输出毛刺 `peak_pos`。Rev 28 取消高置信度早退，所有 PDAF 峰值均经一致性钳位并记录命令时间戳。
+2. **27 次误触发 CDAF 粗扫（`TRACE B`，占 14.1%）**：拦截 `alg_set_peak_range`（GOT `0x1dda00`），在非真实 CDAF 救援期间硬性返回 `range_conf = 0`，消除无关 `+148` 步粗扫。
+3. **手持微抖 `bg_jump_risk` 永久死锁（`TRACE C`）**：`pan_recent` 收紧为 `imu_level >= 2 || gmv_level >= 2 || xy_pan_active || frame_motion >= 95`，并将确认计数迁移至不受 `haf_idle` 清零影响的 60 Hz `kz.cand_streak`。
+4. **旧版 `libx2d_afc_roi.so` 4 倍背景膨胀**：从 `camera-service.rc` 预加载链移除 `libx2d_afc_roi.so`，统一由 `afc_spatial_roi.h` 执行零延迟总线直连与主体内核尺寸上限（`0.11 × 0.13`，面积缩减 `77.1%`）。
+5. **0.22 帧马达偏斜与 ISP 流水线滞后**：模块化引入零 `libm` 的 [afc_spatial_roi.h](../x2d/CodeTests/afc_observer/afc_spatial_roi.h)、[afc_kalman_z.h](../x2d/CodeTests/afc_observer/afc_kalman_z.h)（2 状态运动学卡尔曼 + 偏斜去滞后 + 60 Hz 连续候选计数）、[afc_servo_gate.h](../x2d/CodeTests/afc_observer/afc_servo_gate.h)（粗扫防火墙），配合 28 ms ISP 滞后预测过零触发与作用域收紧的 CDAF 偏置记录，消除追焦启停滞后与过冲后的误锁死。
+
+**闭环虚拟对焦模拟器（[run_afc_benchmark.py](../x2d/CodeTests/afc_observer/sim/run_afc_benchmark.py)）**：标定 XCD STM 物理参数（`spf = 6.3168`、`36 ms` 启动死区、2 帧曝光延迟、`0.22` 帧偏斜），在 8 组场景下自动回归验证（`AFC_SIM_BENCHMARK_PASS`，全场景 `cdaf=0`），并已集成进 `scripts/build_x2d_payload.py` 主机构建测试阶段。
+
+---
+
+## 7. 参考项目与无反 AF-C 设计启发
 
 - **Nikon Z7 II / D5·D6 3D-Tracking 与连续伺服 AF**：待机不动 → 半按/AF-ON 锁定跟随 → 曝光黑屏冻结 → 松开复位的交互范式，以及预测驱动、飞行中改道、超界快跳与 Lock-On 遮挡滑行思路。
 - **Sony a7R III（IMX251）Fast Hybrid AF**：高像素稀疏片上相位点传感器的混合对焦策略（PDAF 一步直驱为主，对比度/锐度用于打分与兜底）。

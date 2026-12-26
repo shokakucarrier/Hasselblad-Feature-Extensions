@@ -299,6 +299,17 @@ __attribute__((noinline)) static void hook_set_peak_info(int ch,int alg,int peak
     ((void(*)(int,int,int,uint8_t))(base+SET_PEAK_OFFSET))(ch,alg,peak_pos,conf);
 }
 
+__attribute__((noinline)) static void hook_set_peak_range(int ch,int alg,int left,int right,uint8_t range_conf){
+    if(alg==1&&active_afc_still(ch)){
+        uint64_t us=now_us();
+        int32_t l=left,r=right;
+        range_conf=afc_phase_filter_peak_range(&phase_state,&l,&r,range_conf,us);
+        left=l;
+        right=r;
+    }
+    ((void(*)(int,int,int,int,uint8_t))(base+SET_PEAK_RANGE_OFFSET))(ch,alg,left,right,range_conf);
+}
+
 __attribute__((noinline)) static int hook_dir_stage_get_peak(void *policy_ctx){
     int rc=((int(*)(void*))(base+DIR_PEAK_OFFSET))(policy_ctx);
     if(rc==1&&policy_ctx){
@@ -550,11 +561,12 @@ __attribute__((noinline)) static int attach(void){
     for(unsigned i=0;i<PHASE_CHECK_COUNT;++i)
         for(unsigned j=0;j<phase_checks[i].size;++j)
             if(((unsigned char*)(base+phase_checks[i].offset))[j]!=phase_checks[i].bytes[j])return 2;
-    struct { U slot, orig, fn; } hooks[11] = {
+    struct { U slot, orig, fn; } hooks[12] = {
         { PDAF_RUN_SLOT,              PDAF_RUN_OFFSET,              (U)hook_pdaf_run },
         { AFC_SCORE_SLOT,             AFC_SCORE_OFFSET,             (U)hook_afc_score },
         { IS_READY_SLOT,              IS_READY_OFFSET,              (U)hook_is_ready },
         { SET_PEAK_SLOT,              SET_PEAK_OFFSET,              (U)hook_set_peak_info },
+        { SET_PEAK_RANGE_SLOT,        SET_PEAK_RANGE_OFFSET,        (U)hook_set_peak_range },
         { DIR_PEAK_SLOT,              DIR_PEAK_OFFSET,              (U)hook_dir_stage_get_peak },
         { GOTO_REFINE_SLOT,           GOTO_REFINE_OFFSET,           (U)hook_goto_peak_refine },
         { AE_SHU_CTRL_SLOT,           AE_SHU_CTRL_OFFSET,           (U)hook_ae_shu_iris_iso_ctrl },
@@ -563,7 +575,7 @@ __attribute__((noinline)) static int attach(void){
         { PDAF_TYPE3_STATS_SLOT,      PDAF_TYPE3_STATS_OFFSET,      (U)hook_pdaf_type3_statistics },
         { PDAF_TYPE3_GET_STAT_CFG_SLOT, PDAF_TYPE3_GET_STAT_CFG_OFFSET, (U)hook_pdaf_type3_get_stat_cfg },
     };
-    for(unsigned i=0;i<11;++i){
+    for(unsigned i=0;i<12;++i){
         int rc=patch_slot(hooks[i].slot,hooks[i].orig,hooks[i].fn);
         if(rc){
             for(unsigned k=0;k<i;++k)unpatch_slot(hooks[k].slot,hooks[k].orig);
@@ -594,12 +606,18 @@ static void publish_state(int r,int mode){
     uint32_t dfd_prior_k2_milli=(uint32_t)(dfd_state.prior_kappa2*1000.0+0.5);
     uint32_t dfd_k2_milli=(uint32_t)(dfd_state.kappa2_ema*1000.0+0.5);
     uint32_t dfd_spf_centi=(uint32_t)(dfd_state.last_spf*100.0+0.5);
+    int32_t kz_vel_fd_centi = 0;
+    if (phase_state.last_spf >= 0.5) {
+        double vfd = (phase_state.kz.eff_vel_sps != 0.0 ? phase_state.kz.eff_vel_sps : phase_state.kz.vel) / phase_state.last_spf;
+        kz_vel_fd_centi = (int32_t)(vfd * 100.0);
+    }
     int len=snprintf(text,sizeof(text),
         "{\"protocol\":1,\"ready\":%s,\"reason\":%d,\"pid\":%d,\"mode\":%d,"
         "\"freshPhaseRequired\":true,\"lowInformationRetriggerGate\":true,\"pdafFirstDirect\":true,"
         "\"cdafFvScoring\":true,\"pdafActiveIndep\":true,\"passiveContrastGate\":true,"
         "\"lvShutterFloor\":true,\"motionBlurSoftGate\":true,\"zPursuit\":true,\"inFlightServo\":true,\"twoScaleEyePdaf\":true,"
-        "\"directBusRoi\":true,\"traceBlackbox\":true,\"gateRevision\":27,"
+        "\"directBusRoi\":true,\"traceBlackbox\":true,\"cdafRangeFirewall\":true,\"kalmanZ\":true,\"gateRevision\":28,"
+        "\"cdafRangeBlocks\":%u,\"kalmanVelFdCenti\":%d,"
         "\"afState\":%u,\"roiBreathExp\":%u,\"inflightLagGuard\":%u,\"targetSwitchResets\":%u,"
         "\"busRoiOverrides\":%u,\"busRoiLeadApplied\":%u,\"busRoiStatPushes\":%u,"
         "\"trueZMotionBypasses\":%u,\"traceDumps\":%u,"
@@ -625,6 +643,7 @@ static void publish_state(int r,int mode){
         "\"mzActive\":false,\"mzAppends\":%u,\"mzValidAux\":%u,\"mzWeightedFusions\":%u,"
         "\"mzOutliersRejected\":%u,\"mzCenterRelays\":%u,\"nativeParametersModified\":false}\n",
         r?"false":"true",r,getpid(),mode,
+        phase_state.cdaf_range_firewall_blocks,kz_vel_fd_centi,
         phase_state.af_state,phase_state.roi_breathing_events,
         phase_state.inflight_lag_guarded,phase_state.target_switch_resets,
         __atomic_load_n(&g_bus_roi_overrides,__ATOMIC_RELAXED),
@@ -761,6 +780,7 @@ __attribute__((noinline)) static void* startup(void*unused){
                      __atomic_load_n(&g_bus_roi_stat_pushes,__ATOMIC_RELAXED)+
                      __atomic_load_n(&phase_state.true_z_motion_bypasses,__ATOMIC_RELAXED)+
                      __atomic_load_n(&g_trace_ring.dumps_written,__ATOMIC_RELAXED)+
+                     __atomic_load_n(&phase_state.cdaf_range_firewall_blocks,__ATOMIC_RELAXED)+
                      __atomic_load_n(&dfd_state.pairs_total,__ATOMIC_RELAXED)+
                      __atomic_load_n(&dfd_state.calib_samples,__ATOMIC_RELAXED)+
                      __atomic_load_n(&dfd_state.assist_jumps,__ATOMIC_RELAXED)+

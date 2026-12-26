@@ -1,29 +1,20 @@
-/* X2D 4.2.0: AF-C Continuous In-Flight Servo + Sliding-Window Z-Pursuit + Zero-Motion Passive
- * Contrast Gate + EV-Neutral LiveView Shutter Floor + Motion-Blur Soft-Gating (Rev 16).
+/* X2D 4.2.0: Rev 28 Organic Hardware-Coupled AF-C Policy.
  *
- * Key Rev 11 Upgrades:
- *   1. Eliminate +/-157-step safe_range_start_pos Backtrack: always overwrite dir_stage_lens_cmd
- *      (policy_ctx+0x34) to {CMD_ABS, peak, 0} when PDAF wins _dir_stage_get_peak, eliminating
- *      stock _exec_pdaf_afs_process's CDAF backtrack whip on every PDAF direct jump.
- *   2. Dual-Source Zero-Lens-Movement Passive Contrast Gate: fuses full-res hardware ISP FV
- *      (cdaf_comm+0x08) with native 1944x1248 NV12 ROI exposure-invariant HF/LF sharpness ratio
- *      and luma-normalized SML (from libx2d_afc_track.so, <0.12 ms/frame, 0 motor motion):
- *        - While stationary & optically sharp: stock CDAF (alg==0) is completely muted (even under
- *          handheld IMU micro-shake), and sub-DoF PDAF jitter (< sharp_hold_fdelta) is silently
- *          absorbed with ZERO lens movement.
- *        - When passive contrast genuinely drops: PDAF fast-lane (+12) rescues in 1 step FIRST;
- *          stock CDAF (alg==0) is unmuted strictly as 1-shot fallback when PDAF cannot rescue
- *          (rlt<2, low-conf, periodic texture, out-of-bounds, or PDAF jump softened the image).
- *   3. 900 ms Anti-Oscillation & Sharp-Hold Bias Lock + Bounded 1st-Order Velocity Feedforward
- *      + Hot-State Continuous Tracking + Rev 9 ABS Command Sanitizer & Physical Bounds Guard.
+ * Modularized into pure freestanding C11 headers (zero libm, zero heap):
+ *   - afc_spatial_roi.h : Zero-latency bus-direct PDAF ROI + subject-core upper cap
+ *   - afc_kalman_z.h    : Motor-slew-aware 1D Z-axis Kalman filter + 60Hz candidate confirmation
+ *   - afc_servo_gate.h  : alg_set_peak_range CDAF coarse-scan firewall + dir_stage ABS sanitizer
  *
- * Pure C11 logic for host unit tests and on-device camera-service execution. */
+ * Pure C11 logic for host unit tests, closed-loop virtual simulator, and on-device execution. */
 #ifndef X2D_AFC_PHASE_POLICY_H
 #define X2D_AFC_PHASE_POLICY_H
 
 #include <stdint.h>
 #include "afc_roi_sharpness.h"
 #include "afc_bus.h"
+#include "afc_spatial_roi.h"
+#include "afc_kalman_z.h"
+#include "afc_servo_gate.h"
 
 struct AfcPhaseTuning {
     float deadband_fdelta;            /* Tracking/defocused PDAF deadband (f-deltas) */
@@ -216,67 +207,26 @@ struct AfcPhaseState {
     /* Rev 27: Smart Lock-On bypass counter & continuous servo stats */
     uint32_t true_z_motion_bypasses;
     uint32_t last_peak_event; /* enum X2dAfcTraceEvent for blackbox annotation */
+    /* Rev 28: Motor-slew-aware Kalman Z tracker & CDAF coarse-scan firewall */
+    struct AfcKalmanZ kz;
+    uint32_t cdaf_range_firewall_blocks;
 };
 
 static inline float afc_phase_clampf(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-/* Rev 27: Zero-latency bus-direct PDAF ROI center override with bounded 1-frame velocity lead
- * and Adaptive Single-ROI Breathing. Bypasses 50-67ms (3-4 frame) Qt/IPC/ISP lag so hardware
- * PDAF samples the subject's current position without changing the UI box.
- * Returns 1 if bus XY override was applied, 0 if stock ROI center was preserved. */
-static inline int afc_phase_compute_direct_pdaf_roi(
-    float in_x, float in_y, float in_w, float in_h,
-    const struct X2dAfXyState *xy, uint64_t now_us,
-    int breathe, int face_active,
-    float *out_x, float *out_y, float *out_w, float *out_h,
-    int *lead_applied_out) {
-    float cx = afc_phase_clampf(in_x + in_w * 0.5f, 0.04f, 0.96f);
-    float cy = afc_phase_clampf(in_y + in_h * 0.5f, 0.05f, 0.95f);
-    int used_bus = 0;
-    int used_lead = 0;
-
-    if (!face_active && xy && xy->roi_valid && xy->ts_us != 0 &&
-        now_us >= xy->ts_us && (now_us - xy->ts_us) <= 80000ULL &&
-        (xy->track_state == 1u || xy->track_state == 2u) &&
-        xy->roi_norm_x >= 0 && xy->roi_norm_x <= 10000 &&
-        xy->roi_norm_y >= 0 && xy->roi_norm_y <= 10000) {
-        float bus_cx = (float)xy->roi_norm_x * 0.0001f;
-        float bus_cy = (float)xy->roi_norm_y * 0.0001f;
-        /* Bounded 1-frame (~16.7ms + bus age) velocity feedforward ONLY while LOCKED */
-        if (xy->track_state == 1u) {
-            float vx = (float)xy->track_vel_x_milli * 0.001f; /* px per 33.33ms on 160-wide */
-            float vy = (float)xy->track_vel_y_milli * 0.001f; /* px per 33.33ms on 120-high */
-            float avx = vx < 0.0f ? -vx : vx;
-            float avy = vy < 0.0f ? -vy : vy;
-            if (avx >= 1.2f || avy >= 1.2f) {
-                uint64_t age_us = now_us - xy->ts_us;
-                if (age_us > 25000ULL) age_us = 25000ULL;
-                float lead_33ms = 0.50f + (float)age_us * (1.0f / 33333.0f);
-                if (lead_33ms > 1.0f) lead_33ms = 1.0f;
-                bus_cx += afc_phase_clampf((vx * lead_33ms) / 160.0f, -0.045f, 0.045f);
-                bus_cy += afc_phase_clampf((vy * lead_33ms) / 120.0f, -0.045f, 0.045f);
-                used_lead = 1;
-            }
-        }
-        cx = afc_phase_clampf(bus_cx, 0.04f, 0.96f);
-        cy = afc_phase_clampf(bus_cy, 0.05f, 0.95f);
-        used_bus = 1;
-    }
-
-    float min_w = breathe ? 0.14f : 0.08f;
-    float min_h = breathe ? 0.16f : 0.10f;
-    float cw = in_w < min_w ? min_w : in_w;
-    float ch_h = in_h < min_h ? min_h : in_h;
-    if (cw > 0.92f) cw = 0.92f;
-    if (ch_h > 0.92f) ch_h = 0.92f;
-    if (out_w) *out_w = cw;
-    if (out_h) *out_h = ch_h;
-    if (out_x) *out_x = afc_phase_clampf(cx - cw * 0.5f, 0.01f, 0.99f - cw);
-    if (out_y) *out_y = afc_phase_clampf(cy - ch_h * 0.5f, 0.01f, 0.99f - ch_h);
-    if (lead_applied_out) *lead_applied_out = used_lead;
-    return used_bus;
+/* Rev 28: Hard CDAF coarse-scan firewall for alg_set_peak_range(ch, 1, left, right, range_conf). */
+static inline uint8_t afc_phase_filter_peak_range(struct AfcPhaseState *s,
+                                                  int32_t *left_io, int32_t *right_io,
+                                                  uint8_t orig_range_conf, uint64_t now_us) {
+    (void)left_io;
+    (void)right_io;
+    if (!s) return orig_range_conf;
+    int cdaf_rescue = (s->cdaf_verify_needed &&
+                       !(s->cdaf_verify_set_us != 0 && now_us >= s->cdaf_verify_set_us &&
+                         (now_us - s->cdaf_verify_set_us) > 380000ULL));
+    return afc_servo_filter_peak_range(cdaf_rescue, orig_range_conf, &s->cdaf_range_firewall_blocks);
 }
 
 /* Rev 27: Distinguish genuine monotonic Z-depth motion (z_pursuit or agreeing YOLO box_scale_rate)
@@ -287,10 +237,10 @@ static inline int afc_phase_true_depth_motion(const struct AfcPhaseState *s,
                                               int is_multi_depth, uint64_t now_us) {
     if (!s || sign == 0 || is_multi_depth != 0) return 0;
     if (fdelta > 15.0f) return 0; /* >15 F-delta single-frame cliff ALWAYS uses Lock-On protection */
-    int z_same = (s->z_trk_init && s->z_vel_streak >= 2u && s->z_stall_frames < 2u &&
-                  s->z_coast_frames <= 2u && s->z_vel_sign == sign &&
-                  s->z_trk_us != 0 && now_us >= s->z_trk_us &&
-                  (now_us - s->z_trk_us) <= 140000ULL && s->pdaf_osc_count == 0);
+    int z_same = (s->kz.initialized && s->kz.vel_streak >= 2u && s->kz.stall_frames < 2u &&
+                  s->kz.coast_frames <= 2u && s->kz.vel_sign == sign &&
+                  s->kz.last_us != 0 && now_us >= s->kz.last_us &&
+                  (now_us - s->kz.last_us) <= 140000ULL && s->pdaf_osc_count == 0);
     int scale_same = ((sign > 0 && s->last_xy_scale_rate_milli >= 150) ||
                       (sign < 0 && s->last_xy_scale_rate_milli <= -150));
     return (z_same || scale_same) ? 1 : 0;
@@ -513,12 +463,41 @@ static inline int afc_phase_cdaf_verify_active(const struct AfcPhaseState *s, ui
     return 1;
 }
 
+/* Rev 28: Bounded ISP-pipeline-lag (~28 ms) predictive defocus for steady Z-pursuit.
+ * Raw PDAF measures Z(t - 33ms) - L(t); once raw defocus crosses near zero (aligned_def >= -2)
+ * during non-stalling pursuit (vel_streak >= 3, stall == 0, coast == 0), compensating 28ms of
+ * readout lag starts the 36ms STM deadtime at zero-crossing without false triggers on stops. */
+static inline float afc_phase_pursuit_pred_fdelta(const struct AfcPhaseState *s,
+                                                  int32_t *pred_abs_steps_out) {
+    int32_t abs_d = (s && s->last_defocus < 0) ? -s->last_defocus : (s ? s->last_defocus : 0);
+    if (pred_abs_steps_out) *pred_abs_steps_out = abs_d;
+    if (!s || !s->kz.initialized || s->kz.vel_streak < 3u ||
+        s->kz.stall_frames > 0u || s->kz.coast_frames > 0u ||
+        s->kz.vel_sign == 0 || s->pdaf_osc_count > 0u || s->last_spf < 0.5) {
+        return s ? s->last_fdelta : 0.0f;
+    }
+    int32_t aligned_def = (s->kz.vel_sign > 0) ? s->last_defocus : -s->last_defocus;
+    if (aligned_def < -2) {
+        return s->last_fdelta;
+    }
+    double vel_use = (s->kz.eff_vel_sps != 0.0) ? s->kz.eff_vel_sps : s->kz.vel;
+    double adv = (s->kz.vel_sign > 0 ? vel_use : -vel_use) * 0.028;
+    double max_adv = s->last_spf * 1.60;
+    if (adv > max_adv) adv = max_adv;
+    if (adv < 0.0) adv = 0.0;
+    double pred_steps = (double)aligned_def + adv;
+    if (pred_steps <= (double)abs_d) return s->last_fdelta;
+    if (pred_abs_steps_out) *pred_abs_steps_out = (int32_t)(pred_steps + 0.5);
+    return (float)(pred_steps / s->last_spf);
+}
+
 static inline int afc_phase_z_pursuit(const struct AfcPhaseState *s, uint64_t now_us) {
-    return s && s->z_trk_init && s->z_vel_streak >= 2u &&
-           s->z_stall_frames < 2u && s->z_coast_frames <= 2u &&
-           s->z_vel_sign != 0 && s->last_sign == s->z_vel_sign &&
-           s->z_trk_us != 0 && now_us >= s->z_trk_us &&
-           (now_us - s->z_trk_us) <= 140000ULL &&
+    return s && s->kz.initialized && s->kz.vel_streak >= 2u &&
+           s->kz.stall_frames < 2u && s->kz.coast_frames <= 2u &&
+           s->kz.vel_sign != 0 &&
+           ((s->last_sign == s->kz.vel_sign) || (s->last_fdelta < 1.35f)) &&
+           s->kz.last_us != 0 && now_us >= s->kz.last_us &&
+           (now_us - s->kz.last_us) <= 140000ULL &&
            s->pdaf_osc_count == 0;
 }
 
@@ -582,6 +561,9 @@ static inline void afc_phase_reset_session_scene(struct AfcPhaseState *s) {
     s->retarget_count_in_run = 0;
     s->last_retarget_us = 0;
     s->last_pan_us = 0;
+    s->last_cmd_target_pos = 0;
+    s->last_cmd_ts_us = 0;
+    afc_kalman_z_reset(&s->kz);
 }
 
 static inline void afc_phase_on_pdaf(struct AfcPhaseState *s, int mode, uint64_t now_us,
@@ -690,8 +672,10 @@ static inline void afc_phase_on_pdaf(struct AfcPhaseState *s, int mode, uint64_t
         s->pdaf_bias_until_us = now_us + 2000000ULL;
     }
 
-    if (imu_moving || s->last_imu_level >= 1 || s->last_gmv_level >= 1 ||
-        s->last_xy_pan_active) {
+    /* Rev 28: Only stamp pan_recent on genuine camera panning (NOT mild handheld IMU micro-tremor
+     * where imu_moving==1 / imu_level==1 / gmv_level<=1 — fixes permanent bg_jump_risk deadlock!). */
+    if (s->last_xy_pan_active || s->last_imu_level >= 2 || s->last_gmv_level >= 2 ||
+        s->last_frame_motion >= 95u) {
         s->last_pan_us = now_us;
     }
     int pan_recent = afc_phase_pan_recent(s, now_us);
@@ -727,140 +711,33 @@ static inline void afc_phase_on_pdaf(struct AfcPhaseState *s, int mode, uint64_t
         }
     }
 
-    /* Rev 16: Sliding-window + alpha-beta continuous Z-axis tracker on Z_meas = cur_lens_pos + defocus.
-     * Robust to 1-frame PDAF quantization jitter, 100% immune to stationary bias (net_dz == 0),
-     * instant disarm on 2 consecutive stopped frames, and 2-frame Lock-On coasting on brief dips. */
+    /* Rev 28: Motor-slew-aware 1D Z-axis kinematic Kalman filter + 60Hz continuous candidate-plane
+     * confirmation (immune to haf_idle resets and 0.22-frame MCU-to-ISP motor-slew lag!). */
     int32_t abs_def_cur = defocus < 0 ? -defocus : defocus;
     if (abs_def_cur >= 2 && fdelta >= 0.05f) {
         double est_spf = (double)abs_def_cur / (double)fdelta;
         if (est_spf >= 0.5 && est_spf <= 2000.0) s->last_spf = est_spf;
     }
     double spf_eff = (s->last_spf >= 0.5 && s->last_spf <= 2000.0) ? s->last_spf : 8.0;
-    double z_meas = (double)cur_lens_pos + (double)defocus;
-    int z_bounds_ok = (inf_pos >= near_pos) ||
-                      (z_meas >= (double)inf_pos - 20.0 && z_meas <= (double)near_pos + 20.0);
-    if (clean_pdaf && z_bounds_ok) {
-        s->z_coast_frames = 0;
-        if (!s->z_trk_init || !continuous || now_us <= s->z_trk_us || (now_us - s->z_trk_us) > 180000ULL) {
-            s->z_est_pos = z_meas;
-            s->z_prev_meas = z_meas;
-            s->z_vel_sps = 0.0;
-            s->z_eff_vel_sps = 0.0;
-            s->z_hist_pos[0] = z_meas;
-            s->z_hist_us[0] = now_us;
-            s->z_hist_len = 1u;
-            s->z_hist_idx = 0u;
-            s->z_stall_frames = 0u;
-            s->z_adv_frames = 0u;
-            s->z_vel_sign = 0;
-            s->z_vel_streak = 0u;
-            s->z_trk_init = 1;
-            s->z_trk_us = now_us;
-        } else {
-            double dt_s = (double)(now_us - s->z_trk_us) * 1e-6;
-            if (dt_s >= 0.008 && dt_s <= 0.180) {
-                double raw_dz = z_meas - s->z_prev_meas;
-                double z_pred = s->z_est_pos + s->z_vel_sps * dt_s;
-                double resid = z_meas - z_pred;
-                double abs_resid = resid < 0.0 ? -resid : resid;
-                if (abs_resid > spf_eff * 18.0) {
-                    /* Sudden target switch to a totally different distance (>18 f-deltas in 1 frame): re-center cleanly */
-                    s->z_est_pos = z_meas;
-                    s->z_vel_sps = 0.0;
-                    s->z_eff_vel_sps = 0.0;
-                    s->z_hist_pos[0] = z_meas;
-                    s->z_hist_us[0] = now_us;
-                    s->z_hist_len = 1u;
-                    s->z_hist_idx = 0u;
-                    s->z_stall_frames = 0u;
-                    s->z_adv_frames = 0u;
-                    s->z_vel_sign = 0;
-                    s->z_vel_streak = 0u;
-                } else {
-                    s->z_est_pos = z_pred + 0.48 * resid;
-                    s->z_vel_sps = s->z_vel_sps + (0.24 / dt_s) * resid;
-                    double max_v = spf_eff * 120.0;
-                    if (s->z_vel_sps > max_v) s->z_vel_sps = max_v;
-                    if (s->z_vel_sps < -max_v) s->z_vel_sps = -max_v;
+    int sharp_now_for_kz = afc_phase_contrast_sharp(s, now_us);
+    afc_kalman_z_step(&s->kz, clean_pdaf, cur_lens_pos, defocus, raw_conf, is_multi_depth,
+                      fdelta, sharp_now_for_kz, inf_pos, near_pos, spf_eff,
+                      s->last_xy_scale_rate_milli, s->last_cmd_ts_us, now_us);
 
-                    s->z_hist_idx = (s->z_hist_idx + 1u) % 6u;
-                    s->z_hist_pos[s->z_hist_idx] = z_meas;
-                    s->z_hist_us[s->z_hist_idx] = now_us;
-                    if (s->z_hist_len < 6u) ++s->z_hist_len;
-
-                    /* Evaluate net displacement over sliding window of up to 4 frames (~67 ms) */
-                    unsigned span = s->z_hist_len >= 5u ? 4u : (s->z_hist_len > 1u ? s->z_hist_len - 1u : 0u);
-                    double win_vel_sps = 0.0;
-                    double net_dz = 0.0;
-                    double net_dt = 0.0;
-                    if (span >= 3u) {
-                        unsigned old_idx = (s->z_hist_idx + 6u - span) % 6u;
-                        net_dz = z_meas - s->z_hist_pos[old_idx];
-                        if (now_us > s->z_hist_us[old_idx]) {
-                            net_dt = (double)(now_us - s->z_hist_us[old_idx]) * 1e-6;
-                            if (net_dt >= 0.030) win_vel_sps = net_dz / net_dt;
-                        }
-                    }
-
-                    double abs_net_dz = net_dz < 0.0 ? -net_dz : net_dz;
-                    double abs_wv = win_vel_sps < 0.0 ? -win_vel_sps : win_vel_sps;
-                    double abs_kv = s->z_vel_sps < 0.0 ? -s->z_vel_sps : s->z_vel_sps;
-                    int ws = (win_vel_sps > 0.0) ? 1 : ((win_vel_sps < 0.0) ? -1 : 0);
-                    int ks = (s->z_vel_sps > 0.0) ? 1 : ((s->z_vel_sps < 0.0) ? -1 : 0);
-
-                    /* Track advancing vs stalled frames: require >= 2 advancing frames to rule out
-                     * a 1-frame step jump; tolerate 1 flat quantization frame; disarm on 2 stopped frames! */
-                    int advancing = (ks != 0) && ((ks > 0 && raw_dz >= 1.0) || (ks < 0 && raw_dz <= -1.0));
-                    int sharp_rev = (ws != 0) && ((ws > 0 && raw_dz <= -spf_eff * 0.8) ||
-                                                  (ws < 0 && raw_dz >= spf_eff * 0.8));
-                    if (advancing) {
-                        s->z_stall_frames = 0u;
-                        if (s->z_adv_frames < 100u) ++s->z_adv_frames;
-                    } else if (sharp_rev) {
-                        s->z_stall_frames = 2u;
-                        s->z_adv_frames = 0u;
-                    } else {
-                        if (s->z_stall_frames < 10u) ++s->z_stall_frames;
-                        if (s->z_stall_frames >= 2u) s->z_adv_frames = 0u;
-                    }
-
-                    int xy_scale_agrees = ((ws > 0 && s->last_xy_scale_rate_milli >= 120) ||
-                                           (ws < 0 && s->last_xy_scale_rate_milli <= -120));
-                    double req_net_fd = xy_scale_agrees ? 1.1 : 1.4;
-                    double req_wv_fd  = xy_scale_agrees ? 2.2 : 2.8;
-                    if (span >= 3u && net_dt >= 0.030 && ws != 0 && ws == ks &&
-                        s->z_adv_frames >= 2u &&
-                        abs_net_dz >= spf_eff * req_net_fd && (abs_wv / spf_eff) >= req_wv_fd &&
-                        (abs_kv / spf_eff) >= 2.0 && s->z_stall_frames < 2u) {
-                        s->z_eff_vel_sps = 0.55 * s->z_vel_sps + 0.45 * win_vel_sps;
-                        if (ws == s->z_vel_sign) {
-                            if (s->z_vel_streak < 1000u) ++s->z_vel_streak;
-                        } else {
-                            s->z_vel_sign = ws;
-                            s->z_vel_streak = 2u; /* Already validated across >= 3-frame window! */
-                        }
-                    } else if (s->z_stall_frames >= 2u || ws != ks || abs_net_dz < spf_eff * 1.0) {
-                        s->z_vel_sps *= 0.50;
-                        s->z_eff_vel_sps = 0.0;
-                        s->z_vel_sign = 0;
-                        s->z_vel_streak = 0u;
-                    }
-                }
-                s->z_prev_meas = z_meas;
-                s->z_trk_us = now_us;
-            }
-        }
-    } else {
-        /* Nikon Lock-On style brief coasting (up to 2 frames on periodic texture / conf dip) */
-        if (s->z_coast_frames < 10u) ++s->z_coast_frames;
-        s->z_vel_sps *= 0.82;
-        s->z_eff_vel_sps *= 0.82;
-        if (s->z_coast_frames > 2u) {
-            s->z_vel_streak = 0u;
-            s->z_vel_sign = 0;
-            s->z_eff_vel_sps = 0.0;
-        }
-    }
+    /* Mirror Kalman state onto legacy z_* fields for telemetry/test compatibility */
+    s->z_trk_init = s->kz.initialized;
+    s->z_trk_us = s->kz.last_us;
+    s->z_est_pos = s->kz.pos;
+    s->z_prev_meas = s->kz.prev_meas;
+    s->z_vel_sps = s->kz.vel;
+    s->z_eff_vel_sps = s->kz.eff_vel_sps;
+    s->z_hist_len = s->kz.hist_len;
+    s->z_hist_idx = s->kz.hist_idx;
+    s->z_stall_frames = s->kz.stall_frames;
+    s->z_adv_frames = s->kz.adv_frames;
+    s->z_coast_frames = s->kz.coast_frames;
+    s->z_vel_sign = s->kz.vel_sign;
+    s->z_vel_streak = s->kz.vel_streak;
 
     int biased_dir = afc_phase_bias_active(s, now_us) && sign != 0 &&
                      sign == s->pdaf_bias_sign && fdelta < (s->pdaf_bias_fdelta * 1.45f);
@@ -868,11 +745,19 @@ static inline void afc_phase_on_pdaf(struct AfcPhaseState *s, int mode, uint64_t
                          ((conf_level >= 3) ||
                           (conf_level >= 2 && periodic_flag == 0 && raw_conf >= t.pdaf_urgent_raw_conf));
 
-    if (conf_level < 2 || sign == 0 || fdelta < t.deadband_fdelta || biased_dir) {
+    int zp_same_in = (s->kz.initialized && s->kz.vel_streak >= 2u &&
+                      s->kz.stall_frames < 2u && s->kz.coast_frames <= 2u &&
+                      s->kz.vel_sign != 0 && sign == s->kz.vel_sign &&
+                      s->pdaf_osc_count == 0);
+    float streak_db = zp_same_in ? (t.deadband_fdelta * 0.78f) : t.deadband_fdelta;
+    if (conf_level < 2 || sign == 0 || fdelta < streak_db || biased_dir) {
         s->same_sign_streak = 0;
         s->urgent_streak = 0;
     } else if (continuous && sign == s->last_sign) {
         if (s->same_sign_streak < 1000u) ++s->same_sign_streak;
+        if (s->same_sign_streak >= 3u && s->pdaf_osc_count > 0u) {
+            s->pdaf_osc_count = 0u;
+        }
         if (urgent_conf_ok && fdelta >= t.urgent_fdelta) {
             if (s->urgent_streak < 1000u) ++s->urgent_streak;
         } else {
@@ -917,9 +802,9 @@ static inline void afc_phase_on_pdaf(struct AfcPhaseState *s, int mode, uint64_t
                     int roi_eval = roi_ok && s->last_roi_hires && s->pre_run_roi_hflf >= 30u;
                     int roi_still_sharp = (roi_eval && s->last_roi_hflf * 100u >= s->pre_run_roi_hflf * 90u);
                     int blur_active = (s->motion_blur_score >= 30u);
-                    int scene_moving = (pan_recent || s->run_had_track_move || track_moving || imu_moving ||
-                                        s->last_imu_level >= 1 || s->last_gmv_level >= 1 ||
-                                        s->last_frame_motion >= 35u);
+                    int scene_moving = (pan_recent || s->run_had_track_move || track_moving ||
+                                        s->last_imu_level >= 2 || s->last_gmv_level >= 2 ||
+                                        s->last_frame_motion >= 55u);
                     int tracked_pan_ok = (s->run_had_track_move &&
                                           fdelta < (t.deadband_fdelta * 1.50f) &&
                                           conf_level >= 2 &&
@@ -962,7 +847,7 @@ static inline void afc_phase_on_pdaf(struct AfcPhaseState *s, int mode, uint64_t
                     int cum_drift_soft = (!pursuit_ok && !scene_moving && !roi_still_sharp && !blur_active &&
                                           s->locked_lens_pos_valid && cum_drift >= 6 &&
                                           (anchor_roi_soft || anchor_fv_soft));
-                    int frozen_pdaf_walk = (s->frozen_pdaf_moves >= 2u && moved_steps >= 3);
+                    int frozen_pdaf_walk = (s->frozen_pdaf_moves >= 3u && moved_steps >= 3);
                     /* Rev 26: Under active motion blur or panning (e.g. 1/100s low-light shake),
                      * do NOT falsely arm cdaf_verify_needed on a contrast drop unless clean PDAF
                      * itself confirms large residual defocus (>= 3.0 f-deltas). */
@@ -985,9 +870,16 @@ static inline void afc_phase_on_pdaf(struct AfcPhaseState *s, int mode, uint64_t
                                       (roi_eval && s->last_roi_hflf * 100u >= s->pre_run_roi_hflf * 104u);
                     int fv_held_in_focus = (s->pre_run_fv >= 15ULL && cur_fv * 100ULL >= s->pre_run_fv * 95ULL &&
                                             fdelta < (t.deadband_fdelta * 1.40f));
-                    if (fv_dropped || roi_dropped || fv_cum_dropped || cum_drift_soft || frozen_pdaf_walk) {
-                        /* PDAF direct jump made THIS SAME SCENE noticeably softer (or drifted from anchor)!
-                         * Request 1-shot CDAF rescue (with 380ms TTL) and disarm runaway pursuit. */
+                    int genuine_soft_drop = (fv_dropped || roi_dropped || fv_cum_dropped || cum_drift_soft);
+                    /* Rev 28: Restrict CDAF rescue strictly to genuine PDAF failure:
+                     *   (a) frozen hardware ROI (>=3 moves with identical defocus/conf), OR
+                     *   (b) prolonged PDAF blindness (>=8 frames) with severe contrast collapse, OR
+                     *   (c) stationary optical softening where PDAF itself is NOT clean! */
+                    int blind_collapse = (s->low_conf_streak >= 8u && afc_phase_contrast_collapsed_severe(s, now_us));
+                    int arm_cdaf_now = frozen_pdaf_walk || blind_collapse ||
+                                       (genuine_soft_drop && !clean_pdaf && !scene_moving && !blur_active);
+                    if (arm_cdaf_now) {
+                        /* Genuine PDAF failure -> arm 1-shot CDAF rescue (with 380ms TTL) */
                         s->pdaf_trust -= 20;
                         if (s->pdaf_trust < 25) s->pdaf_trust = 25;
                         s->cdaf_verify_needed = 1;
@@ -995,6 +887,7 @@ static inline void afc_phase_on_pdaf(struct AfcPhaseState *s, int mode, uint64_t
                         s->soft_direct_streak = 0;
                         s->pdaf_consec_direct = 0;
                         if (cum_drift_soft || frozen_pdaf_walk) {
+                            afc_kalman_z_soft_reset_track(&s->kz, (double)cur_lens_pos, now_us);
                             s->z_vel_streak = 0u;
                             s->z_vel_sign = 0;
                             s->z_eff_vel_sps = 0.0;
@@ -1005,6 +898,10 @@ static inline void afc_phase_on_pdaf(struct AfcPhaseState *s, int mode, uint64_t
                                 s->pdaf_bias_until_us = now_us + 2000000ULL;
                             }
                         }
+                        ++s->pdaf_fv_rejects;
+                    } else if (genuine_soft_drop && clean_pdaf) {
+                        /* PDAF sees residual defocus clearly: let PDAF correct directly instead of CDAF sweep! */
+                        s->soft_direct_streak = 0;
                         ++s->pdaf_fv_rejects;
                     } else if (fv_improved) {
                         /* Passive sharpness confirms PDAF 1-step jump nailed sharpness! */
@@ -1079,7 +976,7 @@ static inline void afc_phase_on_pdaf(struct AfcPhaseState *s, int mode, uint64_t
                             }
                         }
                     }
-                } else {
+                } else if (s->cdaf_verify_needed) {
                     /* CDAF fallback completed a verified sharp optical peak! */
                     if (cur_fv > 0ULL) s->locked_fv = cur_fv;
                     if (roi_ok && s->last_roi_hflf >= 30u) {
@@ -1124,7 +1021,11 @@ static inline void afc_phase_on_pdaf(struct AfcPhaseState *s, int mode, uint64_t
         s->pre_run_roi_luma = roi_ok ? s->last_roi_luma : 0u;
         s->pre_run_lens_pos = cur_lens_pos;
         s->run_had_track_move = track_moving ? 1 : 0;
-        s->last_run_promoted_pdaf = 0;
+        /* Rev 28: Do NOT wipe last_run_promoted_pdaf if filter_peak_conf just promoted this run! */
+        if (s->last_cmd_ts_us == 0 || now_us < s->last_cmd_ts_us ||
+            (now_us - s->last_cmd_ts_us) > 25000ULL) {
+            s->last_run_promoted_pdaf = 0;
+        }
     } else if (track_moving) {
         s->run_had_track_move = 1;
     }
@@ -1153,11 +1054,12 @@ static inline void afc_phase_on_pdaf(struct AfcPhaseState *s, int mode, uint64_t
     } else if (!clean_pdaf && s->z_coast_frames > 0u && s->z_coast_frames <= 2u &&
                (s->af_state == X2D_AF_STATE_PURSUIT || s->af_state == X2D_AF_STATE_COAST)) {
         s->af_state = X2D_AF_STATE_COAST;
-    } else if (!s->had_active_run || recent_switch || (!haf_idle && fdelta >= t.urgent_fdelta)) {
-        s->af_state = X2D_AF_STATE_ACQUIRE;
     } else if (z_pursuit_active || track_moving || s->last_xy_pan_active ||
                (s->last_xy_scale_rate_milli >= 120 || s->last_xy_scale_rate_milli <= -120)) {
+        /* Rev 28: Keep PURSUIT sticky during fast Z motion (>=2.75 fd) instead of demoting to ACQUIRE! */
         s->af_state = X2D_AF_STATE_PURSUIT;
+    } else if (!s->had_active_run || recent_switch || (!haf_idle && fdelta >= t.urgent_fdelta)) {
+        s->af_state = X2D_AF_STATE_ACQUIRE;
     } else if (haf_idle && clean_pdaf && fdelta < t.deadband_fdelta) {
         s->af_state = X2D_AF_STATE_LOCKED;
     } else if (!haf_idle) {
@@ -1241,6 +1143,12 @@ static inline void afc_phase_build_z_state(const struct AfcPhaseState *s,
     out->settle_fast = (uint8_t)((s && (s->af_state == X2D_AF_STATE_ACQUIRE ||
                                         s->af_state == X2D_AF_STATE_PURSUIT ||
                                         s->af_state == X2D_AF_STATE_COAST)) ? 1u : 0u);
+    int32_t v_fd_c = 0;
+    if (s && s->last_spf >= 0.5) {
+        double vfd = (s->kz.eff_vel_sps != 0.0 ? s->kz.eff_vel_sps : s->kz.vel) / s->last_spf;
+        v_fd_c = (int32_t)(vfd * 100.0);
+    }
+    out->z_vel_fd_centi = v_fd_c;
 }
 
 static inline int afc_phase_filter_score(struct AfcPhaseState *s, int mode, int alg,
@@ -1287,8 +1195,11 @@ static inline int afc_phase_filter_score(struct AfcPhaseState *s, int mode, int 
             /* Rev 16 Lock-On coasting: during active Z-pursuit, tolerate 1-2 frames of brief
              * periodic texture / low-conf dip without launching a 250ms CDAF sweep (unless
              * optical sharpness catastrophically collapsed <50% on both axes). */
-            if (s->z_trk_init && s->z_vel_streak >= 2u && s->z_coast_frames >= 1u &&
-                s->z_coast_frames <= 2u && !afc_phase_contrast_collapsed_severe(s, now_us)) {
+            if (((s->kz.initialized && s->kz.vel_streak >= 2u && s->kz.coast_frames >= 1u &&
+                  s->kz.coast_frames <= 2u) ||
+                 (s->z_trk_init && s->z_vel_streak >= 2u && s->z_coast_frames >= 1u &&
+                  s->z_coast_frames <= 2u)) &&
+                !afc_phase_contrast_collapsed_severe(s, now_us)) {
                 return 0;
             }
             /* Rev 26: During active camera pan or motion blur (e.g. 1/100s low-light shake/pan),
@@ -1327,19 +1238,28 @@ static inline int afc_phase_filter_score(struct AfcPhaseState *s, int mode, int 
 
         int hot = afc_phase_hot_tracking(s, now_us);
         int z_pursuit = afc_phase_z_pursuit(s, now_us);
+        int32_t pred_abs_def = s->last_defocus < 0 ? -s->last_defocus : s->last_defocus;
+        float pred_fdelta = afc_phase_pursuit_pred_fdelta(s, &pred_abs_def);
+        int z_pursuit_pred = (z_pursuit && pred_fdelta > s->last_fdelta &&
+                              s->last_raw_conf >= (t.pdaf_min_raw_conf + 6));
+        int z_pursuit_same = (z_pursuit && (s->last_sign == s->kz.vel_sign || z_pursuit_pred));
         int reversing = (s->last_direct_sign != 0 && s->last_sign == -s->last_direct_sign &&
                          s->last_direct_promo_us != 0 && now_us >= s->last_direct_promo_us &&
                          (now_us - s->last_direct_promo_us) <= 750000ULL);
-        uint32_t fast_hold = t.pdaf_followup_ms < 22u ? 22u : t.pdaf_followup_ms;
+        uint32_t fast_hold = (z_pursuit_same && !reversing) ? 18u : (t.pdaf_followup_ms < 22u ? 22u : t.pdaf_followup_ms);
         /* Require >= 90 ms settle before reversing direction so post-lock noise cannot ping-pong */
         if (reversing && fast_hold < 90u) fast_hold = 90u;
         int crisp_snr = (s->last_raw_conf >= t.pdaf_urgent_raw_conf);
 
-        /* Rev 21 Unified Final-Lock Anti-Micro-Twitch Gate:
-         * Once locked, tiny opposite-direction PDAF jitter (< 2.40 F-delta or < 10 steps)
-         * within 750ms is suppressed completely (0 motor steps) unless full-sensor ISP contrast dropped! */
-        if (reversing && !contrast_strong) {
-            const float rev_floor = 2.40f;
+        /* Rev 21+28 Unified Final-Lock & Post-Slew Anti-Reversal Gate:
+         * Never reverse direction within 90ms of a command, or on a single-frame post-slew skew
+         * residual (< 2.40 F-delta or < 10 steps) during active pursuit! */
+        if (reversing && (now_us >= s->last_cmd_ts_us && (now_us - s->last_cmd_ts_us) < 90000ULL)) {
+            ++s->suppressed_contrast_hold;
+            return 0;
+        }
+        if (reversing && (!contrast_strong || elapsed_since_done_ms < 90u)) {
+            const float rev_floor = (elapsed_since_done_ms >= 110u && s->same_sign_streak >= 3u) ? 1.65f : 2.40f;
             int32_t abs_rev_def = s->last_defocus < 0 ? -s->last_defocus : s->last_defocus;
             if (s->last_fdelta < rev_floor || abs_rev_def < 10) {
                 ++s->suppressed_contrast_hold;
@@ -1363,13 +1283,19 @@ static inline int afc_phase_filter_score(struct AfcPhaseState *s, int mode, int 
          * lateral 2D position doesn't move (walking straight forward/backward!). Stationary subjects
          * (even with static bias) have dZ/dt == 0 -> z_pursuit == 0 -> 100% silent lock preserved! */
         int32_t abs_last_def = s->last_defocus < 0 ? -s->last_defocus : s->last_defocus;
-        int sharp_hold_active = (contrast_sharp && !hot && !z_pursuit);
-        float eff_deadband = t.deadband_fdelta;
+        int post_jump_settling = (reversing && s->last_direct_promo_us != 0 &&
+                                  now_us >= s->last_direct_promo_us &&
+                                  (now_us - s->last_direct_promo_us) <= 550000ULL &&
+                                  s->last_fdelta >= 1.65f);
+        int sharp_hold_active = (contrast_sharp && !hot && !z_pursuit && !post_jump_settling);
+        float eff_deadband = z_pursuit_same ? (t.deadband_fdelta * 0.78f) : t.deadband_fdelta;
         if (sharp_hold_active) {
             eff_deadband = track_moving ? (t.sharp_hold_fdelta * 0.85f) : t.sharp_hold_fdelta;
         }
         int32_t min_motor_steps = sharp_hold_active ? 8 : 5;
-        if (s->last_fdelta < eff_deadband || abs_last_def < min_motor_steps) {
+        float check_fd = z_pursuit_pred ? pred_fdelta : s->last_fdelta;
+        int32_t check_steps = z_pursuit_pred ? pred_abs_def : abs_last_def;
+        if (check_fd < eff_deadband || check_steps < min_motor_steps) {
             if (sharp_hold_active && s->last_fdelta >= t.deadband_fdelta) {
                 ++s->suppressed_contrast_hold;
             } else if (original_score > 0) {
@@ -1381,6 +1307,8 @@ static inline int afc_phase_filter_score(struct AfcPhaseState *s, int mode, int 
         unsigned confirm = sharp_hold_active ? t.sharp_confirm_frames : t.confirm_frames;
         if (reversing && !contrast_strong) {
             if (confirm < 3u) confirm = 3u;
+        } else if (z_pursuit_same && s->last_raw_conf >= (t.pdaf_min_raw_conf + 6)) {
+            confirm = 1u;
         } else if (hot || z_pursuit) {
             confirm = crisp_snr ? 1u : 2u;
         } else if (track_moving && !sharp_hold_active) {
@@ -1389,19 +1317,24 @@ static inline int afc_phase_filter_score(struct AfcPhaseState *s, int mode, int 
 
         /* Fast-lane (+12): urgent crisp defocus, hot-state continuous tracking, sustained Z-pursuit
          * (walking forward/backward!), or tracked lateral motion with real defocus.
-         * Rev 26+27: During panning on a locked foreground subject, hold sudden background cliffs
-         * (1-frame jump without matching z_pursuit/box_scale_rate) for 4 frames, while letting
-         * verified continuous monotonic depth motion (true_z_motion) push with zero delay! */
+         * Rev 28: Use continuous 60 Hz kz.cand_streak (never resets on haf_idle!) so background
+         * cliffs are gated in score() without fake HAF triggers OR permanent handheld deadlocks. */
         int pan_recent_p = afc_phase_pan_recent(s, now_us);
         int true_z_motion = afc_phase_true_depth_motion(s, s->last_sign, s->last_fdelta,
                                                         s->last_multi_depth, now_us);
         int bg_jump_hold = (!true_z_motion && pan_recent_p && s->locked_lens_pos_valid &&
                             (s->last_fdelta >= 8.0f || s->last_multi_depth != 0));
         const unsigned urgent_req = bg_jump_hold ? 4u : 2u;
+        if (bg_jump_hold && s->kz.cand_streak < urgent_req) {
+            if (original_score > 0) ++s->suppressed_deadband;
+            return 0;
+        }
         if (bg_jump_hold && confirm < 4u) confirm = 4u;
-        int z_fast = ((z_pursuit || true_z_motion) && s->same_sign_streak >= confirm);
+        int z_fast = (((z_pursuit || true_z_motion) && s->same_sign_streak >= confirm) ||
+                      (z_pursuit_pred && confirm == 1u));
         if (clean_snr && elapsed_since_done_ms >= fast_hold &&
             ((s->urgent_streak >= urgent_req) ||
+             (bg_jump_hold && s->kz.cand_streak >= urgent_req) ||
              (hot && s->same_sign_streak >= confirm) ||
              z_fast ||
              (track_moving && !sharp_hold_active && !bg_jump_hold &&
@@ -1453,10 +1386,15 @@ static inline int afc_phase_filter_ready(struct AfcPhaseState *s, int mode, int 
     /* Rev 18/21: Honor post_lock_ms on stationary final lock.
      * Only shorten hold_ms when actively pursuing real motion (hot_tracking or z_pursuit) in same direction. */
     int rev_now = (s->last_direct_sign != 0 && s->last_sign == -s->last_direct_sign);
-    if ((afc_phase_hot_tracking(s, now_us) || afc_phase_z_pursuit(s, now_us)) &&
-        !rev_now && fresh && s->last_conf_level >= 2 &&
-        s->last_fdelta >= t.deadband_fdelta && t.pdaf_followup_ms < hold_ms) {
-        hold_ms = t.pdaf_followup_ms;
+    int zp_now = afc_phase_z_pursuit(s, now_us);
+    float r_pred_fd = afc_phase_pursuit_pred_fdelta(s, 0);
+    int zp_same = (zp_now && (s->last_sign == s->kz.vel_sign || r_pred_fd > s->last_fdelta));
+    float ready_db = zp_same ? (t.deadband_fdelta * 0.78f) : t.deadband_fdelta;
+    if ((afc_phase_hot_tracking(s, now_us) || zp_now) &&
+        (!rev_now || r_pred_fd > s->last_fdelta) && fresh && s->last_conf_level >= 2 &&
+        r_pred_fd >= ready_db) {
+        uint32_t pursuit_hold = zp_now ? 18u : t.pdaf_followup_ms;
+        if (pursuit_hold < hold_ms) hold_ms = pursuit_hold;
     }
     if (track_moving) {
         const uint32_t trk_hold = 55u;
@@ -1499,17 +1437,17 @@ static inline uint8_t afc_phase_filter_peak_conf(struct AfcPhaseState *s, int mo
     if (target_thr < 100u) target_thr = 100u;
     if (target_thr > 125u) target_thr = 125u;
 
-    if (orig_conf >= target_thr) {
-        s->last_run_promoted_pdaf = 1;
-        return orig_conf;
-    }
+    uint8_t out_conf = (orig_conf >= target_thr) ? orig_conf : target_thr;
+    int high_orig_conf = (orig_conf >= target_thr);
 
     int32_t abs_def = defocus < 0 ? -defocus : defocus;
     int sign = defocus > 0 ? 1 : (defocus < 0 ? -1 : 0);
 
-    /* Rev 12: Peak-vs-Defocus Consistency Guard!
-     * Stops wild single-frame unblended PDAF spikes seen in cam.log (e.g. cur=739, blend=+172
-     * vs peak=1146 [+407 overshoot!], OR cur=860, blend=-8 vs peak=1148 [opposite sign!]). */
+    /* Rev 28: Run EVERY PDAF peak (including orig_conf >= target_thr!) through the
+     * Peak-vs-Defocus Consistency Guard! Stock libaaa.so pdaf_type3_run (0x8dba0) subtracts
+     * frame_start_pos from foreground sum before dividing by count, emitting corrupted peak_pos
+     * spikes (e.g. cur=264, defocus=+12 -> peak=295 at conf=161!). Never return early before
+     * clamping peak_pos and stamping last_cmd_target_pos / last_cmd_ts_us! */
     if (inf_pos < near_pos && cur_lens_pos >= inf_pos && cur_lens_pos <= near_pos) {
         int32_t peak_delta = peak_pos - cur_lens_pos;
         int32_t abs_pdelta = peak_delta < 0 ? -peak_delta : peak_delta;
@@ -1517,24 +1455,27 @@ static inline uint8_t afc_phase_filter_peak_conf(struct AfcPhaseState *s, int mo
         if (blend_peak < inf_pos) blend_peak = inf_pos;
         if (blend_peak > near_pos) blend_peak = near_pos;
         int opp_sign = (sign > 0 && peak_delta < -12) || (sign < 0 && peak_delta > 12);
-        if (opp_sign && abs_pdelta > abs_def + 25) {
+        int32_t spf_slack = (steps_per_fdelta > 0.5 && steps_per_fdelta < 10000.0)
+            ? (int32_t)(steps_per_fdelta * 1.25) + 4 : 12;
+        if (spf_slack < 10) spf_slack = 10;
+        if (opp_sign && abs_pdelta > abs_def + spf_slack) {
             /* Stale/corrupted peak points opposite to current blended defocus! */
             if (abs_def < 15) {
-                /* Rev 25: Already near-focus (abs_def < 15) — hold cur_lens_pos silently
-                 * instead of returning orig_conf which launches a +/-157-step CDAF sweep! */
                 s->peak_streak = 0;
                 *peak_pos_io = cur_lens_pos;
+                s->last_cmd_target_pos = cur_lens_pos;
+                s->last_cmd_ts_us = now_us;
                 s->last_run_promoted_pdaf = 1;
                 s->last_peak_event = 3u;
                 ++s->pdaf_spike_clamped;
                 ++s->pdaf_silent_holds;
-                return target_thr;
+                return out_conf;
             }
             peak_pos = blend_peak;
             *peak_pos_io = peak_pos;
             ++s->pdaf_spike_clamped;
-        } else if (abs_def > 0 && abs_pdelta > (abs_def * 3) / 2 + 24) {
-            /* Unblended spike overshoots blended defocus by >50%+24 steps -> clamp to blend_peak! */
+        } else if (abs_def > 0 && abs_pdelta > abs_def + spf_slack) {
+            /* Unblended DJI multi-depth spike overshoots aligned defocus -> clamp to blend_peak! */
             peak_pos = blend_peak;
             *peak_pos_io = peak_pos;
             ++s->pdaf_spike_clamped;
@@ -1545,6 +1486,46 @@ static inline uint8_t afc_phase_filter_peak_conf(struct AfcPhaseState *s, int mo
     int32_t abs_eff = eff_delta < 0 ? -eff_delta : eff_delta;
     float fdelta = (steps_per_fdelta > 0.01 && steps_per_fdelta < 100000.0)
         ? (float)((double)(abs_def > 0 ? abs_def : abs_eff) / steps_per_fdelta) : 0.0f;
+
+    /* Rev 28: Even when orig_conf >= target_thr, guarantee bounds clamp + command timestamp stamp
+     * (so TRACE A's slewing phase-margin guard always knows the active target!). */
+    if (high_orig_conf && !afc_phase_cdaf_verify_active(s, now_us) &&
+        pdaf_conf_level >= 2 && periodic_flag == 0) {
+        if (inf_pos < near_pos) {
+            if (peak_pos < inf_pos) peak_pos = inf_pos;
+            if (peak_pos > near_pos) peak_pos = near_pos;
+            *peak_pos_io = peak_pos;
+        }
+        /* Apply skew-safe symmetric pursuit lead (centers sawtooth around 0.0 fd!) */
+        if (s->kz.initialized && s->kz.vel_streak >= 2u && s->kz.stall_frames < 2u &&
+            (s->kz.vel_sign == sign || (s->kz.vel_streak >= 3u && abs_def <= 3)) &&
+            afc_kz_absd(s->kz.lens_vel_spf) < 12.0 &&
+            s->pdaf_osc_count == 0 && steps_per_fdelta > 0.5 && steps_per_fdelta < 10000.0) {
+            double vel_use = (s->kz.eff_vel_sps != 0.0) ? s->kz.eff_vel_sps : s->kz.vel;
+            int32_t lead = (int32_t)(vel_use * 0.062);
+            int32_t max_fd = (int32_t)(steps_per_fdelta * 3.45);
+            if (lead > max_fd) lead = max_fd;
+            if (lead < -max_fd) lead = -max_fd;
+            if ((s->kz.vel_sign > 0 && lead > 0) || (s->kz.vel_sign < 0 && lead < 0)) {
+                int32_t pred = peak_pos + lead;
+                if (inf_pos < near_pos) {
+                    if (pred < inf_pos) pred = inf_pos;
+                    if (pred > near_pos) pred = near_pos;
+                }
+                *peak_pos_io = pred;
+            }
+        }
+        s->last_cmd_target_pos = *peak_pos_io;
+        s->last_cmd_ts_us = now_us;
+        if (sign != 0) s->last_direct_sign = sign;
+        if (fdelta >= 2.2f || s->last_direct_promo_us == 0) {
+            s->last_direct_promo_us = now_us;
+        }
+        s->last_run_promoted_pdaf = 1;
+        s->last_peak_event = 1u;
+        ++s->pdaf_direct_promotions;
+        return out_conf;
+    }
 
     /* Rev 16: High-Confidence Out-of-Range Direction-Guaranteed Fast Jump (Nikon/Sony style)!
      * Live logcat showed conf=40..47 linear PDAF extrapolations overshooting inf_pos (e.g.
@@ -1627,14 +1608,13 @@ static inline uint8_t afc_phase_filter_peak_conf(struct AfcPhaseState *s, int mo
 
     int biased_dir = afc_phase_bias_active(s, now_us) && sign != 0 && sign == s->pdaf_bias_sign;
     int cdaf_rescue = afc_phase_cdaf_verify_active(s, now_us);
-    int periodic_audit = (s->pdaf_consec_direct >= 10u && afc_phase_contrast_drop_mild(s, now_us));
     int contrast_sharp_now = afc_phase_contrast_sharp(s, now_us);
 
     /* Rev 13 + Rev 18 Final-Lock Silent Hold inside active run:
      * If passive contrast is sharp (or this is a tiny post-lock reversal < 2.0 F-delta),
      * promote cur_lens_pos (0 motor steps!) with target_thr so haf_machine finishes silently
      * in 1 frame with ZERO micro-twitch and ZERO CDAF scan! */
-    int rev_micro = (sign != 0 && s->last_direct_sign != 0 && sign == -s->last_direct_sign &&
+    int rev_micro = (!afc_phase_z_pursuit(s, now_us) && sign != 0 && s->last_direct_sign != 0 && sign == -s->last_direct_sign &&
                      s->last_direct_promo_us != 0 && now_us >= s->last_direct_promo_us &&
                      (now_us - s->last_direct_promo_us) <= 750000ULL &&
                      fdelta < 2.0f && !afc_phase_contrast_drop_strong(s, now_us));
@@ -1650,22 +1630,19 @@ static inline uint8_t afc_phase_filter_peak_conf(struct AfcPhaseState *s, int mo
     }
 
     if (pdaf_conf_level < 2 || periodic_flag != 0 || raw_conf < min_conf ||
-        cdaf_rescue || s->pdaf_trust < min_trust || biased_dir || periodic_audit) {
+        cdaf_rescue || s->pdaf_trust < min_trust || biased_dir) {
         s->peak_streak = 0;
-        /* Rev 25: Sparse-PDAF Handoff Silent-Hold Guard!
-         * During panning or subject motion across sparse IMX461 PDAF pixels, brief 1-3 frame
-         * low-conf/blind dips used to return orig_conf -> stock libaaa.so slammed +/-157 steps
-         * into a CDAF sweep (defocus then refocus!). Hold cur_lens_pos (0 steps) unless
-         * cdaf_rescue is armed or PDAF has been persistently blind (>=4 frames) on a soft image. */
-        int brief_handoff_dip = (!cdaf_rescue && !periodic_audit && s->pdaf_trust >= min_trust &&
-                                 (s->low_conf_streak < 6u || contrast_sharp_now ||
+        /* Rev 25+28: Sparse-PDAF Handoff Silent-Hold Guard (periodic_audit removed —
+         * never force a 250ms CDAF sweep while PDAF is alive!). */
+        int brief_handoff_dip = (!cdaf_rescue && s->pdaf_trust >= min_trust &&
+                                 (s->low_conf_streak < 8u || contrast_sharp_now ||
                                   pan_recent || s->motion_blur_score >= 25u));
         if (cur_in_bounds_top && brief_handoff_dip) {
             *peak_pos_io = cur_lens_pos;
             s->last_run_promoted_pdaf = 1;
             s->last_peak_event = 3u;
             ++s->pdaf_silent_holds;
-            return target_thr;
+            return out_conf;
         }
         s->last_peak_event = 5u;
         ++s->pdaf_fallback_low_conf;
@@ -1716,10 +1693,12 @@ static inline uint8_t afc_phase_filter_peak_conf(struct AfcPhaseState *s, int mo
     }
     /* Rev 22+27: Crisp SNR (>= pdaf_urgent_raw_conf), near-focus clean PDAF (fdelta <= 6.0),
      * hot-state pursuit, sustained Z-pursuit, OR verified true_z_motion gets instant 1-frame drive! */
-    int z_pursuit_now = (s->z_trk_init && s->z_vel_streak >= 2u && s->z_stall_frames < 2u &&
-                         s->z_vel_sign != 0 && s->z_vel_sign == sign &&
-                         s->z_trk_us != 0 && now_us >= s->z_trk_us &&
-                         (now_us - s->z_trk_us) <= 140000ULL && s->pdaf_osc_count == 0);
+    int z_pursuit_now = (s->kz.initialized && s->kz.vel_streak >= 2u &&
+                         s->kz.stall_frames < 2u && s->kz.coast_frames <= 2u &&
+                         s->kz.vel_sign != 0 &&
+                         (s->kz.vel_sign == sign || (s->kz.vel_streak >= 3u && abs_def <= 3)) &&
+                         s->kz.last_us != 0 && now_us >= s->kz.last_us &&
+                         (now_us - s->kz.last_us) <= 140000ULL && s->pdaf_osc_count == 0);
     if (!bg_jump_risk &&
         (raw_conf >= t.pdaf_urgent_raw_conf ||
          (fdelta <= 6.0f && raw_conf >= min_conf) ||
@@ -1727,9 +1706,11 @@ static inline uint8_t afc_phase_filter_peak_conf(struct AfcPhaseState *s, int mo
          ((z_pursuit_now || true_z_motion) && raw_conf >= (min_conf + 4)))) {
         req_frames = 1u;
     }
+    /* Rev 28: Use continuous 60 Hz kz.cand_streak (immune to haf_idle resets!) so
+     * bg_jump_risk NEVER deadlocks on handheld or real pan transitions! */
     int ready_ok = bg_jump_risk
-        ? (s->peak_streak >= req_frames)
-        : ((s->peak_streak >= req_frames) || (s->pdaf_ready_streak >= req_frames));
+        ? (s->kz.cand_streak >= req_frames || s->peak_streak >= req_frames)
+        : ((s->kz.cand_streak >= req_frames) || (s->peak_streak >= req_frames) || (s->pdaf_ready_streak >= req_frames));
     if (!ready_ok) {
         /* Rev 25+26: Hold cur_lens_pos silently while confirming new depth instead of CDAF sweep. */
         if (cur_in_bounds_top) {
@@ -1738,16 +1719,16 @@ static inline uint8_t afc_phase_filter_peak_conf(struct AfcPhaseState *s, int mo
             s->last_peak_event = bg_jump_risk ? 4u : 3u;
             if (bg_jump_risk) ++s->pdaf_bg_jump_suppressed;
             ++s->pdaf_silent_holds;
-            return target_thr;
+            return out_conf;
         }
         s->last_peak_event = 5u;
         return orig_conf;
     }
 
-    /* Rev 12: Full-Range 900 ms Anti-Oscillation & Critically-Damped Reversal Guard!
-     * Removes Rev 11's fdelta<3.5f blindfold (now guards up to 25 f-deltas!).
-     *  - On 1st reversal within 450ms at moderate SNR (<45): damp move by 50% (lands on midpoint!).
-     *  - On 2nd reversal within 900ms: lock bias (if sharp) or arm 1-shot CDAF rescue (if soft). */
+    /* Rev 12+28: Full-Range 900 ms Anti-Oscillation & Critically-Damped Reversal Guard.
+     * When PDAF is alive (rlt>=2, periodic==0, raw_conf>=min_conf), NEVER arm CDAF rescue
+     * or return orig_conf<100 (which hijacked TRACE B into a +148-step SetFocusScan!).
+     * Instead critically damp straight to the Kalman/midpoint estimate! */
     int is_new_jump = !continuous;
     int damped_this_jump = 0;
     if (is_new_jump && sign != 0 && s->last_direct_sign != 0 && sign == -s->last_direct_sign &&
@@ -1759,26 +1740,31 @@ static inline uint8_t afc_phase_filter_peak_conf(struct AfcPhaseState *s, int mo
             s->pdaf_osc_count = 0;
             s->last_direct_sign = 0;
             s->vel_prev_sign = 0;
-            if (contrast_sharp_now &&
-                inf_pos < near_pos && cur_lens_pos >= inf_pos && cur_lens_pos <= near_pos) {
-                /* Rev 13: Already optically sharp -> lock bias AND hold cur_lens_pos (0 steps!)
-                 * with target_thr so haf_machine exits silently WITHOUT launching a 216ms CDAF scan! */
+            if (cur_in_bounds_top) {
+                int32_t damp_pos = cur_lens_pos;
+                if (fdelta >= 1.8f && !contrast_sharp_now) {
+                    int32_t ref_p = s->kz.initialized ? (int32_t)(s->kz.pos + 0.5) : peak_pos;
+                    damp_pos = (cur_lens_pos + ref_p) / 2;
+                    if (damp_pos < inf_pos) damp_pos = inf_pos;
+                    if (damp_pos > near_pos) damp_pos = near_pos;
+                }
                 s->pdaf_bias_sign = sign;
                 s->pdaf_bias_fdelta = fdelta + 0.5f;
-                s->pdaf_bias_until_us = now_us + 2000000ULL;
-                *peak_pos_io = cur_lens_pos;
+                s->pdaf_bias_until_us = now_us + (contrast_sharp_now ? 2000000ULL : 400000ULL);
+                *peak_pos_io = damp_pos;
+                s->last_cmd_target_pos = damp_pos;
+                s->last_cmd_ts_us = now_us;
                 s->last_run_promoted_pdaf = 1;
                 ++s->pdaf_fallback_osc;
                 ++s->pdaf_silent_holds;
-                return target_thr;
+                return out_conf;
             }
             s->cdaf_verify_needed = 1;
             s->cdaf_verify_set_us = now_us;
             ++s->pdaf_fallback_osc;
             return orig_conf;
         } else if ((now_us - s->last_direct_promo_us) <= 450000ULL && raw_conf < 45 &&
-                   inf_pos < near_pos && cur_lens_pos >= inf_pos && cur_lens_pos <= near_pos) {
-            /* Critically-damped 1st reversal: jump 55% of the way to avoid overshooting back and forth! */
+                   cur_in_bounds_top) {
             int32_t d = peak_pos - cur_lens_pos;
             int32_t damp = cur_lens_pos + (d * 55) / 100;
             if (damp < inf_pos) damp = inf_pos;
@@ -1817,13 +1803,13 @@ static inline uint8_t afc_phase_filter_peak_conf(struct AfcPhaseState *s, int mo
     if (!damped_this_jump && !oor_fast_jumped && t.ff_lead_s > 0.0f && sign != 0 &&
         z_pursuit_now && s->pdaf_osc_count == 0 && s->pdaf_trust >= 50 &&
         raw_conf >= (min_conf + 4) && steps_per_fdelta > 0.5 && steps_per_fdelta < 10000.0) {
-        double vel_use = (s->z_eff_vel_sps != 0.0) ? s->z_eff_vel_sps : s->z_vel_sps;
-        int32_t lead = (int32_t)(vel_use * (double)t.ff_lead_s);
-        int32_t max_fd = (int32_t)(steps_per_fdelta * (double)t.ff_max_fdelta);
+        double vel_use = (s->kz.eff_vel_sps != 0.0) ? s->kz.eff_vel_sps : s->kz.vel;
+        int32_t lead = (int32_t)(vel_use * 0.062);
+        int32_t max_fd = (int32_t)(steps_per_fdelta * 3.45);
         if (max_fd > 0) {
             if (lead > max_fd) lead = max_fd;
             if (lead < -max_fd) lead = -max_fd;
-            int same_lead_sign = (sign > 0 && lead > 0) || (sign < 0 && lead < 0);
+            int same_lead_sign = (s->kz.vel_sign > 0 && lead > 0) || (s->kz.vel_sign < 0 && lead < 0);
             if (same_lead_sign && lead != 0) {
                 int32_t pred = peak_pos + lead;
                 if (inf_pos < near_pos) {
@@ -1911,32 +1897,12 @@ static inline int afc_phase_sanitize_dir_peak_cmds(struct AfcPhaseState *s,
                                                    uint32_t *dir_cmd_param,
                                                    uint32_t *goto_cmd_type, int32_t *goto_cmd_pos,
                                                    uint32_t *goto_cmd_param) {
-    if (!peak_pos_io || !dir_cmd_type || !dir_cmd_pos || !dir_cmd_param ||
-        !goto_cmd_type || !goto_cmd_pos || !goto_cmd_param) {
-        return 0;
-    }
-    int32_t peak = *peak_pos_io;
-    if (inf_pos < near_pos) {
-        if (peak < inf_pos) peak = inf_pos;
-        if (peak > near_pos) peak = near_pos;
-        *peak_pos_io = peak;
-    }
-    int bad_type = (*goto_cmd_type != 1u || *dir_cmd_type != 1u);
-    int bad_pos  = (*dir_cmd_pos != peak || *goto_cmd_pos != peak);
-    if (bad_type || bad_pos) {
-        *dir_cmd_type = 1u;
-        *dir_cmd_pos = peak;
-        *dir_cmd_param = 0u;
-        *goto_cmd_type = 1u;
-        *goto_cmd_pos = peak;
-        *goto_cmd_param = 0u;
-        if (s) {
-            if (bad_type) ++s->pdaf_scan_cmd_sanitized;
-            if (bad_pos)  ++s->pdaf_backtrack_eliminated;
-        }
-        return 1;
-    }
-    return 0;
+    return afc_servo_sanitize_dir_peak_cmds(
+        peak_pos_io, inf_pos, near_pos,
+        dir_cmd_type, dir_cmd_pos, dir_cmd_param,
+        goto_cmd_type, goto_cmd_pos, goto_cmd_param,
+        s ? &s->pdaf_scan_cmd_sanitized : 0,
+        s ? &s->pdaf_backtrack_eliminated : 0);
 }
 
 /* Rev 16+27: Continuous In-Flight Servo Retargeting!
@@ -1964,8 +1930,8 @@ static inline int afc_phase_in_flight_retarget(struct AfcPhaseState *s, int mode
 
     int z_pursuit = afc_phase_z_pursuit(s, now_us);
     int pursuit_servo = (z_pursuit || s->af_state == X2D_AF_STATE_PURSUIT);
-    const unsigned max_retargets = pursuit_servo ? 14u : 4u;
-    const uint64_t min_gap_us = pursuit_servo ? 28000ULL : 42000ULL;
+    const unsigned max_retargets = pursuit_servo ? 16u : 4u;
+    const uint64_t min_gap_us = pursuit_servo ? 16000ULL : 42000ULL;
     if (s->retarget_count_in_run >= max_retargets) return 0;
     if (s->last_retarget_us != 0 && now_us >= s->last_retarget_us &&
         (now_us - s->last_retarget_us) < min_gap_us) return 0;
@@ -1980,7 +1946,9 @@ static inline int afc_phase_in_flight_retarget(struct AfcPhaseState *s, int mode
     if (sign == 0) return 0;
     if (afc_phase_bias_active(s, now_us) && sign == s->pdaf_bias_sign) return 0;
 
-    int32_t target = cur_lens_pos + defocus;
+    /* Rev 28: De-skew target using live motor velocity to eliminate 0.22-frame slew lag */
+    double z_deskew = afc_kalman_z_deskew(cur_lens_pos, defocus, s->kz.lens_vel_spf, inf_pos, near_pos);
+    int32_t target = (int32_t)(z_deskew >= 0.0 ? (z_deskew + 0.5) : (z_deskew - 0.5));
     if (target < inf_pos || target > near_pos) {
         if (raw_conf < 25) return 0;
         int32_t clamped = target < inf_pos ? inf_pos : near_pos;
@@ -1993,13 +1961,13 @@ static inline int afc_phase_in_flight_retarget(struct AfcPhaseState *s, int mode
         double fd = (double)abs_def / steps_per_fdelta;
         if (fd > 24.0) {
             target = cur_lens_pos + (defocus * 80) / 100;
-        } else if (t.ff_lead_s > 0.0f && z_pursuit && s->z_vel_sign == sign) {
-            double vel_use = (s->z_eff_vel_sps != 0.0) ? s->z_eff_vel_sps : s->z_vel_sps;
-            int32_t lead = (int32_t)(vel_use * (double)t.ff_lead_s);
-            int32_t max_fd = (int32_t)(steps_per_fdelta * (double)t.ff_max_fdelta);
+        } else if (t.ff_lead_s > 0.0f && z_pursuit && s->kz.vel_sign == sign) {
+            double vel_use = (s->kz.eff_vel_sps != 0.0) ? s->kz.eff_vel_sps : s->kz.vel;
+            int32_t lead = (int32_t)(vel_use * 0.060);
+            int32_t max_fd = (int32_t)(steps_per_fdelta * 3.25);
             if (lead > max_fd) lead = max_fd;
             if (lead < -max_fd) lead = -max_fd;
-            if ((sign > 0 && lead > 0) || (sign < 0 && lead < 0)) {
+            if ((s->kz.vel_sign > 0 && lead > 0) || (s->kz.vel_sign < 0 && lead < 0)) {
                 target += lead;
             }
         }
@@ -2014,8 +1982,8 @@ static inline int afc_phase_in_flight_retarget(struct AfcPhaseState *s, int mode
     int shift_dir = (shift > 0) ? 1 : (shift < 0 ? -1 : 0);
     int same_dir_cont = (move_dir != 0 && shift_dir == move_dir);
 
-    const double min_fd = (pursuit_servo && same_dir_cont) ? 1.35 : 2.2;
-    const int32_t min_steps = (pursuit_servo && same_dir_cont) ? 6 : 10;
+    const double min_fd = (pursuit_servo && same_dir_cont) ? 0.55 : 2.2;
+    const int32_t min_steps = (pursuit_servo && same_dir_cont) ? 3 : 10;
     if (abs_shift < min_steps || shift_fd < min_fd) return 0;
 
     /* Rev 18+27: Near landing (<= 1.5 F-delta from old_peak), suppress micro-retargets (< 3.0 fd)
@@ -2035,17 +2003,19 @@ static inline int afc_phase_in_flight_retarget(struct AfcPhaseState *s, int mode
         ++s->pdaf_bg_jump_suppressed;
         return 0;
     }
-    /* Rev 23: XCD STM 48ms in-flight lag guard — suppress premature short pull-back while motor
-     * is still accelerating toward old_peak (stale pre-move PDAF frame), while allowing forward extension! */
-    if (s->last_cmd_ts_us != 0 && now_us >= s->last_cmd_ts_us &&
-        (now_us - s->last_cmd_ts_us) < 48000ULL && s->last_cmd_target_pos == old_peak &&
-        move_dir != 0 && shift_dir != move_dir) {
-        s->last_peak_event = 6u;
-        ++s->inflight_lag_guarded;
-        return 0;
-    }
+    /* Rev 28: Hard Monotonicity / Slew Phase-Margin Guard (eliminates TRACE A 15Hz ping-pong!).
+     * Opposite-direction mid-flight reversal is strictly blocked while motor is accelerating/slewing
+     * (<68ms since cmd or |v_lens|>8 steps/frame) or unconfirmed (cand_streak<2, conf<45, <4.0 fd). */
     if (move_dir != 0 && shift_dir != move_dir) {
-        if (raw_conf < t.pdaf_urgent_raw_conf || shift_fd < 3.0) return 0;
+        int cmd_immature = (s->last_cmd_ts_us != 0 && now_us >= s->last_cmd_ts_us &&
+                            (now_us - s->last_cmd_ts_us) < 68000ULL);
+        int slewing_now = (afc_kz_absd(s->kz.lens_vel_spf) > 8.0);
+        if (cmd_immature || slewing_now || s->kz.cand_streak < 2u ||
+            raw_conf < 45 || shift_fd < 4.0) {
+            s->last_peak_event = 6u;
+            ++s->inflight_lag_guarded;
+            return 0;
+        }
     }
 
     *new_peak_out = target;

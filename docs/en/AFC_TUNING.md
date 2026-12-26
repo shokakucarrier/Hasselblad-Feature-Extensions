@@ -84,13 +84,27 @@ To eliminate Fast-mode post-lock wandering while preserving responsive PDAF-prim
 
 Inspect live runtime state via `./install.sh --diagnose` or the privileged channel:
 
-- `/tmp/x2d-afc-phase.json`: `ready`, `reason`, `mode`, `gateRevision` (`20`), `dfdActive`, `pdafDirectPromotions`, `suppressedContrastHold`, `suppressedPdafBias`, `mzActive` (`false`, unsupported multi-ROI disabled).
-- `/tmp/x2d-afc-settle.json`: `ready`, `reason`, `mode`, `settleFrames` (unified `5`).
-- `/tmp/x2d-afc-track.json`: `ready`, `reason`, `enabled`, `responseMode` (added in Rev 21, synced with `/blackbox/x2d-afc-response.txt`), `state`, `scoreMilli`, `psrCenti`, `panEvents`, `subjMask`, `subjReady`, `subjCount`, `subjInferMs`, `subjAfId`.
+- `/tmp/x2d-afc-phase.json`: `ready`, `reason`, `mode`, `gateRevision` (`28`), `cdafRangeFirewall`, `cdafRangeBlocks`, `kalmanZ`, `kalmanVelFdCenti`, `dfdActive`, `pdafDirectPromotions`, `suppressedContrastHold`, `suppressedPdafBias`, `mzActive` (`false`, unsupported multi-ROI disabled).
+- `/tmp/x2d-afc-settle.json`: `ready`, `reason`, `mode`, `settleFrames` (`5` locked, `1` pursuit).
+- `/tmp/x2d-afc-track.json`: `ready`, `reason`, `enabled`, `busLinked`, `responseMode` (added in Rev 21, synced with `/blackbox/x2d-afc-response.txt`), `state`, `scoreMilli`, `psrCenti`, `panEvents`, `subjMask`, `subjReady`, `subjCount`, `subjInferMs`, `subjAfId`.
 
 ---
 
-## 6. Mirrorless AF-C & Community References
+## 6. Rev 28 Organic Hardware-Coupled Architecture & Virtual Focus Simulator
+
+Informed by 191 real AF-C HAF runs in `cam.log` and `libaaa.so` disassembly, Rev 28 resolves five root causes:
+
+1. **Stock Multi-Depth Sum Bug + `orig_conf >= 100` Bypass (`TRACE A`)**: `pdaf_type3_run` (`0x8dba0`) subtracts `frame_start_pos` before dividing by foreground count, emitting corrupted `peak_pos` spikes even at `conf=161`. Rev 28 removes the early return so every PDAF peak passes consistency clamping and stamps active command timestamps.
+2. **27 Unwanted CDAF Coarse Scans (`TRACE B`, 14.1% of runs)**: Hooks `alg_set_peak_range` (GOT `0x1dda00`) to force `range_conf = 0` whenever genuine CDAF rescue is inactive, eliminating spurious `+148`-step coarse scans.
+3. **Handheld `bg_jump_risk` Deadlock (`TRACE C`)**: Tightens `pan_recent` to `imu_level >= 2 || gmv_level >= 2 || xy_pan_active || frame_motion >= 95` and tracks candidate confirmation via continuous 60 Hz `kz.cand_streak` (never reset by `haf_idle`).
+4. **Legacy `libx2d_afc_roi.so` 4x Background Inflation**: Removes `libx2d_afc_roi.so` from `camera-service.rc` preload; `afc_spatial_roi.h` drives zero-lag bus-direct PDAF ROIs capped at `0.11 x 0.13` (`77.1%` area reduction).
+5. **0.22-Frame Slew Skew & ISP Pipeline Lag**: Modularizes freestanding zero-`libm` headers [afc_spatial_roi.h](../../x2d/CodeTests/afc_observer/afc_spatial_roi.h), [afc_kalman_z.h](../../x2d/CodeTests/afc_observer/afc_kalman_z.h), and [afc_servo_gate.h](../../x2d/CodeTests/afc_observer/afc_servo_gate.h), paired with bounded 28 ms ISP-lag predictive zero-crossing triggers and CDAF-scoped bias recording.
+
+**Closed-Loop Virtual Focus Simulator ([run_afc_benchmark.py](../../x2d/CodeTests/afc_observer/sim/run_afc_benchmark.py))**: Calibrated to XCD STM physics (`spf = 6.3168`, `36 ms` deadtime, 2-frame exposure lag, `0.22`-frame slew skew) and runs 8 automated scenarios (`AFC_SIM_BENCHMARK_PASS`, `cdaf=0` across all scenarios) during every `scripts/build_x2d_payload.py` build.
+
+---
+
+## 7. Mirrorless AF-C & Community References
 
 - **Nikon Z7 II / D5·D6 3D-Tracking & Continuous Servo AF**: Fixed idle point → half-press/AF-ON lock & follow → blackout freeze → release reset, plus predictive drive, in-flight retargeting, out-of-range fast-jump, and Lock-On coasting.
 - **Sony a7R III (IMX251) Fast Hybrid AF**: Hybrid strategy for high-megapixel sparse-PDAF sensors (one-step PDAF direct drive primary, contrast/sharpness for optical scoring and fallback).

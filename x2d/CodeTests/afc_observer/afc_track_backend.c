@@ -742,6 +742,8 @@ static void session_begin_on_main(void *fsm) {
         init_xys.target_switch_us = __atomic_load_n(&g_xy_target_switch_us, __ATOMIC_ACQUIRE);
         init_xys.roi_norm_x = nx;
         init_xys.roi_norm_y = ny;
+        init_xys.roi_norm_w = nw;
+        init_xys.roi_norm_h = nh;
         init_xys.track_state = X2D_TRK_LOCKED;
         init_xys.subj_active = subj_acquired ? 1u : 0u;
         init_xys.roi_valid = 1u;
@@ -1220,6 +1222,8 @@ static void *tracker_worker_thread(void *unused) {
                 xys.box_scale_rate_milli = __atomic_load_n(&g_xy_scale_rate_milli, __ATOMIC_RELAXED);
                 xys.roi_norm_x = nx;
                 xys.roi_norm_y = ny;
+                xys.roi_norm_w = __atomic_load_n(&g_cur_roi_nw, __ATOMIC_RELAXED);
+                xys.roi_norm_h = __atomic_load_n(&g_cur_roi_nh, __ATOMIC_RELAXED);
                 xys.track_state = X2D_TRK_LOCKED;
                 xys.subj_active = (uint8_t)(__atomic_load_n(&g_subj_af_active, __ATOMIC_ACQUIRE) ? 1u : 0u);
                 xys.roi_valid = 1u;
@@ -1324,6 +1328,8 @@ static void *tracker_worker_thread(void *unused) {
                 xys.track_vel_y_milli = (int32_t)(g_tracker.vy * 1000.0f);
                 xys.roi_norm_x = live_nx;
                 xys.roi_norm_y = live_ny;
+                xys.roi_norm_w = __atomic_load_n(&g_cur_roi_nw, __ATOMIC_RELAXED);
+                xys.roi_norm_h = __atomic_load_n(&g_cur_roi_nh, __ATOMIC_RELAXED);
                 xys.track_state = (uint8_t)r.state;
                 xys.pan_active = (r.pan_dx != 0 || r.pan_dy != 0) ? 1u : 0u;
                 xys.subj_active = (uint8_t)(__atomic_load_n(&g_subj_af_active, __ATOMIC_ACQUIRE) ? 1u : 0u);

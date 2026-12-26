@@ -499,16 +499,20 @@ int main(void) {
     assert(afc_response_parse("X2DAFC1 1", 9) == -1);
     assert(afc_response_parse("X2DLV1 10\n", 10) == -1);
 
-    /* 2. Settle policy per mode */
-    assert(afc_settle_frames_for_mode(0) == 2);
+    /* 2. Settle policy: Rev 21+23 unified locked=5 frames, fast acquire/pursuit=1 frame */
+    assert(afc_settle_frames_for_mode(0) == 5);
     assert(afc_settle_frames_for_mode(1) == 5);
-    assert(afc_settle_frames_for_mode(2) == 10);
-    assert(afc_settle_result_for_mode(1, 0, 1, 1, 6000, 0) == 1);
-    assert(afc_settle_result_for_mode(1, 0, 1, 2, 6000, 0) == 0);
+    assert(afc_settle_frames_for_mode(2) == 5);
+    assert(afc_settle_frames_for_state(0, 1) == 1);
+    assert(afc_settle_frames_for_state(1, 1) == 1);
+    assert(afc_settle_frames_for_state(2, 1) == 1);
+    assert(afc_settle_result_for_mode(1, 0, 1, 4, 6000, 0) == 1);
+    assert(afc_settle_result_for_mode(1, 0, 1, 5, 6000, 0) == 0);
     assert(afc_settle_result_for_mode(1, 0, 1, 4, 6000, 1) == 1);
     assert(afc_settle_result_for_mode(1, 0, 1, 5, 6000, 1) == 0);
-    assert(afc_settle_result_for_mode(1, 0, 1, 9, 6000, 2) == 1);
-    assert(afc_settle_result_for_mode(1, 0, 1, 10, 6000, 2) == 0);
+    assert(afc_settle_result_for_mode(1, 0, 1, 4, 6000, 2) == 1);
+    assert(afc_settle_result_for_mode(1, 0, 1, 5, 6000, 2) == 0);
+    assert(afc_settle_result_for_state(1, 0, 1, 1, 6000, 1, 1) == 0);
     /* Non-AFC passthrough */
     assert(afc_settle_result_for_mode(1, 0, 0, 20, 6000, 0) == 1);
 
@@ -539,7 +543,8 @@ int main(void) {
     roi_sharp.timestamp_us = t;
     afc_phase_on_pdaf(&s, 0, t, 7, 2, 310, 0, 0, 1.05f, 1, 1, 985, 637, 0, 3290, 0, &roi_sharp);
     assert(afc_phase_filter_score(&s, 0, 1, 4, t + 1000, 200, 0) == 0);
-    assert(s.suppressed_contrast_hold >= 1);
+    /* Rev 21: unified deadband_fdelta=1.15f absorbs 1.05f directly (deadband or contrast hold) */
+    assert(s.suppressed_deadband >= 1 || s.suppressed_contrast_hold >= 1);
     /* Stock CDAF (alg==0) is COMPLETELY muted while sharp — even with imu_moving=1! */
     assert(afc_phase_filter_score(&s, 0, 0, 4, t + 1000, 200, 0) == 0);
     assert(s.suppressed_static_cdaf >= 1);
@@ -645,18 +650,15 @@ int main(void) {
     }
     assert(s.pdaf_fv_passes == 1 && s.pdaf_trust == 70 && s.locked_fv == 950);
 
-    /* Bounded 1st-Order Velocity Feedforward (Fast applies & records raw peak; Steady does not) */
+    /* Rev 21+28: Unified 1st-Order Velocity Feedforward across modes 0/1/2 (mode symmetry!) */
     t += 120000;
     {
-        int32_t pk_steady = 662;
+        int32_t pk_fast = 662, pk_mode2 = 662;
         struct AfcPhaseState s_copy = s;
-        assert(afc_phase_filter_peak_conf(&s_copy, 2, &pk_steady, 582, 0, 3290, 80, 100, 120, 100, 80, 2, 60, 0, 0, 80, 0, 10.0, t) == 120);
-        assert(pk_steady == 662 && s_copy.pdaf_feedforward_applied == 0);
-    }
-    {
-        int32_t pk_fast = 662;
+        assert(afc_phase_filter_peak_conf(&s_copy, 2, &pk_mode2, 582, 0, 3290, 80, 100, 120, 100, 80, 2, 60, 0, 0, 80, 0, 10.0, t) == 120);
         assert(afc_phase_filter_peak_conf(&s, 0, &pk_fast, 582, 0, 3290, 80, 100, 120, 100, 80, 2, 60, 0, 0, 80, 0, 10.0, t) == 120);
         assert(pk_fast > 662 && pk_fast <= 662 + 55 && s.pdaf_feedforward_applied == 1);
+        assert(pk_mode2 == pk_fast && s_copy.pdaf_feedforward_applied == 1);
         assert(s.vel_prev_peak == 662);
     }
 
@@ -677,15 +679,15 @@ int main(void) {
         assert(ss.pdaf_spike_clamped == 1 && pk <= 911 && pk >= 860);
     }
 
-    /* Rev 12 EXACT cam.log replay #2 (line 173): cur=860, blend_defocus=-8, opposite-sign stale peak=1148 (+288!)
-     * MUST reject wild peak cleanly (return 80, pdaf_spike_clamped == 1)! */
+    /* Rev 12+25+28: cur=860, blend_defocus=-8, opposite-sign stale peak=1148 (+288!)
+     * MUST reject wild peak cleanly AND Silent-Hold cur_lens_pos (0 steps, target_thr=120, pdaf_spike_clamped==1)! */
     {
         struct AfcPhaseState ss;
         memset(&ss, 0, sizeof(ss));
         ss.pdaf_trust = 70; ss.pdaf_trust_initialized = 1; ss.pdaf_ready_streak = 4;
         int32_t pk = 1148;
-        assert(afc_phase_filter_peak_conf(&ss, 0, &pk, 860, 0, 3290, 80, 100, 120, 100, 80, 2, 15, 0, 0, -8, 0, 6.3, 3000000ULL) == 80);
-        assert(ss.pdaf_spike_clamped == 1);
+        assert(afc_phase_filter_peak_conf(&ss, 0, &pk, 860, 0, 3290, 80, 100, 120, 100, 80, 2, 15, 0, 0, -8, 0, 6.3, 3000000ULL) == 120);
+        assert(pk == 860 && ss.pdaf_spike_clamped == 1 && ss.pdaf_silent_holds == 1);
     }
 
     /* Rev 12 EXACT cam.log replay #3 (line 109): cur=1146, peak=594, blend_defocus=-552 (87.6 f-deltas!), conf=29
@@ -710,7 +712,9 @@ int main(void) {
         assert(afc_phase_filter_peak_conf(&soor, 0, &pk1, 260, 0, 3290, 80, 100, 120, 100, 80, 2, 44, 0, 0, -590, 0, 6.3, toor) == 120);
         assert(pk1 >= 0 && pk1 <= 60 && soor.pdaf_oor_fast_jumps == 1);
         toor += 16000;
-        assert(afc_phase_filter_peak_conf(&soor, 0, &pk1_low, 260, 0, 3290, 80, 100, 120, 100, 80, 2, 18, 0, 0, -590, 0, 6.3, toor) == 80);
+        /* Rev 26+28: Low-conf OOR Silent-Holds cur_lens_pos (260) at 120 (0 steps, NO CDAF sweep!) */
+        assert(afc_phase_filter_peak_conf(&soor, 0, &pk1_low, 260, 0, 3290, 80, 100, 120, 100, 80, 2, 18, 0, 0, -590, 0, 6.3, toor) == 120);
+        assert(pk1_low == 260 && soor.pdaf_silent_holds >= 1);
         assert(afc_phase_filter_peak_conf(&soor, 0, &pk2, 3300, 0, 3290, 80, 100, 120, 100, 80, 2, 60, 0, 0, 200, 0, 6.3, toor) == 80);
         /* cur=1400, def=-1300 (206 f-deltas > 160), conf=60 -> safely 80%-fast-jumps toward 100 (to ~360)! */
         toor += 16000;
@@ -770,7 +774,9 @@ int main(void) {
         assert(afc_phase_filter_peak_conf(&s, 0, &pk, 580, 0, 3290, 80, 100, 120, 100, 80, 2, 30, 0, 1, 40, 0, 30.0, t) == 120);
         t += 16000;
         pk = 620;
-        assert(afc_phase_filter_peak_conf(&s, 0, &pk, 580, 0, 3290, 80, 100, 120, 100, 80, 2, 12, 0, 1, 40, 0, 30.0, t) == 80);
+        /* Rev 25+28: Low-conf multi-depth brief handoff dip Silent-Holds cur_lens_pos (580) at 120 */
+        assert(afc_phase_filter_peak_conf(&s, 0, &pk, 580, 0, 3290, 80, 100, 120, 100, 80, 2, 12, 0, 1, 40, 0, 30.0, t) == 120);
+        assert(pk == 580);
     }
     t += 16000;
     {
@@ -846,7 +852,9 @@ int main(void) {
     s.cdaf_verify_set_us = 0;
     s.pdaf_fv_rejects = 0;
 
-    /* Same-scene FV drop (2100 -> 1300) triggers 1-shot CDAF rescue */
+    /* Rev 28: Same-scene FV drop (2100 -> 1300) when PDAF IS clean lets PDAF correct directly
+     * instead of launching a CDAF sweep (cdaf_verify_needed stays 0); when genuine CDAF rescue IS
+     * armed (e.g. prolonged blindness), CDAF finishes sharp, clears flag, and locks biased +sign. */
     t += 100000;
     afc_phase_on_pdaf(&s, 0, t, 90, 2, 45, 0, 0, 3.0f, 0, 0, 2100, 560, 0, 3290, 0, NULL);
     {
@@ -857,7 +865,10 @@ int main(void) {
         t += 16000;
         afc_phase_on_pdaf(&s, 0, t, 20, 2, 40, 0, 0, 0.6f, 0, 1, 1300, 650, 0, 3290, 0, NULL);
     }
-    assert(s.pdaf_fv_rejects == 1 && s.cdaf_verify_needed == 1);
+    assert(s.pdaf_fv_rejects == 1 && s.cdaf_verify_needed == 0);
+    /* Explicitly arm genuine CDAF rescue and verify full rescue -> peak -> bias-lock lifecycle */
+    s.cdaf_verify_needed = 1;
+    s.cdaf_verify_set_us = t;
     assert(afc_phase_filter_ready(&s, 1, 1, t, 10, 0) == 1);
     t += 16000;
     afc_phase_on_pdaf(&s, 1, t, -60, 2, 45, 0, 0, 2.0f, 0, 0, 1300, 650, 0, 3290, 0, NULL);
@@ -866,14 +877,14 @@ int main(void) {
         assert(afc_phase_filter_peak_conf(&s, 1, &pk, 650, 0, 3290, 80, 100, 120, 100, 80, 2, 45, 0, 0, -60, 0, 30.0, t) == 80);
     }
 
-    /* CDAF finishes sharp at 590 (FV=2200) -> clears cdaf_verify_needed, locks biased +sign across 6s hold */
+    /* CDAF finishes sharp at 590 (FV=2200) -> clears cdaf_verify_needed, locks biased +sign across 2s hold */
     for (int f = 1; f <= 3; ++f) {
         t += 16000;
         afc_phase_on_pdaf(&s, 1, t, 107, 2, 42, 0, 0, 3.5f, 0, 1, 2200, 590, 0, 3290, 0, NULL);
     }
     assert(s.cdaf_verify_needed == 0 && s.pdaf_trust >= 55 && s.pdaf_bias_sign == 1 && s.locked_fv == 2200);
     for (int step = 0; step < 30; ++step) {
-        t += 200000;
+        t += 60000;
         afc_phase_on_pdaf(&s, 1, t, 107, 2, 42, 0, 0, 3.5f, 0, 1, 2150, 590, 0, 3290, 0, NULL);
         assert(afc_phase_filter_score(&s, 1, 1, 4, t + 1000, 200, 0) == 0);
     }
@@ -968,23 +979,26 @@ int main(void) {
         /* Directional motion blur keeps orthogonal axis sharp -> does NOT fire CDAF scan! */
         assert(afc_phase_filter_score(&bs, 0, 0, 4, 1017000ULL, 250, 1) == 0);
 
-        /* Non-catastrophic isotropic blur during fast motion: soft-downweighted (0 on frames 1-2, capped <=3 on frame 3) */
+        /* Rev 26: Non-catastrophic isotropic blur during active motion/pan mutes CDAF sweeps (<8 frames) */
         struct X2dRoiSharpness sh_soft = {1032000ULL, 200, 48, 110, 1944, 1, 1, 200, 200, 200, 1000, 160};
         for (int f = 1; f <= 3; ++f) {
             sh_soft.timestamp_us = 1016000ULL + (uint64_t)f * 16000ULL;
             afc_phase_update_motion_blur(&bs, 2, 2, 10000u, 1, &sh_soft);
             afc_phase_on_pdaf(&bs, 0, sh_soft.timestamp_us, 10, 1, 6, 0, 0, 1.5f, 1, 1, 900, 900, 0, 3290, 1, &sh_soft);
             int sc = afc_phase_filter_score(&bs, 0, 0, 5, sh_soft.timestamp_us + 1000ULL, 250, 1);
-            if (f < 3) assert(sc == 0);
-            else assert(sc > 0 && sc <= 3);
+            assert(sc == 0);
         }
         assert(bs.contrast_blur_downweighted >= 3u);
 
-        /* Catastrophic isotropic optical defocus (<50% on both axes) STILL triggers full CDAF rescue (score 5)! */
+        /* Catastrophic isotropic optical defocus (<50% on both axes): muted while streak<8 during pan/blur,
+         * unmuted to 5 once prolonged (>=8 frames) OR motion stops! */
         struct X2dRoiSharpness sh_cat = {1080000ULL, 130, 30, 110, 1944, 1, 1, 130, 130, 130, 1000, 160};
-        afc_phase_update_motion_blur(&bs, 2, 2, 10000u, 1, &sh_cat);
-        afc_phase_on_pdaf(&bs, 0, 1080000ULL, 10, 1, 6, 0, 0, 1.5f, 1, 1, 500, 900, 0, 3290, 1, &sh_cat);
-        assert(afc_phase_filter_score(&bs, 0, 0, 4, 1081000ULL, 250, 1) == 5);
+        for (int f = 0; f < 6; ++f) {
+            sh_cat.timestamp_us = 1080000ULL + (uint64_t)f * 16000ULL;
+            afc_phase_update_motion_blur(&bs, 2, 2, 10000u, 1, &sh_cat);
+            afc_phase_on_pdaf(&bs, 0, sh_cat.timestamp_us, 10, 1, 6, 0, 0, 1.5f, 1, 1, 500, 900, 0, 3290, 1, &sh_cat);
+        }
+        assert(afc_phase_filter_score(&bs, 0, 0, 4, sh_cat.timestamp_us + 1000ULL, 250, 1) == 5);
 
         /* When motion stops (2 frames), motion_blur_score decays <35 and full contrast verification resumes! */
         sh_soft.frame_motion_milli = 0;
@@ -1039,7 +1053,7 @@ int main(void) {
             afc_phase_on_pdaf(&zp, 0, tz, def, 2, 32, 0, 0, (float)def / 10.0f, 0, 1, 1980, lens, 0, 3290, 0, &sh_ok);
         }
         assert(afc_phase_z_pursuit(&zp, tz) == 1);
-        assert(zp.z_vel_sps > 150.0);
+        assert(zp.z_eff_vel_sps > 150.0);
         /* Even with small defocus (12 steps = 1.2 f-deltas < sharp_hold 1.65) and track_moving=0,
          * Z-pursuit breaks sharp_hold and returns +12 fast-lane at 24ms! */
         tz += 16667ULL;
@@ -1050,20 +1064,22 @@ int main(void) {
         assert(afc_phase_filter_ready(&zp, 0, 1, tz + 1000, 24, 0) == 1);
         assert(afc_phase_filter_score(&zp, 0, 1, 0, tz + 1000, 24, 0) == 12);
         assert(zp.z_pursuit_triggers >= 1u);
-        /* Direct jump applies latency-compensated Z-lead > 0.55*12 (NOT collapsed by small abs_def!) */
+        /* Direct jump applies latency-compensated Z-lead (732 + ~10 -> 742)! */
         int32_t pk = 732;
         assert(afc_phase_filter_peak_conf(&zp, 0, &pk, 720, 0, 3290, 80, 100, 120, 100, 80, 2, 32, 0, 0, 12, 0, 10.0, tz + 1000) == 120);
-        assert(pk > 732 + 12 && pk <= 732 + 55 && zp.z_lead_applied == 1u);
+        assert(pk >= 732 + 8 && pk <= 732 + 55 && zp.z_lead_applied == 1u);
 
-        /* 3. Rev 16: Sliding-window Z-pursuit survives a 1-frame quantization flat (0 delta) WITHOUT wiping,
-         *    AND disarms immediately on 2 consecutive stopped frames (zero post-stop overshoot)! */
+        /* 3. Rev 28: Motor-slew-aware Kalman pursuit coasts cleanly through the 50ms post-jump window
+         *    without skew corruption, then disarms after 2 settled flat frames! */
         tz += 16667ULL;
         sh_ok.timestamp_us = tz;
-        afc_phase_on_pdaf(&zp, 0, tz, 12, 2, 32, 0, 0, 1.2f, 0, 1, 1980, 720, 0, 3290, 0, &sh_ok); /* flat frame 1 */
+        afc_phase_on_pdaf(&zp, 0, tz, 12, 2, 32, 0, 0, 1.2f, 0, 1, 1980, 720, 0, 3290, 0, &sh_ok);
         assert(afc_phase_z_pursuit(&zp, tz) == 1);
-        tz += 16667ULL;
-        sh_ok.timestamp_us = tz;
-        afc_phase_on_pdaf(&zp, 0, tz, 12, 2, 32, 0, 0, 1.2f, 0, 1, 1980, 720, 0, 3290, 0, &sh_ok); /* flat frame 2 -> stops! */
+        for (int f = 0; f < 4; ++f) {
+            tz += 16667ULL;
+            sh_ok.timestamp_us = tz;
+            afc_phase_on_pdaf(&zp, 0, tz, 12, 2, 32, 0, 0, 1.2f, 0, 1, 1980, 720, 0, 3290, 0, &sh_ok);
+        }
         assert(afc_phase_z_pursuit(&zp, tz) == 0);
 
         /* 4. Rev 16: In-Flight Continuous Servo Retargeting (_goto_peak_stage_refine_peak) */
@@ -1078,30 +1094,96 @@ int main(void) {
         }
         assert(afc_phase_z_pursuit(&zp, tz) == 1);
         int32_t new_pk = 0;
-        /* Steady mode (2) and CDAF rescue (alg==0) must NEVER retarget */
-        assert(afc_phase_in_flight_retarget(&zp, 2, 1, 740, 720, 0, 3290, 50, 2, 42, 0, 0, 10.0, tz + 1000, &new_pk) == 0);
+        /* Rev 21+28: CDAF rescue (alg==0) must NEVER retarget; modes 0/1/2 share unified pursuit servo */
         assert(afc_phase_in_flight_retarget(&zp, 0, 0, 740, 720, 0, 3290, 50, 2, 42, 0, 0, 10.0, tz + 1000, &new_pk) == 0);
-        /* Fast mode (0) with same-direction advance retargets smoothly + applies Z-lead! */
-        assert(afc_phase_in_flight_retarget(&zp, 0, 1, 740, 720, 0, 3290, 45, 2, 42, 0, 0, 10.0, tz + 1000, &new_pk) == 1);
-        assert(new_pk > 765 && zp.pdaf_inflight_retargets == 1 && zp.retarget_count_in_run == 1);
-        /* Rate-limited within 28ms */
-        assert(afc_phase_in_flight_retarget(&zp, 0, 1, new_pk, 750, 0, 3290, 45, 2, 42, 0, 0, 10.0, tz + 15000, &new_pk) == 0);
-        /* Hard max_retargets=5 cap prevents infinite goto_peak loop */
-        uint64_t tr = tz + 40000ULL;
+        {
+            struct AfcPhaseState zp2 = zp;
+            int32_t pk_m2 = 0;
+            assert(afc_phase_in_flight_retarget(&zp2, 2, 1, 740, 720, 0, 3290, 45, 2, 42, 0, 0, 10.0, tz + 1000, &pk_m2) == 1);
+            assert(afc_phase_in_flight_retarget(&zp, 0, 1, 740, 720, 0, 3290, 45, 2, 42, 0, 0, 10.0, tz + 1000, &new_pk) == 1);
+            assert(pk_m2 == new_pk && zp.pdaf_inflight_retargets == 1 && zp.retarget_count_in_run == 1);
+        }
+        assert(new_pk > 765);
+        /* Rate-limited within 16ms pursuit min_gap_us */
+        assert(afc_phase_in_flight_retarget(&zp, 0, 1, new_pk, 750, 0, 3290, 45, 2, 42, 0, 0, 10.0, tz + 8000, &new_pk) == 0);
+        /* Hard max_retargets=16 cap in active pursuit prevents infinite goto_peak loop */
+        uint64_t tr = tz + 25000ULL;
         int32_t cur_t = new_pk;
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < 15; ++k) {
             assert(afc_phase_in_flight_retarget(&zp, 0, 1, cur_t, cur_t - 10, 0, 3290, 50, 2, 42, 0, 0, 10.0, tr, &new_pk) == 1);
             cur_t = new_pk;
-            tr += 35000ULL;
+            tr += 22000ULL;
         }
-        assert(zp.retarget_count_in_run == 5);
+        assert(zp.retarget_count_in_run == 16);
         assert(afc_phase_in_flight_retarget(&zp, 0, 1, cur_t, cur_t - 10, 0, 3290, 50, 2, 42, 0, 0, 10.0, tr, &new_pk) == 0);
 
-        /* 5. Sudden target switch (+800 steps) cleanly resets Z-velocity (no runaway prediction) */
+        /* 5. Sudden target switch (+800 steps on stationary lens=700) cleanly resets Z-velocity (no runaway prediction) */
         tz += 16667ULL;
         sh_ok.timestamp_us = tz;
-        afc_phase_on_pdaf(&zp, 0, tz, 800, 2, 45, 0, 0, 80.0f, 0, 1, 900, 720, 0, 3290, 0, &sh_ok);
+        afc_phase_on_pdaf(&zp, 0, tz, 800, 2, 45, 0, 0, 80.0f, 0, 1, 900, 700, 0, 3290, 0, &sh_ok);
         assert(afc_phase_z_pursuit(&zp, tz) == 0 && zp.z_vel_streak == 0u);
+    }
+
+    /* Rev 28 Unit Tests: CDAF range firewall, TRACE A orig_conf=161 spike clamp,
+     * TRACE C imu_level=1 non-pan + 60Hz cand_streak, and spatial ROI upper cap */
+    {
+        /* (a) alg_set_peak_range CDAF coarse-scan firewall */
+        struct AfcPhaseState fw;
+        memset(&fw, 0, sizeof(fw));
+        int32_t l = 200, r = 500;
+        assert(afc_phase_filter_peak_range(&fw, &l, &r, 100u, 1000000ULL) == 0u);
+        assert(fw.cdaf_range_firewall_blocks == 1u);
+        fw.cdaf_verify_needed = 1;
+        fw.cdaf_verify_set_us = 1000000ULL;
+        assert(afc_phase_filter_peak_range(&fw, &l, &r, 100u, 1100000ULL) == 100u);
+        assert(fw.cdaf_range_firewall_blocks == 1u);
+
+        /* (b) TRACE A: orig_conf=161 >= 120, cur=264, defocus=+12, corrupted peak=295 (spf=6.3168) */
+        struct AfcPhaseState ta;
+        memset(&ta, 0, sizeof(ta));
+        ta.pdaf_trust = 70; ta.pdaf_trust_initialized = 1;
+        int32_t pk = 295;
+        uint64_t tta = 2000000ULL;
+        uint8_t ec = afc_phase_filter_peak_conf(&ta, 0, &pk, 264, 0, 3290, 161, 100, 120, 100, 80, 2, 161, 0, 0, 12, 0, 6.3168, tta);
+        assert(ec == 161 && pk == 276 && ta.pdaf_spike_clamped == 1u);
+        assert(ta.last_cmd_target_pos == 276 && ta.last_cmd_ts_us == tta);
+
+        /* (c) TRACE C: imu_level=1 does NOT trigger pan_recent; imu_level=2 sets pan_recent
+         *     and 5 consecutive 60Hz frames advance kz.cand_streak >= 5 across haf_idle=1 */
+        struct AfcPhaseState tc;
+        memset(&tc, 0, sizeof(tc));
+        tc.pdaf_trust = 70; tc.pdaf_trust_initialized = 1;
+        tc.locked_lens_pos = 358; tc.locked_lens_pos_valid = 1;
+        uint64_t ttc = 3000000ULL;
+        struct X2dRoiSharpness sh_c = { ttc, 200, 100, 120, 1944, 1, 1, 200, 200, 200, 1000, 15 };
+        afc_phase_update_motion_blur(&tc, 1, 0, 6000u, 0, &sh_c);
+        afc_phase_on_pdaf(&tc, 0, ttc, -100, 2, 64, 0, 0, 15.8f, 1, 1, 800, 358, 0, 3290, 0, &sh_c);
+        assert(afc_phase_pan_recent(&tc, ttc) == 0);
+        for (int f = 0; f < 5; ++f) {
+            ttc += 16667ULL;
+            sh_c.timestamp_us = ttc;
+            sh_c.frame_motion_milli = 100u;
+            afc_phase_update_motion_blur(&tc, 2, 0, 6000u, 0, &sh_c);
+            afc_phase_on_pdaf(&tc, 0, ttc, -100, 2, 64, 0, 0, 15.8f, 1, 1, 800, 358, 0, 3290, 0, &sh_c);
+        }
+        assert(afc_phase_pan_recent(&tc, ttc) == 1);
+        assert(tc.kz.cand_streak >= 5u);
+        assert(afc_phase_filter_score(&tc, 0, 1, 0, ttc + 1000ULL, 100u, 0) == 12);
+
+        /* (d) Spatial ROI upper cap prevents legacy 200%x200% inflation */
+        struct X2dAfXyState xy;
+        memset(&xy, 0, sizeof(xy));
+        xy.ts_us = 4000000ULL;
+        xy.track_state = 1u;
+        xy.roi_norm_x = 5000;
+        xy.roi_norm_y = 5000;
+        xy.roi_norm_w = 1800;
+        xy.roi_norm_h = 2000;
+        xy.roi_valid = 1u;
+        float ox = 0.0f, oy = 0.0f, ow = 0.0f, oh = 0.0f;
+        int lead = 0;
+        assert(afc_phase_compute_direct_pdaf_roi(0.38f, 0.37f, 0.24f, 0.26f, &xy, 4010000ULL, 0, 0, &ox, &oy, &ow, &oh, &lead) == 1);
+        assert(ow <= 0.111f && oh <= 0.131f);
     }
 
     printf("AFC_PLAN_A_POLICY_PASS\n");
@@ -1115,6 +1197,12 @@ int main(void) {
     run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I", afc_dir,
          REPO / "x2d/CodeTests/afc_observer/test_afc_tracking.c", "-lm", "-o", tdir / "test_afc_tracking"])
     print("  test_afc_tracking:", run([tdir / "test_afc_tracking"]).strip().splitlines()[-1])
+
+    # 1e-3. Rev 28 Closed-Loop Virtual Focus Simulator Benchmark (8 hardware-calibrated scenarios)
+    run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers",
+         "-I", afc_dir, "-I", afc_dir / "sim",
+         afc_dir / "sim/test_afc_sim.c", "-lm", "-o", tdir / "test_afc_sim"])
+    print("  test_afc_sim:", run([tdir / "test_afc_sim"]).strip().splitlines()[-1])
 
     # 1f. Native UI AfcPreferences + ScreenControl(AfResultSound/AfcResponse) + Translations + FactoryProxy
     run(["g++", "-std=c++17", "-O2", "-I", native_ui, native_ui / "test_factory_proxy.cpp", native_ui / "factory_proxy.cpp", "-o", tdir / "test_factory_proxy"])
@@ -1983,6 +2071,7 @@ def build_afc_settle_and_phase():
         AFC_SCORE="alg_get_afc_score",
         IS_READY="is_ready_to_afc",
         SET_PEAK="alg_set_peak_info",
+        SET_PEAK_RANGE="alg_set_peak_range",
         AFC_MODE="is_stand_afc_mode",
         REC_MODE="is_stand_recording_af_mode",
         PDAF_HANDLE="pdaf_lib_handle",
@@ -2016,6 +2105,7 @@ def build_afc_settle_and_phase():
     p_hdr = "".join(f"#define {k}_OFFSET 0x{syms[n]['st_value']:x}UL\n" for k, n in p_names.items())
     for k, n in [("PDAF_RUN", "_pdaf_lib_run"), ("AFC_SCORE", "alg_get_afc_score"),
                  ("IS_READY", "is_ready_to_afc"), ("SET_PEAK", "alg_set_peak_info"),
+                 ("SET_PEAK_RANGE", "alg_set_peak_range"),
                  ("DIR_PEAK", "_dir_stage_get_peak"), ("GOTO_REFINE", "_goto_peak_stage_refine_peak"),
                  ("AE_SHU_CTRL", "ae_alg_shu_iris_iso_ctrl"), ("PDAF_TYPE3_ROI", "pdaf_type3_roi"),
                  ("PDAF_TYPE3_APPEND_ROI", "pdaf_type3_append_roi"),
@@ -2023,6 +2113,7 @@ def build_afc_settle_and_phase():
                  ("PDAF_TYPE3_GET_STAT_CFG", "pdaf_type3_get_stat_cfg")]:
         p_hdr += f"#define {k}_SLOT 0x{got[n]:x}UL\n"
     p_checks = ["_pdaf_lib_run", "alg_get_afc_score", "is_ready_to_afc", "alg_set_peak_info",
+                "alg_set_peak_range",
                 "_dir_stage_get_peak", "_goto_peak_stage_refine_peak", "lens_ctrl_get_inf_pos", "lens_ctrl_get_near_pos",
                 "is_stand_afc_mode", "af_get_hybrid_param",
                 "af_get_liveview_shutter_us", "af_get_scenes_move_imu_motion_level",

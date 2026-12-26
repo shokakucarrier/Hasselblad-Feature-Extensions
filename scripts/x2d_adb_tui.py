@@ -101,7 +101,6 @@ KNOWN_PAYLOAD_FILES: Dict[str, Tuple[str, str]] = {
 CAMERA_SERVICE_PRELOAD_SPEC: Sequence[Tuple[str, Sequence[Tuple[str, str]]]] = (
     ("libx2d_esflash_hotshoe.so", (("X2D_ESFLASH_CAMERA_CHILD", "1"),)),
     ("libx2d_afc_phase.so", (("X2D_AFC_PHASE_PRIORITY", "1"),)),
-    ("libx2d_afc_roi.so", (("X2D_AFC_ROI_300", "1"),)),
     ("libx2d_afc_settle.so", (("X2D_AFC_SETTLE_33MS", "1"),)),
     ("libx2d_af_probe.so", (("X2D_AF_PROBE", "1"),)),
     ("libx2d_face_lock.so", (("X2D_FACE_LOCK_BACKEND", "1"),)),
@@ -2398,6 +2397,8 @@ def run_self_test() -> int:
     assert "libx2d_afc_track.so" in full_rc and "setenv X2D_AFC_TRACKING 1" in full_rc
     assert "libx2d_godox_ttl.so" in full_rc and "setenv X2D_GODOX_TTL 1" in full_rc
     assert "setenv X2D_AFC_PHASE_PRIORITY 1" in full_rc
+    # Rev 28: Legacy 200% ROI scaler must NEVER be emitted even if the .so exists on disk!
+    assert "libx2d_afc_roi.so" not in full_rc and "X2D_AFC_ROI_300" not in full_rc
     min_rc = render_camera_service_rc(["libx2d_afc_phase.so", "libx2d_afc_settle.so", "libx2d_af_probe.so", "libx2d_face_lock.so", "libx2d_afc_track.so"])
     assert "libx2d_esflash_hotshoe.so" not in min_rc and "libx2d_afc_roi.so" not in min_rc
     assert "libx2d_afc_track.so" in min_rc and "setenv X2D_AFC_TRACKING 1" in min_rc
