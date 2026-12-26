@@ -1657,7 +1657,12 @@ def plan_install_operations(
         if "/system/bin/x2d-esflash" in installed_remotes or "/system/bin/x2d-esflash" in existing_files:
             add_virtual("/system/etc/init/x2d-esflash.rc", "644", X2D_ESFLASH_RC.encode("utf-8"))
 
-    removals = [p for p in LEGACY_SHUTTER_FILES if p in existing_files]
+    legacy_all = set(LEGACY_SHUTTER_FILES)
+    try:
+        legacy_all |= set(load_stock_manifest().get("legacy_removed_files", ()))
+    except Exception:
+        pass
+    removals = sorted(p for p in legacy_all if p in existing_files)
     projected_files = (set(existing_files) | {str(w["remote"]) for w in writes}) - set(removals)
 
     # Verify every atomic install command fits USB Interface 3's 180-byte limit
@@ -1945,7 +1950,7 @@ def op_install(
     for staged_p, remote_p, mode, _ in stage_entries:
         rdir = remote_p.rsplit("/", 1)[0]
         if rdir not in made_dirs and rdir not in ("/system/lib64", "/system/bin", "/system/etc", "/system/etc/init"):
-            priv_cmds.append(f"mkdir -p {rdir}")
+            priv_cmds.append(f"mkdir -p {rdir} && chmod 755 {rdir} && chcon u:object_r:system_file:s0 {rdir}")
             made_dirs.add(rdir)
         priv_cmds.extend(atomic_install_cmds(staged_p, remote_p, mode))
     priv_cmds.append(f"rm -rf {stage} && sync && mount -o remount,ro /system && echo INSTALL_OK")
