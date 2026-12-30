@@ -1,0 +1,11 @@
+# Hasselblad X2D 100C (4.2.0): Phase 1 Mutual Transmission Alliance (MTA) oneshot service.
+# Runs in u:r:shell:s0 alongside bsa_server so it can access /data/misc/bluetooth/bt-daemon-socket.
+# Triggered manually via:
+#   echo "scan --sec 8 --all" > /tmp/x2d-mta.cmd && setprop ctl.start x2d-mta
+service x2d-mta /system/bin/x2d-mta --from-file /tmp/x2d-mta.cmd --log /tmp/x2d-mta.log
+    class late_start
+    user root
+    group root
+    seclabel u:r:shell:s0
+    disabled
+    oneshot
