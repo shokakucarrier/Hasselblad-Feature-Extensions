@@ -83,10 +83,45 @@ static void test_mta_ble_and_json(void) {
     assert(strcmp(x2d_mta_brand_name(p.brand_id), "Xiaomi") == 0);
     assert(strcmp(p.device_name, "Xiaomi 15 Ultra") == 0);
 
-    /* 2. Non-MTA advertisement (random Apple/generic beacon) MUST be ignored */
+    /* 2. Live-captured ColorOS 15/16 (OnePlus 15) 0x012A + 0x0204 Scan Response */
+    const uint8_t oneplus_ad[] = {
+        0x02, 0x01, 0x02,
+        0x11, 0x07, 0x89, 0x67, 0x45, 0x23, 0x81, 0x00, 0x00, 0x80,
+        0x00, 0x10, 0x00, 0x00, 0x31, 0x33, 0x00, 0x00,
+        0x09, 0x16, 0x2A, 0x01, 'C', '8', '3', '7', '6', '4',
+        0x1E, 0x16, 0x04, 0x02, '8', 'E', '1', '6', '5', 'A',
+        'O', 'n', 'e', 'P', 'l', 'u', 's', ' ', '1', '5',
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
+    };
+    memset(&p, 0, sizeof(p));
+    assert(x2d_mta_parse_ble_ad(oneplus_ad, sizeof(oneplus_ad), &p) == 1);
+    assert(p.is_mta == 1 && p.brand_id == 0x2Au && p.supports_5ghz == 1);
+    assert(strcmp(p.device_name, "OnePlus 15") == 0);
+
+    /* 2a. Live-captured Lenovo Y700 tablet: 6B Identity (0x0164) + 27B ScanRsp (0x0101)
+     * with UTF-8 CJK name + 0x09 ('\t') MTA truncation marker */
+    const uint8_t lenovo_ad[] = {
+        0x02, 0x01, 0x02,
+        0x11, 0x07, 0x89, 0x67, 0x45, 0x23, 0x81, 0x00, 0x00, 0x80,
+        0x00, 0x10, 0x00, 0x00, 0x31, 0x33, 0x00, 0x00,
+        0x09, 0x16, 0x64, 0x01, 0x73, 0x96, 0x64, 0xFA, 0xAF, 0x85,
+        0x1E, 0x16, 0x01, 0x01, 0x98, 0xD3, 0xF1, 0x48, 0x05, 0x7F, 0x09, 0x31, 0x12, 0xB0,
+        0xE8, 0x81, 0x94, 0xE6, 0x83, 0xB3, 0x41, 0x49, 0xE6, 0x99, 0xBA, 0xE8, 0x83, 0xBD,
+        0x35, 0x09, 0x01
+    };
+    memset(&p, 0, sizeof(p));
+    assert(x2d_mta_parse_ble_ad(lenovo_ad, sizeof(lenovo_ad), &p) == 1);
+    assert(p.is_mta == 1 && p.brand_id == 0x64u);
+    assert(strcmp(p.device_name, "\xE8\x81\x94\xE6\x83\xB3" "AI" "\xE6\x99\xBA\xE8\x83\xBD" "5") == 0);
+
+    /* 2b. Non-MTA advertisement & phantom 0x01XX without 00003331 MUST be ignored */
     const uint8_t non_mta[] = { 0x02, 0x01, 0x06, 0x05, 0xFF, 0x4C, 0x00, 0x10, 0x02 };
     memset(&p, 0, sizeof(p));
     assert(x2d_mta_parse_ble_ad(non_mta, sizeof(non_mta), &p) == 0);
+    assert(p.is_mta == 0);
+    const uint8_t phantom_01xx[] = { 0x09, 0x16, 0x8A, 0x01, 0x44, 0x43, 0, 0, 0, 0 };
+    memset(&p, 0, sizeof(p));
+    assert(x2d_mta_parse_ble_ad(phantom_01xx, sizeof(phantom_01xx), &p) == 0);
     assert(p.is_mta == 0);
 
     /* 3. CHAR_P2P JSON credential payload */
@@ -106,7 +141,8 @@ static void test_mta_ble_and_json(void) {
     /* 5. WebSocket text frame encode + decode + MTA action:id:name?json wire format */
     char ws_msg[384];
     int vn = x2d_mta_build_ws_version_neg(ws_msg, sizeof(ws_msg));
-    assert(vn > 0 && strncmp(ws_msg, "action:0:versionNegotiation?", 28) == 0);
+    assert(vn > 0 && strncmp(ws_msg, "action:0:versionNegotiation?", 28) == 0 &&
+           strstr(ws_msg, "\"versions\":[1]") != NULL);
     int sn = x2d_mta_build_ws_send_req(ws_msg, sizeof(ws_msg), "1880647605", "x2d1",
                                        "Hasselblad X2D", "X2D_0001.JPG", "image/jpeg", 24500000ULL);
     assert(sn > 0 && strncmp(ws_msg, "action:1:sendRequest?", 21) == 0 &&
@@ -160,7 +196,11 @@ static void test_bsa_uipc(void) {
     evt[0] = 0x11; evt[1] = 0x22; evt[2] = 0x33; evt[3] = 0x44; evt[4] = 0x55; evt[5] = 0x66;
     evt[0x104] = (uint8_t)(-58); /* RSSI = -58 dBm */
     evt[0x208] = 0x02;           /* BLE device */
-    const uint8_t oppo_ad[] = { 0x09, 0x16, 0x8A, 0x01, 0x12, 0x34, 0, 0, 0, 0 };
+    const uint8_t oppo_ad[] = {
+        0x11, 0x07, 0x89, 0x67, 0x45, 0x23, 0x81, 0x00, 0x00, 0x80,
+        0x00, 0x10, 0x00, 0x00, 0x31, 0x33, 0x00, 0x00,
+        0x09, 0x16, 0x0A, 0x01, 0x12, 0x34, 0, 0, 0, 0
+    };
     memcpy(evt + 0x116, oppo_ad, sizeof(oppo_ad));
 
     struct X2dBsaDiscEvent de;
@@ -193,6 +233,12 @@ static void test_bsa_uipc(void) {
     uint8_t mtu_b[X2D_BSA_BLE_CL_MTU_LEN];
     x2d_bsa_build_ble_cl_cfg_mtu(mtu_b, 5u, 247u);
     assert(x2d_bsa_get16(mtu_b) == 5u && x2d_bsa_get16(mtu_b + 2) == 247u);
+
+    uint8_t rd_b[X2D_BSA_BLE_CL_READ_LEN];
+    x2d_bsa_build_ble_cl_read(rd_b, 5u, 0x9955u, 0x9954u);
+    assert(x2d_bsa_get16(rd_b) == 5u && x2d_bsa_get16(rd_b + 8) == 0x9955u &&
+           rd_b[28] == 1u && x2d_bsa_get16(rd_b + 36) == 0x9954u &&
+           rd_b[0x84] == 0u && rd_b[0x85] == 0u);
 
     uint8_t wr_b[X2D_BSA_BLE_CL_WRITE_LEN];
     const char *js = "{\"ssid\":\"DIRECT-X2\"}";

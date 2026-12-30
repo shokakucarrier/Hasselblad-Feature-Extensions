@@ -1,7 +1,7 @@
 #pragma once
 #include "menu_discovery.hpp"
 namespace x2dui {
-enum class StockKind {ExposeScreen,ExposeIconText,ExposeProgress,ExposeViewModel,TextValueRow,MenuHeader,Photo,FramedImage,SettingsGeneric,TiledImage,MenuBoolSelector,PopupIconText,Popover,FramedItem,Touchpad};
+enum class StockKind {ExposeScreen,ExposeIconText,ExposeProgress,ExposeViewModel,TextValueRow,MenuHeader,Photo,FramedImage,SettingsGeneric,TiledImage,MenuBoolSelector,PopupIconText,Popover,FramedItem,Touchpad,ScaledImage};
 struct AbiMetaType {const void*iface;};
 struct StockProfile {
  void*(*allocate)(std::size_t);unsigned component_size;

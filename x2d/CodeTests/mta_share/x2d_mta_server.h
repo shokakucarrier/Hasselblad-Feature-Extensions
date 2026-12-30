@@ -212,6 +212,8 @@ struct X2dMtaServerCfg {
     unsigned    file_count;
     int         timeout_sec;
     volatile int *stop_flag;
+    void      (*on_progress)(void *ctx, uint8_t stage, uint8_t pct);
+    void       *progress_ctx;
 };
 
 static inline const char *x2d_basename(const char *path) {
@@ -219,8 +221,25 @@ static inline const char *x2d_basename(const char *path) {
     return s ? (s + 1) : path;
 }
 
+static inline const char *x2d_ci_strstr(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return hay;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i]) {
+            char a = p[i], b = needle[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) break;
+            ++i;
+        }
+        if (i == nlen) return p;
+    }
+    return NULL;
+}
+
 static inline int x2d_extract_http_header(const char *req, const char *key, char *out, size_t cap) {
-    const char *p = strstr(req, key);
+    const char *p = x2d_ci_strstr(req, key);
     if (!p) return 0;
     p += strlen(key);
     while (*p == ' ' || *p == '\t') ++p;
@@ -283,10 +302,10 @@ static inline void *x2d_ws_client_thread(void *arg) {
         x2d_conn_write_all(&a->conn, wbuf, (size_t)wn);
         printf("[x2d-mta] WS sent versionNegotiation\n"); fflush(stdout);
 
-        /* Brief non-blocking check for optional version ack, then immediately send sendRequest! */
+        /* Brief non-blocking check for optional version ack before sending sendRequest */
         struct pollfd pfd = { .fd = a->conn.fd, .events = POLLIN };
         uint8_t rx[1024];
-        if (poll(&pfd, 1, 150) > 0) {
+        if (poll(&pfd, 1, 350) > 0) {
             ssize_t rxn = x2d_conn_read(&a->conn, rx, sizeof(rx));
             if (rxn > 0) x2d_log_ws_client_frame(rx, rxn);
         }
@@ -299,6 +318,13 @@ static inline void *x2d_ws_client_thread(void *arg) {
             if (dn >= 4u && (strcmp(disp_name + dn - 4u, ".JPG") == 0 ||
                              strcmp(disp_name + dn - 4u, ".jpg") == 0)) {
                 mime = "image/jpeg";
+            } else if ((dn >= 4u && (strcmp(disp_name + dn - 4u, ".HIF") == 0 ||
+                                     strcmp(disp_name + dn - 4u, ".hif") == 0)) ||
+                       (dn >= 5u && (strcmp(disp_name + dn - 5u, ".HEIF") == 0 ||
+                                     strcmp(disp_name + dn - 5u, ".heif") == 0 ||
+                                     strcmp(disp_name + dn - 5u, ".HEIC") == 0 ||
+                                     strcmp(disp_name + dn - 5u, ".heic") == 0))) {
+                mime = "image/heif";
             } else {
                 mime = "application/octet-stream";
             }
@@ -309,14 +335,42 @@ static inline void *x2d_ws_client_thread(void *arg) {
         wn = x2d_ws_encode_text(jbuf, (size_t)jn, wbuf, sizeof(wbuf));
         x2d_conn_write_all(&a->conn, wbuf, (size_t)wn);
         printf("[x2d-mta] WS sent sendRequest: %s\n", jbuf); fflush(stdout);
+        if (a->cfg->on_progress) a->cfg->on_progress(a->cfg->progress_ctx, 3u /*WAITING_ACCEPT*/, 0u);
 
-        /* Keep WebSocket alive & log receiver accept/reject/progress frames until closed */
+        /* Keep WebSocket alive, reply to Ping with Pong, and detect receiver Reject/Cancel */
         for (int tries = 0; tries < 300; ++tries) {
             if (a->cfg->stop_flag && *a->cfg->stop_flag) break;
             if (poll(&pfd, 1, 1000) <= 0) continue;
             ssize_t rxn = x2d_conn_read(&a->conn, rx, sizeof(rx));
             if (rxn <= 0) break;
             x2d_log_ws_client_frame(rx, rxn);
+            uint8_t op = 0;
+            uint8_t dec[1024];
+            size_t dlen = 0;
+            if (x2d_ws_decode_frame(rx, (size_t)rxn, &op, dec, sizeof(dec) - 1u, &dlen) > 0) {
+                if (op == 0x9u && dlen <= 125u) {
+                    /* RFC 6455 Pong reply to keep long 3FR transfers alive */
+                    uint8_t pong[128];
+                    pong[0] = 0x8Au;
+                    pong[1] = (uint8_t)dlen;
+                    if (dlen > 0u) memcpy(pong + 2, dec, dlen);
+                    (void)x2d_conn_write_all(&a->conn, pong, 2u + dlen);
+                } else if (op == 0x8u) {
+                    break; /* Close frame */
+                } else if (op == 0x1u) {
+                    dec[dlen] = '\0';
+                    const char *msg = (const char *)dec;
+                    /* Receiver rejected (type:2) or cancelled (type:3) */
+                    if (strstr(msg, ":status?") &&
+                        (strstr(msg, "\"type\":2") || strstr(msg, "\"type\": 2") ||
+                         strstr(msg, "\"type\":3") || strstr(msg, "\"type\": 3"))) {
+                        printf("[x2d-mta] Receiver rejected/cancelled transfer\n");
+                        fflush(stdout);
+                        if (a->cfg->stop_flag) *(volatile int *)a->cfg->stop_flag = 1;
+                        break;
+                    }
+                }
+            }
         }
     }
     if (a->conn.ssl) a->conn.tls->SSL_free(a->conn.ssl);
@@ -410,8 +464,8 @@ static inline int x2d_mta_run_server(const struct X2dMtaServerCfg *cfg) {
         if (r > 0) {
             req[r] = '\0';
             char ws_key[96], tid[64];
-            if (strstr(req, "Upgrade: websocket") &&
-                x2d_extract_http_header(req, "Sec-WebSocket-Key:", ws_key, sizeof(ws_key))) {
+            if (x2d_ci_strstr(req, "upgrade: websocket") &&
+                x2d_extract_http_header(req, "sec-websocket-key:", ws_key, sizeof(ws_key))) {
                 struct X2dWsThreadArgs *wa = (struct X2dWsThreadArgs *)calloc(1, sizeof(*wa));
                 if (wa) {
                     wa->conn = conn;
@@ -441,7 +495,9 @@ static inline int x2d_mta_run_server(const struct X2dMtaServerCfg *cfg) {
                     struct timespec t0, t1;
                     clock_gettime(CLOCK_MONOTONIC, &t0);
                     uint64_t sent = 0;
+                    uint8_t last_pct = 255u;
                     int ok = 1;
+                    if (cfg->on_progress) cfg->on_progress(cfg->progress_ctx, 4u /*TRANSFERRING*/, 0u);
                     for (;;) {
                         if (cfg->stop_flag && *cfg->stop_flag) { ok = 0; break; }
                         int zn = x2d_zip_stream_read(&zs, io_buf, sizeof(io_buf));
@@ -449,6 +505,13 @@ static inline int x2d_mta_run_server(const struct X2dMtaServerCfg *cfg) {
                         if (zn == 0) break;
                         if (x2d_conn_write_all(&conn, io_buf, (size_t)zn) != 0) { ok = 0; break; }
                         sent += (uint64_t)zn;
+                        if (cfg->on_progress && zip_total > 0ULL) {
+                            uint8_t pct = (uint8_t)((sent * 99ULL) / zip_total);
+                            if (pct != last_pct) {
+                                last_pct = pct;
+                                cfg->on_progress(cfg->progress_ctx, 4u /*TRANSFERRING*/, pct);
+                            }
+                        }
                     }
                     clock_gettime(CLOCK_MONOTONIC, &t1);
                     double sec = (double)(t1.tv_sec - t0.tv_sec) +
@@ -475,6 +538,7 @@ static inline int x2d_mta_run_server(const struct X2dMtaServerCfg *cfg) {
                         printf("[x2d-mta] Streamed %llu bytes in %.2fs (%.1f MB/s)!\n",
                                (unsigned long long)sent, sec, mbps);
                         fflush(stdout);
+                        if (cfg->on_progress) cfg->on_progress(cfg->progress_ctx, 5u /*DONE*/, 100u);
                         /* Give receiver's MediaStore rename + WS status ack 1.5s before restoring AP */
                         struct timespec settle = { 1, 500000000L };
                         nanosleep(&settle, NULL);

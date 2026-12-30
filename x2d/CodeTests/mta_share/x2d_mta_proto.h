@@ -44,23 +44,26 @@ enum X2dMtaBrand {
 };
 
 static inline const char *x2d_mta_brand_name(uint8_t brand_id) {
-    switch (brand_id) {
-    case X2D_MTA_BRAND_OPPO:     return "OPPO";
-    case X2D_MTA_BRAND_REALME:   return "realme";
-    case X2D_MTA_BRAND_ONEPLUS:  return "OnePlus";
-    case X2D_MTA_BRAND_VIVO:     return "vivo";
-    case X2D_MTA_BRAND_XIAOMI:   return "Xiaomi";
-    case X2D_MTA_BRAND_BLACKSHK: return "BlackShark";
-    case X2D_MTA_BRAND_MEIZU:    return "Meizu";
-    case X2D_MTA_BRAND_SAMSUNG:  return "Samsung";
-    case X2D_MTA_BRAND_ZTE:      return "ZTE";
-    case X2D_MTA_BRAND_HISENSE:  return "Hisense";
-    case X2D_MTA_BRAND_ASUS:     return "ASUS";
-    case X2D_MTA_BRAND_LENOVO:   return "Lenovo";
-    case X2D_MTA_BRAND_HONOR:    return "Honor";
-    case X2D_MTA_BRAND_HUAWEI:   return "Huawei";
-    default:                     return "MTA-Device";
-    }
+    /* Official MTA Alliance 8-bit Brand ID table (calibrated against Android MTA / cattysend) */
+    if (brand_id == 11u) return "realme";
+    if (brand_id >= 10u && brand_id <= 19u) return "OPPO";
+    if (brand_id >= 20u && brand_id <= 29u) return "vivo";
+    if (brand_id == 32u) return "BlackShark";
+    if (brand_id >= 30u && brand_id <= 39u) return "Xiaomi";
+    if (brand_id >= 41u && brand_id <= 45u) return "OnePlus";
+    if (brand_id >= 50u && brand_id <= 59u) return "Meizu";
+    if (brand_id >= 60u && brand_id <= 69u) return "Nubia";
+    if (brand_id >= 70u && brand_id <= 75u) return "Samsung";
+    if (brand_id >= 80u && brand_id <= 89u) return "ZTE";
+    if (brand_id >= 90u && brand_id <= 95u) return "Smartisan";
+    if (brand_id >= 100u && brand_id <= 109u) return "Lenovo";
+    if (brand_id >= 110u && brand_id <= 119u) return "Motorola";
+    if (brand_id >= 120u && brand_id <= 129u) return "Nio";
+    if (brand_id >= 140u && brand_id <= 149u) return "Honor";
+    if (brand_id == 160u) return "ROG";
+    if (brand_id >= 161u && brand_id <= 169u) return "ASUS";
+    if (brand_id >= 170u && brand_id <= 179u) return "Hisense";
+    return "MTA-Device";
 }
 
 struct X2dMtaPeer {
@@ -68,6 +71,7 @@ struct X2dMtaPeer {
     uint8_t  bd_addr[6];
     int8_t   rssi;
     uint8_t  brand_id;
+    uint8_t  device_kind; /* 0=phone/default, 1=tablet, 2=laptop (parsed from BLE AD when present) */
     int      supports_5ghz;
     uint16_t sender_id;
     char     device_name[48];
@@ -80,11 +84,13 @@ static const uint8_t X2D_MTA_SVC_UUID128_LE[16] = {
 };
 
 /* Parse raw BLE EIR / Advertisement + Scan Response AD structures (up to 240 bytes from BSA).
- * Returns 1 if an MTA peer advertisement was recognized, 0 otherwise. */
+ * Requires the official MTA Service UUID (128-bit 00003331-0000-1000-8000-008123456789 or
+ * 16-bit 0x3331) to prevent false positives on unrelated nearby 0x01XX BLE beacons.
+ * Returns 1 if a valid MTA peer advertisement was recognized, 0 otherwise. */
 static inline int x2d_mta_parse_ble_ad(const uint8_t *ad, size_t ad_len,
                                        struct X2dMtaPeer *out) {
     if (!ad || !out) return 0;
-    int found_mta = out->is_mta;
+    int has_svc_3331 = out->is_mta;
 
     size_t pos = 0;
     while (pos < ad_len) {
@@ -99,36 +105,70 @@ static inline int x2d_mta_parse_ble_ad(const uint8_t *ad, size_t ad_len,
         if ((ad_type == 0x06u || ad_type == 0x07u) && val_len >= 16u) {
             for (size_t i = 0; i + 16u <= val_len; i += 16u) {
                 if (memcmp(val + i, X2D_MTA_SVC_UUID128_LE, 16u) == 0) {
-                    out->is_mta = 1;
                     out->supports_5ghz = 1;
-                    found_mta = 1;
+                    has_svc_3331 = 1;
                 }
             }
         } else if (ad_type == 0x16u && val_len >= 2u) {
-            /* AD Type 0x16: Service Data - 16-bit UUID */
+            /* AD Type 0x16: Service Data - 16-bit UUID.
+             * MTA v1 splits BLE discovery into two 0x16 Service Data records:
+             *   1) Primary Adv Identity (short, typically 6B): UUID 0x01XX / 0x1B1E
+             *   2) Scan Response Name (long, typically 27B):   UUID 0xFFFF / 0x0101 / 0x0204 / vendor-specific
+             * Distinguishing by payload length makes parsing vendor-agnostic across all MTA brands. */
             uint16_t uuid16 = (uint16_t)val[0] | ((uint16_t)val[1] << 8);
             const uint8_t *sd = val + 2u;
             size_t sd_len = val_len - 2u;
 
-            /* MTA Identity Service Data: UUID 0x01XX or HyperOS 0x1B1E (low byte = brand | 5GHz) */
-            if (((uuid16 & 0xFF00u) == 0x0100u || uuid16 == 0x1B1Eu) && sd_len >= 2u) {
+            if (uuid16 == X2D_MTA_SVC_UUID16) {
+                has_svc_3331 = 1;
+            } else if (sd_len >= 2u && sd_len <= 10u &&
+                       ((uuid16 & 0xFF00u) == 0x0100u || uuid16 == 0x1B1Eu)) {
+                /* Primary Advertisement Identity Service Data (typically 6 bytes).
+                 * High byte 0x01/0x1B = 5GHz capable; full 8-bit low byte = MTA brand_id. */
                 uint8_t low = (uint8_t)(uuid16 & 0xFFu);
-                out->brand_id = (uint8_t)(low & 0x7Fu);
-                if (uuid16 == 0x1B1Eu || (low & 0x80u)) out->supports_5ghz = 1;
+                out->brand_id = low;
+                if ((uuid16 & 0xFF00u) == 0x0100u || uuid16 == 0x1B1Eu) out->supports_5ghz = 1;
                 out->sender_id = (uint16_t)((sd[0] << 8) | sd[1]);
-                out->is_mta = 1;
-                found_mta = 1;
-            } else if (uuid16 == X2D_MTA_SVC_UUID16) {
-                out->is_mta = 1;
-                found_mta = 1;
-            } else if (uuid16 == X2D_MTA_ADV_NAME_UUID16 && sd_len >= 4u) {
-                /* Scan Response Name payload: [hdr0, hdr1, id_hi, id_lo, utf8_name...] */
-                size_t name_off = (sd_len > 10u && sd[0] == 0x00u) ? 10u : 4u;
+            } else if (sd_len >= 12u ||
+                       (uuid16 == X2D_MTA_ADV_NAME_UUID16 && sd_len >= 5u)) {
+                /* Scan Response Name payload (standard 27-byte MTA v1 layout):
+                 * - Standard (0xFFFF / 0x0101 / vendor 27B): [8B hdr, 2B id, 16B utf8..., \0/\t, 1B flag] (off=10)
+                 * - ColorOS (0x0204, 27B):                   [6B hex_id, 20B utf8..., \0/\t, 1B flag]    (off=6)
+                 * - Short legacy 0xFFFF (<12B):              [2B hdr, 2B id, utf8...]                    (off=4) */
+                if (sd_len >= 27u) {
+                    if (sd[sd_len - 1u] == 0x02u) out->device_kind = 1u;      /* tablet */
+                    else if (sd[sd_len - 1u] == 0x03u) out->device_kind = 2u; /* laptop */
+                }
+                size_t name_off = (uuid16 == 0x0204u) ? 6u
+                                : ((sd_len >= 26u || (sd_len > 10u && sd[0] == 0x00u)) ? 10u : 4u);
                 if (name_off < sd_len) {
-                    size_t nlen = sd_len - name_off;
-                    if (nlen >= sizeof(out->device_name)) nlen = sizeof(out->device_name) - 1u;
-                    memcpy(out->device_name, sd + name_off, nlen);
-                    out->device_name[nlen] = '\0';
+                    size_t max_len = sd_len - name_off;
+                    /* Exclude trailing 1-byte protocol trailer/flag (e.g. 0x01) */
+                    if (max_len > 1u && sd[sd_len - 1u] < 0x20u) max_len -= 1u;
+                    size_t nlen = 0;
+                    /* Stop at NUL or MTA truncation marker '\t' (0x09) / control chars */
+                    while (nlen < max_len && nlen + 1u < sizeof(out->device_name) &&
+                           sd[name_off + nlen] >= 0x20u) {
+                        ++nlen;
+                    }
+                    /* Trim any incomplete trailing UTF-8 sequence */
+                    while (nlen > 0u && (sd[name_off + nlen - 1u] & 0xC0u) == 0x80u) {
+                        size_t lead = nlen - 1u;
+                        while (lead > 0u && (sd[name_off + lead] & 0xC0u) == 0x80u) --lead;
+                        uint8_t b0 = sd[name_off + lead];
+                        size_t expect = ((b0 & 0xE0u) == 0xC0u) ? 2u
+                                      : (((b0 & 0xF0u) == 0xE0u) ? 3u
+                                      : (((b0 & 0xF8u) == 0xF0u) ? 4u : 1u));
+                        if (nlen - lead == expect) break;
+                        nlen = lead;
+                    }
+                    if (nlen > 0u && (sd[name_off + nlen - 1u] & 0xC0u) == 0xC0u) {
+                        --nlen; /* drop orphaned UTF-8 lead byte */
+                    }
+                    if (nlen > 0u) {
+                        memcpy(out->device_name, sd + name_off, nlen);
+                        out->device_name[nlen] = '\0';
+                    }
                 }
             }
         } else if ((ad_type == 0x02u || ad_type == 0x03u) && val_len >= 2u) {
@@ -136,10 +176,15 @@ static inline int x2d_mta_parse_ble_ad(const uint8_t *ad, size_t ad_len,
             for (size_t i = 0; i + 1u < val_len; i += 2u) {
                 uint16_t u16 = (uint16_t)val[i] | ((uint16_t)val[i + 1u] << 8);
                 if (u16 == X2D_MTA_SVC_UUID16) {
-                    out->is_mta = 1;
-                    found_mta = 1;
+                    has_svc_3331 = 1;
                 }
             }
+        } else if (ad_type == 0x19u && val_len >= 2u) {
+            /* Standard Bluetooth SIG GAP Appearance (category = top 10 bits) */
+            uint16_t app = (uint16_t)val[0] | ((uint16_t)val[1] << 8);
+            uint16_t cat = (uint16_t)(app >> 6);
+            if (cat == 2u) out->device_kind = 2u;      /* Generic Computer / Laptop (0x0080..0x00BF) */
+            else if (cat == 21u) out->device_kind = 1u;/* Generic Display / Tablet */
         } else if ((ad_type == 0x08u || ad_type == 0x09u) && val_len > 0u &&
                    out->device_name[0] == '\0') {
             /* Fallback: Standard BLE Shortened/Complete Local Name */
@@ -152,7 +197,11 @@ static inline int x2d_mta_parse_ble_ad(const uint8_t *ad, size_t ad_len,
         pos += 1u + (size_t)field_len;
     }
 
-    return found_mta;
+    if (has_svc_3331) {
+        out->is_mta = 1;
+        return 1;
+    }
+    return 0;
 }
 
 /* JSON string escaper for SSID/file names */
@@ -208,11 +257,12 @@ static inline int x2d_mta_build_p2p_json(char *out, size_t cap,
     return x2d_mta_build_p2p_json_freq(out, cap, sender_id_hex, ssid, psk, mac, port, 0);
 }
 
-/* Build MTA WebSocket action:0:versionNegotiation?<json> wire frame */
+/* Build MTA WebSocket action:0:versionNegotiation?<json> wire frame.
+ * Note: "versions" MUST be a JSON integer array [1] (ColorOS/vivo/Honor call getJSONArray). */
 static inline int x2d_mta_build_ws_version_neg(char *out, size_t cap) {
     if (!out || cap < 96) return -1;
     int n = snprintf(out, cap,
-                     "action:0:versionNegotiation?{\"version\":1,\"versions\":\"[1]\"}");
+                     "action:0:versionNegotiation?{\"version\":1,\"versions\":[1]}");
     return (n > 0 && (size_t)n < cap) ? n : -1;
 }
 

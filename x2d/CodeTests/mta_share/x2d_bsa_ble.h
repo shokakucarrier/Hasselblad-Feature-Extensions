@@ -257,6 +257,27 @@ static inline void x2d_bsa_build_ble_cl_dereg(uint8_t out[X2D_BSA_BLE_CL_DEREG_L
     out[1] = 0u;
 }
 
+/* BSA_BLE_CL_READ (0x06AC, 136 bytes, verified at bsa_sv_ble_hdlr 0x98f48 & 0x97dc0):
+ *   +0x00: u16 conn_id
+ *   +0x04: srvc_id (tBTA_GATT_SRVC_ID = 28B: tBT_UUID[20] at +4, is_primary at +28)
+ *   +0x20: char_id (tBTA_GATT_ID = 24B: tBT_UUID[20] at +32)
+ *   +0x84: u8 auth_req (0)
+ *   +0x85: u8 descr (0=characteristic) */
+#define X2D_BSA_BLE_CL_READ_LEN 136u
+static inline void x2d_bsa_build_ble_cl_read(uint8_t out[X2D_BSA_BLE_CL_READ_LEN],
+                                             uint16_t conn_id,
+                                             uint16_t srvc_uuid16, uint16_t char_uuid16) {
+    memset(out, 0, X2D_BSA_BLE_CL_READ_LEN);
+    x2d_bsa_put16(out + 0, conn_id);
+    x2d_bsa_put16(out + 4, 2u);
+    x2d_bsa_put16(out + 8, srvc_uuid16);
+    out[28] = 1u; /* is_primary = true */
+    x2d_bsa_put16(out + 32, 2u);
+    x2d_bsa_put16(out + 36, char_uuid16);
+    out[0x84] = 0u; /* auth_req = none */
+    out[0x85] = 0u; /* descr = false */
+}
+
 /* BSA_BLE_CL_WRITE (0x06AD, 396 bytes):
  *   +0: u16 conn_id
  *   +4: srvc_id (tBTA_GATT_SRVC_ID = 28B: tBT_UUID[20] at +4, inst_id at +24, pad[3], is_primary at +28, pad[3])

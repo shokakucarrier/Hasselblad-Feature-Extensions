@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include "x2d_bsa_ble.h"
+#include "x2d_mta_ipc.h"
 #include "x2d_mta_proto.h"
 #include "x2d_mta_server.h"
 
@@ -235,19 +236,25 @@ static int bsa_scan_mta(int fd, int sec, int show_all, const uint8_t *want_bda,
 static int bsa_gatt_write_p2p(int fd, const uint8_t bd_addr[6], const char *p2p_json,
                               int *paused_bt_app_out) {
     g_bsa_rx_len = 0;
+    uint8_t cfm[64];
+    uint16_t clen = 0;
+
+    /* BSA_BLE_ENABLE is scoped per BSA IPC socket connection; enable it on this fd first */
+    if (bsa_send_cmd(fd, X2D_BSA_OP_BLE_ENABLE, NULL, 0u) < 0) return -1;
+    (void)bsa_wait_msg(fd, (uint16_t)(X2D_BSA_CFM_FLAG | X2D_BSA_OP_BLE_ENABLE),
+                       cfm, sizeof(cfm), &clen, 3000);
+
     uint8_t reg_req[X2D_BSA_BLE_CL_REG_LEN];
     x2d_bsa_build_ble_cl_register(reg_req, 0x5242u);
     if (bsa_send_cmd(fd, X2D_BSA_OP_BLE_CL_REGISTER, reg_req, sizeof(reg_req)) < 0) return -1;
 
-    uint8_t cfm[64];
-    uint16_t clen = 0;
     if (bsa_wait_msg(fd, (uint16_t)(X2D_BSA_CFM_FLAG | X2D_BSA_OP_BLE_CL_REGISTER),
                      cfm, sizeof(cfm), &clen, 4000) < 0 || clen < 3u) {
         fprintf(stderr, "[x2d-mta] BSA_BLE_CL_REGISTER failed\n");
         return -1;
     }
     uint16_t reg_status = x2d_bsa_get16(cfm);
-    if (reg_status == 205u) {
+    if (reg_status == 205u || reg_status == 1601u) {
         /* bsa_server allows one BLE client owner at a time; pause stock bt_bsa_app briefly */
         (void)system("kill $(pidof bt_bsa_app) 2>/dev/null; true");
         if (paused_bt_app_out) *paused_bt_app_out = 1;
@@ -283,11 +290,13 @@ static int bsa_gatt_write_p2p(int fd, const uint8_t bd_addr[6], const char *p2p_
             connected = 1;
             break;
         }
-        sleep_ms(500);
+        fprintf(stderr, "[x2d-mta] BLE OPEN attempt %d failed (status=%u), refreshing scan...\n",
+                attempt, (unsigned)oev.status);
+        sleep_ms(300);
         if (attempt == 0) {
-            (void)bsa_send_cmd(fd, X2D_BSA_OP_BLE_ENABLE, NULL, 0u);
-            (void)bsa_wait_msg(fd, (uint16_t)(X2D_BSA_CFM_FLAG | X2D_BSA_OP_BLE_ENABLE),
-                               cfm, sizeof(cfm), &clen, 2000);
+            struct X2dMtaPeer tmp_peer;
+            memset(&tmp_peer, 0, sizeof(tmp_peer));
+            (void)bsa_scan_mta(fd, 2, 0, bd_addr, &tmp_peer);
         }
     }
     if (!connected) {
@@ -307,17 +316,36 @@ static int bsa_gatt_write_p2p(int fd, const uint8_t bd_addr[6], const char *p2p_
     (void)bsa_wait_msg(fd, (uint16_t)(X2D_BSA_CFM_FLAG | X2D_BSA_OP_BLE_CL_CACHE_LOAD),
                        evt_buf, sizeof(evt_buf), &elen, 2000);
 
-    /* Negotiate MTU=247 (0x46C9 arrives after GATT cache discovery completes) */
+    /* Negotiate MTU=247 first (waits for Bluedroid's initial GATT cache discovery, which
+     * takes ~10s on 100+ handle ColorOS/OnePlus phones, and avoids ATT READ_BLOB bugs). */
     uint8_t mtu_req[X2D_BSA_BLE_CL_MTU_LEN];
     x2d_bsa_build_ble_cl_cfg_mtu(mtu_req, oev.conn_id, 247u);
     (void)bsa_send_cmd(fd, X2D_BSA_OP_BLE_CL_CFG_MTU, mtu_req, sizeof(mtu_req));
-    (void)bsa_wait_msg(fd, X2D_BSA_EVT_BLE_CL_CFG_MTU, evt_buf, sizeof(evt_buf), &elen, 10000);
+    int mtu_rc = bsa_wait_msg(fd, X2D_BSA_EVT_BLE_CL_CFG_MTU, evt_buf, sizeof(evt_buf), &elen, 15000);
 
-    /* Populate Bluedroid GATT service cache before writing CHAR_P2P */
+    /* Populate Bluedroid GATT service cache before READ/WRITE */
     uint8_t srch_req[X2D_BSA_BLE_CL_SEARCH_LEN];
     x2d_bsa_build_ble_cl_search(srch_req, oev.conn_id, 0u);
     (void)bsa_send_cmd(fd, X2D_BSA_OP_BLE_CL_SEARCH, srch_req, sizeof(srch_req));
-    (void)bsa_wait_msg(fd, X2D_BSA_EVT_BLE_CL_SRCH_CMP, evt_buf, sizeof(evt_buf), &elen, 4000);
+    int srch_rc = bsa_wait_msg(fd, X2D_BSA_EVT_BLE_CL_SRCH_CMP, evt_buf, sizeof(evt_buf), &elen, 5000);
+
+    /* Read CHAR_STATUS (0x9954) before writing CHAR_P2P (0x9953):
+     * Required by official MTA spec & ColorOS OShare_BleServer to initialize per-peer deviceinfo. */
+    uint8_t rd_req[X2D_BSA_BLE_CL_READ_LEN];
+    x2d_bsa_build_ble_cl_read(rd_req, oev.conn_id, X2D_MTA_GATT_SVC_UUID16,
+                              X2D_MTA_CHAR_STATUS_UUID16);
+    int rd_rc = -1;
+    uint16_t rd_status = 999u, rd_len = 0u;
+    if (bsa_send_cmd(fd, X2D_BSA_OP_BLE_CL_READ, rd_req, sizeof(rd_req)) == 0) {
+        rd_rc = bsa_wait_msg(fd, X2D_BSA_EVT_BLE_CL_READ, evt_buf, sizeof(evt_buf), &elen, 4000);
+        if (rd_rc == 0 && elen >= 0x52u) {
+            rd_status = x2d_bsa_get16(evt_buf + 2);
+            rd_len = x2d_bsa_get16(evt_buf + 0x50);
+        }
+    }
+    printf("[x2d-mta] GATT prep: mtu_rc=%d search_rc=%d read9954_rc=%d(st=%u len=%u)\n",
+           mtu_rc, srch_rc, rd_rc, (unsigned)rd_status, (unsigned)rd_len);
+    fflush(stdout);
 
     uint8_t wr_req[X2D_BSA_BLE_CL_WRITE_LEN];
     size_t jlen = strlen(p2p_json);
@@ -467,9 +495,12 @@ static int switch_stock_ap_to_direct(const char *direct_ssid, const char *mac_st
     return restart_hostapd_with_recovery();
 }
 
-static void restore_stock_ap(void) {
+static void restore_stock_ap_ex(int restart_daemon) {
     FILE *bk = fopen("/tmp/x2d_hostapd_orig.conf", "r");
-    if (!bk) return;
+    if (!bk) {
+        if (!restart_daemon) (void)system("kill $(pidof hostapd) 2>/dev/null; true");
+        return;
+    }
     static char orig[4096];
     size_t n = fread(orig, 1, sizeof(orig) - 1u, bk);
     fclose(bk);
@@ -477,9 +508,17 @@ static void restore_stock_ap(void) {
     if (out) {
         fwrite(orig, 1, n, out);
         fclose(out);
-        (void)restart_hostapd_with_recovery();
     }
     unlink("/tmp/x2d_hostapd_orig.conf");
+    if (restart_daemon) {
+        (void)restart_hostapd_with_recovery();
+    } else {
+        (void)system("kill $(pidof hostapd) 2>/dev/null; true");
+    }
+}
+
+static void restore_stock_ap(void) {
+    restore_stock_ap_ex(1);
 }
 
 static void restore_bt_bsa_app(void) {
@@ -554,9 +593,12 @@ static void usage(const char *prog) {
             prog, prog, prog, prog);
 }
 
+static int run_daemon(void);
+
 static int run_cli(int argc, char **argv) {
     if (argc < 2) { usage(argv[0]); return 1; }
     const char *cmd = argv[1];
+    if (strcmp(cmd, "daemon") == 0) return run_daemon();
     const char *sock_path = X2D_BSA_SOCKET_PATH;
     int sec = 5, show_all = 0, use_tls = 1, custom_freq = 0, timeout_s = 60, pick_latest = 0;
     const char *latest_ext_up = ".JPG";
@@ -722,10 +764,849 @@ static int run_cli(int argc, char **argv) {
     return 1;
 }
 
+/* ---- Phase 2 Background Daemon Mode (Loopback UDP IPC on 127.0.0.1:48443) ---- */
+
+static uint64_t mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static int ci_contains(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i]) {
+            char a = p[i], b = needle[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) break;
+            ++i;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static uint8_t classify_device_kind(const char *name) {
+    if (!name || !*name) return X2D_MTA_DEV_PHONE;
+    if (ci_contains(name, "pad") || ci_contains(name, "tab") ||
+        strstr(name, "\xE5\xB9\xB3\xE6\x9D\xBF") != NULL) return X2D_MTA_DEV_TABLET;
+    if (ci_contains(name, "book") || ci_contains(name, "laptop") ||
+        ci_contains(name, "pc") || ci_contains(name, "mac") ||
+        ci_contains(name, "win") || ci_contains(name, "think") ||
+        strstr(name, "\xE7\x94\xB5\xE8\x84\x91") != NULL) return X2D_MTA_DEV_LAPTOP;
+    return X2D_MTA_DEV_PHONE;
+}
+
+static int regular_file_exists(const char *path) {
+    struct stat st;
+    return (path && path[0] && stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 1024);
+}
+
+static int probe_with_exts(const char *stem, int prefer_raw, char out[512]) {
+    /* Strip known image extension so prefer_raw switches cleanly; if only one format
+     * (JPG/HEIF-only or 3FR-only) exists on disk, fall back to whichever file exists. */
+    char base[512];
+    snprintf(base, sizeof(base), "%s", stem);
+    static const char *known_exts[] = {
+        ".HEIF", ".heif", ".HEIC", ".heic",
+        ".JPG", ".jpg", ".HIF", ".hif", ".3FR", ".3fr"
+    };
+    size_t blen = strlen(base);
+    for (size_t i = 0; i < sizeof(known_exts) / sizeof(known_exts[0]); ++i) {
+        size_t elen = strlen(known_exts[i]);
+        if (blen > elen && strcmp(base + blen - elen, known_exts[i]) == 0) {
+            base[blen - elen] = '\0';
+            break;
+        }
+    }
+    static const char *raw_first[] = {
+        ".3FR", ".3fr", ".JPG", ".jpg", ".HIF", ".hif", ".HEIF", ".heif", ".HEIC", ".heic"
+    };
+    static const char *std_first[] = {
+        ".JPG", ".jpg", ".HIF", ".hif", ".HEIF", ".heif", ".HEIC", ".heic", ".3FR", ".3fr"
+    };
+    const char *const *order = prefer_raw ? raw_first : std_first;
+    size_t count = prefer_raw ? (sizeof(raw_first) / sizeof(raw_first[0]))
+                              : (sizeof(std_first) / sizeof(std_first[0]));
+    for (size_t i = 0; i < count; ++i) {
+        snprintf(out, 512, "%s%s", base, order[i]);
+        if (regular_file_exists(out)) return 0;
+    }
+    if (regular_file_exists(stem)) {
+        snprintf(out, 512, "%s", stem);
+        return 0;
+    }
+    return -1;
+}
+
+/* Scan a single /mnt/media_rw/<vol> root (DCIM/<sub-dir>/<stem> or DCIM/<rel>) */
+static int probe_volume_root(const char *vol_path, const char *rel, const char *stem,
+                             int prefer_raw, char out[512]) {
+    char cand[512];
+    if (rel && rel[0]) {
+        snprintf(cand, sizeof(cand), "%s/DCIM/%s", vol_path, rel);
+        if (probe_with_exts(cand, prefer_raw, out) == 0) return 0;
+        snprintf(cand, sizeof(cand), "%s/%s", vol_path, rel);
+        if (probe_with_exts(cand, prefer_raw, out) == 0) return 0;
+    }
+    if (!stem || !stem[0]) return -1;
+    char dcim[512];
+    snprintf(dcim, sizeof(dcim), "%s/DCIM", vol_path);
+    DIR *d = opendir(dcim);
+    if (!d) return -1;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        snprintf(cand, sizeof(cand), "%s/%s/%s", dcim, de->d_name, stem);
+        if (probe_with_exts(cand, prefer_raw, out) == 0) {
+            closedir(d);
+            return 0;
+        }
+    }
+    closedir(d);
+    return -1;
+}
+
+/* Dynamically scan all mounted volumes under /mnt/media_rw (SSD + any CFexpress UUID/label).
+ * prefer_cfe: 1 = check non-ssd volumes (CFexpress) first; 0 = check ssd first. */
+static int scan_all_media_volumes(const char *rel, const char *stem, int prefer_cfe,
+                                  int prefer_raw, char out[512]) {
+    if (!prefer_cfe) {
+        if (probe_volume_root("/mnt/media_rw/ssd", rel, stem, prefer_raw, out) == 0) return 0;
+    }
+    DIR *m = opendir("/mnt/media_rw");
+    if (m) {
+        struct dirent *ve;
+        while ((ve = readdir(m)) != NULL) {
+            if (ve->d_name[0] == '.') continue;
+            if (strcmp(ve->d_name, "ssd") == 0) continue;
+            char vpath[256];
+            snprintf(vpath, sizeof(vpath), "/mnt/media_rw/%s", ve->d_name);
+            if (probe_volume_root(vpath, rel, stem, prefer_raw, out) == 0) {
+                closedir(m);
+                return 0;
+            }
+        }
+        closedir(m);
+    }
+    if (prefer_cfe) {
+        if (probe_volume_root("/mnt/media_rw/ssd", rel, stem, prefer_raw, out) == 0) return 0;
+    }
+    return -1;
+}
+
+/* Resolve playback reference (SSD or CFexpress) to a real file, respecting prefer_raw. */
+static int resolve_photo_path(const char *ref_in, int prefer_raw, char out[512]) {
+    out[0] = '\0';
+    if (!ref_in || !ref_in[0]) {
+        if (prefer_raw) {
+            if (find_latest_x2d_photo(out, ".3FR", ".3fr") == 0) return 0;
+            if (find_latest_x2d_photo(out, ".JPG", ".jpg") == 0) return 0;
+            return find_latest_x2d_photo(out, ".HIF", ".hif");
+        }
+        if (find_latest_x2d_photo(out, ".JPG", ".jpg") == 0) return 0;
+        if (find_latest_x2d_photo(out, ".HIF", ".hif") == 0) return 0;
+        return find_latest_x2d_photo(out, ".3FR", ".3fr");
+    }
+
+    /* Copy and strip any ?query, #fragment, or @tile suffix */
+    char clean[512];
+    snprintf(clean, sizeof(clean), "%s", ref_in);
+    for (char *q = clean; *q; ++q) {
+        if (*q == '?' || *q == '#' || *q == '@') { *q = '\0'; break; }
+    }
+    const char *p = clean;
+    if (strncmp(p, "file://", 7) == 0) p += 7;
+    if (p[0] == '/' && probe_with_exts(p, prefer_raw, out) == 0) return 0;
+
+    /* Strip Qt image provider prefixes: image://imagestorefull/ or image://imagestore/ */
+    if (strncmp(p, "image://", 8) == 0) {
+        p += 8;
+        const char *sl = strchr(p, '/');
+        if (sl) p = sl + 1;
+    }
+    while (*p == '/') ++p;
+
+    int prefer_cfe = 0;
+    const char *rel = p;
+    if (strncmp(p, "ssd/", 4) == 0 || strncmp(p, "internal/", 9) == 0) {
+        prefer_cfe = 0;
+        rel = strchr(p, '/') + 1;
+    } else if (strncmp(p, "cfe/", 4) == 0 || strncmp(p, "cfexpress/", 10) == 0 ||
+               strncmp(p, "emulated/", 9) == 0 || strncmp(p, "external/", 9) == 0 ||
+               strncmp(p, "card/", 5) == 0) {
+        prefer_cfe = 1;
+        rel = strchr(p, '/') + 1;
+    }
+    if (strncmp(rel, "DCIM/", 5) == 0) rel += 5;
+
+    const char *stem = strrchr(rel, '/');
+    stem = stem ? (stem + 1) : rel;
+    return scan_all_media_volumes(rel, stem, prefer_cfe, prefer_raw, out);
+}
+
+static int wlan0_ap_ready(void) {
+    char s[64] = "", p[64] = "";
+    int ch = read_stock_hostapd_creds(s, p);
+    if (ch <= 0 || !p[0]) return 0;
+    FILE *fp = fopen("/sys/class/net/wlan0/flags", "r");
+    if (!fp) return 0;
+    unsigned fl = 0;
+    int ok = (fscanf(fp, "%x", &fl) == 1 && (fl & 1u) != 0u);
+    fclose(fp);
+    return ok;
+}
+
+struct DaemonPeerEntry {
+    struct X2dMtaIpcPeer peer;
+    uint64_t             last_seen_ms;
+    int                  used;
+};
+
+struct DaemonState {
+    pthread_mutex_t        mu;
+    int                    active_session;
+    int                    want_scan;
+    int                    send_pending;
+    int                    req_prefer_raw;
+    int                    stop_requested;
+    int                    restore_ap_on_stop;
+    uint64_t               last_heartbeat_ms;
+    uint8_t                transfer_state;
+    uint8_t                progress_pct;
+    uint8_t                last_err;
+    uint8_t                active_bda[6];
+    uint8_t                req_bda[6];
+    char                   req_photo_ref[256];
+    char                   resolved_name[64];
+    struct DaemonPeerEntry peers[16];
+};
+
+static struct DaemonState g_daemon;
+
+static void daemon_on_progress(void *ctx, uint8_t stage, uint8_t pct) {
+    struct DaemonState *st = (struct DaemonState *)ctx;
+    pthread_mutex_lock(&st->mu);
+    st->transfer_state = stage;
+    st->progress_pct = pct;
+    pthread_mutex_unlock(&st->mu);
+}
+
+static void daemon_upsert_peer(struct DaemonState *st, const struct X2dMtaPeer *p, uint64_t now) {
+    pthread_mutex_lock(&st->mu);
+    int idx = -1, empty = -1;
+    uint64_t oldest_t = UINT64_MAX;
+    int oldest_i = 0;
+    for (int i = 0; i < 16; ++i) {
+        if (st->peers[i].used && memcmp(st->peers[i].peer.bd_addr, p->bd_addr, 6) == 0) {
+            idx = i;
+            break;
+        }
+        /* Deduplicate BLE RPA rotations: same brand + sender_id (or same non-empty name) */
+        if (st->peers[i].used && idx < 0 &&
+            ((p->sender_id != 0u && st->peers[i].peer.sender_id == p->sender_id &&
+              st->peers[i].peer.brand_id == p->brand_id) ||
+             (p->device_name[0] != '\0' && strcmp(st->peers[i].peer.name, p->device_name) == 0))) {
+            idx = i;
+        }
+        if (!st->peers[i].used && empty < 0) empty = i;
+        if (st->peers[i].used && st->peers[i].last_seen_ms < oldest_t) {
+            oldest_t = st->peers[i].last_seen_ms;
+            oldest_i = i;
+        }
+    }
+    if (idx < 0) idx = (empty >= 0) ? empty : oldest_i;
+    struct DaemonPeerEntry *e = &st->peers[idx];
+    int is_new = !e->used || memcmp(e->peer.bd_addr, p->bd_addr, 6) != 0;
+    if (is_new) memset(e, 0, sizeof(*e));
+    e->used = 1;
+    e->last_seen_ms = now;
+    memcpy(e->peer.bd_addr, p->bd_addr, 6);
+    if (p->brand_id != 0u || is_new) e->peer.brand_id = p->brand_id;
+    e->peer.rssi = p->rssi;
+    e->peer.supports_5ghz = (uint8_t)(p->supports_5ghz ? 1u : 0u);
+    if (p->sender_id != 0u || is_new) e->peer.sender_id = p->sender_id;
+    if (p->device_name[0] != '\0') {
+        snprintf(e->peer.name, sizeof(e->peer.name), "%s", p->device_name);
+    } else if (e->peer.name[0] == '\0') {
+        snprintf(e->peer.name, sizeof(e->peer.name), "%s", x2d_mta_brand_name(e->peer.brand_id));
+    }
+    if (p->device_kind != 0u) {
+        e->peer.device_kind = p->device_kind;
+    } else {
+        e->peer.device_kind = classify_device_kind(e->peer.name);
+    }
+    pthread_mutex_unlock(&st->mu);
+}
+
+static void daemon_prune_peers(struct DaemonState *st, uint64_t now) {
+    pthread_mutex_lock(&st->mu);
+    for (int i = 0; i < 16; ++i) {
+        if (st->peers[i].used && now > st->peers[i].last_seen_ms + 15000ULL) {
+            st->peers[i].used = 0;
+        }
+    }
+    pthread_mutex_unlock(&st->mu);
+}
+
+static int daemon_scan_cycle(struct DaemonState *st, const char *sock_path, int max_ms) {
+    int fd = bsa_connect(sock_path);
+    if (fd < 0) return -1;
+    uint8_t req[X2D_BSA_DISC_START_PAYLOAD_LEN];
+    x2d_bsa_build_disc_start_ble(req, 3u);
+    if (bsa_send_cmd(fd, X2D_BSA_OP_DISC_START, req, sizeof(req)) < 0) {
+        close(fd);
+        return -1;
+    }
+    uint8_t rx[4096];
+    size_t rx_len = 0;
+    int elapsed = 0;
+    while (!g_stop && elapsed < max_ms) {
+        pthread_mutex_lock(&st->mu);
+        int abort_now = (!st->want_scan || st->send_pending || st->stop_requested);
+        pthread_mutex_unlock(&st->mu);
+        if (abort_now) break;
+
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, 150);
+        if (pr < 0) break;
+        if (pr == 0) { elapsed += 150; continue; }
+        ssize_t n = read(fd, rx + rx_len, sizeof(rx) - rx_len);
+        if (n <= 0) break;
+        rx_len += (size_t)n;
+        size_t consumed = 0;
+        while (consumed < rx_len) {
+            uint16_t mid = 0, plen = 0;
+            const uint8_t *pl = NULL;
+            int fr = x2d_bsa_decode_frame(rx + consumed, rx_len - consumed, &mid, &pl, &plen);
+            if (fr < 0) { consumed = rx_len; break; }
+            if (fr == 0) break;
+            consumed += (size_t)fr;
+            if (mid == X2D_BSA_EVT_DISC_NEW) {
+                struct X2dBsaDiscEvent ev;
+                if (x2d_bsa_parse_disc_new_evt(pl, plen, &ev) == 0 && ev.eir_present) {
+                    struct X2dMtaPeer peer;
+                    memset(&peer, 0, sizeof(peer));
+                    memcpy(peer.bd_addr, ev.bd_addr, 6);
+                    peer.rssi = ev.rssi;
+                    if (x2d_mta_parse_ble_ad(ev.eir_data, sizeof(ev.eir_data), &peer)) {
+                        daemon_upsert_peer(st, &peer, mono_ms());
+                    }
+                }
+            } else if (mid == X2D_BSA_EVT_DISC_CMPL) {
+                elapsed = max_ms;
+                break;
+            }
+        }
+        if (consumed > 0) {
+            memmove(rx, rx + consumed, rx_len - consumed);
+            rx_len -= consumed;
+        }
+    }
+    (void)bsa_send_cmd(fd, X2D_BSA_OP_DISC_ABORT, NULL, 0u);
+    sleep_ms(250);
+    close(fd);
+    return 0;
+}
+
+static int daemon_ensure_ble_owner(int *paused_bt_out) {
+    if (paused_bt_out && *paused_bt_out) return 0;
+    if (system("pidof bt_bsa_app >/dev/null 2>&1") == 0) {
+        printf("[x2d-mta-d] Yielding bt_bsa_app for Share session\n");
+        fflush(stdout);
+        (void)system("kill $(pidof bt_bsa_app) 2>/dev/null; true");
+        if (paused_bt_out) *paused_bt_out = 1;
+        sleep_ms(500);
+        int fd = bsa_connect(X2D_BSA_SOCKET_PATH);
+        if (fd >= 0) {
+            uint8_t cfm[64];
+            uint16_t clen = 0;
+            g_bsa_rx_len = 0;
+            (void)bsa_send_cmd(fd, X2D_BSA_OP_BLE_ENABLE, NULL, 0u);
+            (void)bsa_wait_msg(fd, (uint16_t)(X2D_BSA_CFM_FLAG | X2D_BSA_OP_BLE_ENABLE),
+                               cfm, sizeof(cfm), &clen, 3000);
+            close(fd);
+        }
+    }
+    return 0;
+}
+
+static void *daemon_worker_fn(void *arg) {
+    (void)arg;
+    struct DaemonState *st = &g_daemon;
+    int ap_switched = 0;
+    int paused_bt = 0;
+    int wifi_seen_ready = 0;
+
+    while (!g_stop) {
+        pthread_mutex_lock(&st->mu);
+        int do_stop = st->stop_requested;
+        int restore_ap = st->restore_ap_on_stop;
+        int do_send = st->send_pending;
+        int prefer_raw = st->req_prefer_raw;
+        int do_scan = st->want_scan;
+        int active = st->active_session;
+        uint64_t hb = st->last_heartbeat_ms;
+        uint8_t target_bda[6];
+        char photo_ref[256];
+        memcpy(target_bda, st->req_bda, 6);
+        snprintf(photo_ref, sizeof(photo_ref), "%s", st->req_photo_ref);
+        if (do_send) {
+            st->send_pending = 0;
+            memcpy(st->active_bda, target_bda, 6);
+            st->transfer_state = X2D_MTA_ST_PREPARING;
+            st->progress_pct = 0u;
+            st->last_err = 0u;
+        }
+        pthread_mutex_unlock(&st->mu);
+
+        /* Safety watchdog: if GUI stops sending heartbeats for 10s, cleanly tear down */
+        if (active && !do_stop && hb > 0ULL && mono_ms() > hb + 10000ULL) {
+            do_stop = 1;
+            restore_ap = 1;
+        }
+
+        if (do_stop) {
+            if (ap_switched) {
+                restore_stock_ap_ex(restore_ap);
+                ap_switched = 0;
+            }
+            wifi_seen_ready = 0;
+            if (paused_bt) {
+                restore_bt_bsa_app();
+                paused_bt = 0;
+            }
+            pthread_mutex_lock(&st->mu);
+            st->active_session = 0;
+            st->want_scan = 0;
+            st->send_pending = 0;
+            st->stop_requested = 0;
+            st->transfer_state = X2D_MTA_ST_IDLE;
+            st->progress_pct = 0u;
+            memset(st->peers, 0, sizeof(st->peers));
+            pthread_mutex_unlock(&st->mu);
+            continue;
+        }
+
+        if (do_send) {
+            char resolved[512];
+            printf("[x2d-mta-d] SEND ref=\"%s\" raw=%d target=%02X:%02X:%02X:%02X:%02X:%02X\n",
+                   photo_ref, prefer_raw, target_bda[0], target_bda[1], target_bda[2],
+                   target_bda[3], target_bda[4], target_bda[5]);
+            fflush(stdout);
+            if (resolve_photo_path(photo_ref, prefer_raw, resolved) != 0) {
+                fprintf(stderr, "[x2d-mta-d] resolve_photo_path failed for \"%s\" (raw=%d)\n",
+                        photo_ref, prefer_raw);
+                pthread_mutex_lock(&st->mu);
+                st->transfer_state = X2D_MTA_ST_ERROR;
+                st->last_err = prefer_raw ? 7u : 1u; /* 7=no 3FR, 1=file not found */
+                pthread_mutex_unlock(&st->mu);
+                continue;
+            }
+            const char *bname = x2d_basename(resolved);
+            printf("[x2d-mta-d] Resolved photo: %s\n", resolved);
+            fflush(stdout);
+            pthread_mutex_lock(&st->mu);
+            snprintf(st->resolved_name, sizeof(st->resolved_name), "%s", bname);
+            pthread_mutex_unlock(&st->mu);
+
+            /* Wait up to 8s for X2D stock Wi-Fi AP to come up if just enabled by UI */
+            int wifi_ok = wlan0_ap_ready();
+            int waited_wifi = 0;
+            for (int w = 0; !wifi_ok && w < 40 && !g_stop; ++w) {
+                pthread_mutex_lock(&st->mu);
+                int abort_w = st->stop_requested;
+                pthread_mutex_unlock(&st->mu);
+                if (abort_w) break;
+                waited_wifi = 1;
+                sleep_ms(200);
+                wifi_ok = wlan0_ap_ready();
+            }
+            if (wifi_ok && waited_wifi) sleep_ms(500); /* allow wms post-init script to finish */
+            if (!wifi_ok) {
+                fprintf(stderr, "[x2d-mta-d] Wi-Fi AP not ready after wait\n");
+                pthread_mutex_lock(&st->mu);
+                st->transfer_state = X2D_MTA_ST_ERROR;
+                st->last_err = 2u; /* wifi not ready */
+                pthread_mutex_unlock(&st->mu);
+                continue;
+            }
+
+            char mac[24];
+            read_wlan0_mac(mac);
+            char auto_ssid[64] = "DIRECT-X2-Hasselblad";
+            char auto_psk[64] = "";
+            int stock_ch = read_stock_hostapd_creds(auto_ssid, auto_psk);
+            int ap_freq = ch_to_freq_mhz(stock_ch > 0 ? stock_ch : 149);
+            if (!ap_switched) {
+                if (!switch_stock_ap_to_direct("DIRECT-X2-Hasselblad", mac)) {
+                    fprintf(stderr, "[x2d-mta-d] switch_stock_ap_to_direct failed\n");
+                    pthread_mutex_lock(&st->mu);
+                    st->transfer_state = X2D_MTA_ST_ERROR;
+                    st->last_err = 3u; /* hostapd switch failed */
+                    pthread_mutex_unlock(&st->mu);
+                    continue;
+                }
+                ap_switched = 1;
+            }
+            daemon_ensure_ble_owner(&paused_bt);
+
+            struct ServerThreadArgs sargs;
+            memset(&sargs, 0, sizeof(sargs));
+            g_srv_stop = 0;
+            sargs.cfg.port = 8443u;
+            sargs.cfg.use_tls = 1;
+            sargs.cfg.task_id = "1880647605";
+            sargs.cfg.sender_id = "x2d1";
+            sargs.cfg.sender_name = "Hasselblad X2D";
+            sargs.cfg.file_paths[0] = resolved;
+            sargs.cfg.file_count = 1u;
+            sargs.cfg.timeout_sec = 75;
+            sargs.cfg.stop_flag = &g_srv_stop;
+            sargs.cfg.on_progress = daemon_on_progress;
+            sargs.cfg.progress_ctx = st;
+            sargs.rc = -1;
+
+            pthread_t sth;
+            if (pthread_create(&sth, NULL, server_thread_fn, &sargs) != 0) {
+                pthread_mutex_lock(&st->mu);
+                st->transfer_state = X2D_MTA_ST_ERROR;
+                st->last_err = 4u;
+                pthread_mutex_unlock(&st->mu);
+                continue;
+            }
+            sleep_ms(150);
+
+            pthread_mutex_lock(&st->mu);
+            st->transfer_state = X2D_MTA_ST_CONNECTING;
+            pthread_mutex_unlock(&st->mu);
+
+            int fd = bsa_connect(X2D_BSA_SOCKET_PATH);
+            int gatt_rc = -1;
+            if (fd >= 0) {
+                char p2p_json[512];
+                x2d_mta_build_p2p_json_freq(p2p_json, sizeof(p2p_json), "x2d1",
+                                            "DIRECT-X2-Hasselblad", auto_psk, mac, 8443u, ap_freq);
+                int pbt = 0;
+                gatt_rc = bsa_gatt_write_p2p(fd, target_bda, p2p_json, &pbt);
+                if (pbt) paused_bt = 1;
+                close(fd);
+            }
+            if (gatt_rc != 0) {
+                g_srv_stop = 1;
+                pthread_join(sth, NULL);
+                pthread_mutex_lock(&st->mu);
+                st->transfer_state = X2D_MTA_ST_ERROR;
+                st->last_err = 5u; /* ble gatt failed */
+                pthread_mutex_unlock(&st->mu);
+                continue;
+            }
+            pthread_join(sth, NULL);
+            pthread_mutex_lock(&st->mu);
+            if (sargs.rc == 0) {
+                st->transfer_state = X2D_MTA_ST_DONE;
+                st->progress_pct = 100u;
+                st->last_err = 0u;
+            } else if (!st->stop_requested) {
+                st->transfer_state = X2D_MTA_ST_ERROR;
+                st->last_err = 6u; /* transfer timeout/abort */
+            }
+            pthread_mutex_unlock(&st->mu);
+            continue;
+        }
+
+        if (do_scan) {
+            /* Prepare BLE owner + DIRECT-X2 AP ONCE at start of Share session (BEFORE scanning)
+             * so BCM43752 Wi-Fi/BT coex & bsa_server RPA cache are clean when user taps a phone. */
+            daemon_ensure_ble_owner(&paused_bt);
+            if (!ap_switched && wlan0_ap_ready()) {
+                if (!wifi_seen_ready) {
+                    wifi_seen_ready = 1;
+                    sleep_ms(600); /* allow wms post-init script to finish */
+                }
+                char mac[24];
+                read_wlan0_mac(mac);
+                if (switch_stock_ap_to_direct("DIRECT-X2-Hasselblad", mac)) {
+                    ap_switched = 1;
+                    printf("[x2d-mta-d] Pre-switched hostapd to DIRECT-X2-Hasselblad\n");
+                    fflush(stdout);
+                }
+            }
+            daemon_prune_peers(st, mono_ms());
+            daemon_scan_cycle(st, X2D_BSA_SOCKET_PATH, 2400);
+            daemon_prune_peers(st, mono_ms());
+            continue;
+        }
+
+        sleep_ms(120);
+    }
+
+    if (ap_switched) restore_stock_ap_ex(1);
+    if (paused_bt) restore_bt_bsa_app();
+    return NULL;
+}
+
+static void daemon_fill_resp(struct DaemonState *st, uint32_t seq, struct X2dMtaIpcResp *resp) {
+    memset(resp, 0, sizeof(*resp));
+    resp->magic = X2D_MTA_IPC_MAGIC;
+    resp->seq = seq;
+    resp->wifi_ready = (uint8_t)(wlan0_ap_ready() ? 1u : 0u);
+
+    pthread_mutex_lock(&st->mu);
+    resp->scanning = (uint8_t)(st->want_scan ? 1u : 0u);
+    resp->transfer_state = st->transfer_state;
+    resp->progress_pct = st->progress_pct;
+    resp->last_err = st->last_err;
+    memcpy(resp->active_bda, st->active_bda, 6);
+    snprintf(resp->resolved_name, sizeof(resp->resolved_name), "%s", st->resolved_name);
+
+    /* Collect and sort peers (strongest RSSI first; named devices get +12 dB bonus) */
+    struct X2dMtaIpcPeer tmp[16];
+    int scores[16];
+    unsigned cnt = 0;
+    for (int i = 0; i < 16; ++i) {
+        if (!st->peers[i].used) continue;
+        tmp[cnt] = st->peers[i].peer;
+        int named = (strcmp(tmp[cnt].name, "MTA-Device") != 0 && tmp[cnt].name[0] != '\0') ? 12 : 0;
+        scores[cnt] = (int)tmp[cnt].rssi + named;
+        ++cnt;
+    }
+    pthread_mutex_unlock(&st->mu);
+
+    for (unsigned i = 0; i < cnt; ++i) {
+        for (unsigned j = i + 1u; j < cnt; ++j) {
+            if (scores[j] > scores[i]) {
+                int ts = scores[i]; scores[i] = scores[j]; scores[j] = ts;
+                struct X2dMtaIpcPeer tp = tmp[i]; tmp[i] = tmp[j]; tmp[j] = tp;
+            }
+        }
+    }
+    if (cnt > X2D_MTA_IPC_MAX_PEERS) cnt = X2D_MTA_IPC_MAX_PEERS;
+    resp->peer_count = (uint8_t)cnt;
+    for (unsigned i = 0; i < cnt; ++i) resp->peers[i] = tmp[i];
+}
+
+static int run_daemon(void) {
+    FILE *lf = freopen("/tmp/x2d-mta.log", "w", stdout);
+    if (lf) {
+        (void)dup2(fileno(lf), STDERR_FILENO);
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        setvbuf(stderr, NULL, _IOLBF, 0);
+    }
+    printf("[x2d-mta-d] daemon starting on 127.0.0.1:%u\n", (unsigned)X2D_MTA_IPC_PORT);
+    fflush(stdout);
+    /* Recover stock hostapd.conf if a previous daemon exited unexpectedly mid-session */
+    if (access("/tmp/x2d_hostapd_orig.conf", R_OK) == 0) {
+        restore_stock_ap_ex(0);
+    }
+    memset(&g_daemon, 0, sizeof(g_daemon));
+    pthread_mutex_init(&g_daemon.mu, NULL);
+
+    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock < 0) { perror("socket"); return 1; }
+    int one = 1;
+    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons(X2D_MTA_IPC_PORT);
+    if (bind(sock, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        perror("bind(127.0.0.1:48443)");
+        close(sock);
+        return 1;
+    }
+
+    pthread_t wth;
+    if (pthread_create(&wth, NULL, daemon_worker_fn, NULL) != 0) {
+        close(sock);
+        return 1;
+    }
+
+    while (!g_stop) {
+        struct pollfd pfd = { .fd = sock, .events = POLLIN };
+        int pr = poll(&pfd, 1, 500);
+        if (pr <= 0) continue;
+
+        struct X2dMtaIpcReq req;
+        struct sockaddr_in peer_sa;
+        socklen_t peer_len = sizeof(peer_sa);
+        ssize_t n = recvfrom(sock, &req, sizeof(req), 0, (struct sockaddr *)&peer_sa, &peer_len);
+        if (n < (ssize_t)sizeof(req) || req.magic != X2D_MTA_IPC_MAGIC) continue;
+
+        uint64_t now = mono_ms();
+        pthread_mutex_lock(&g_daemon.mu);
+        if (req.cmd == X2D_MTA_CMD_STATUS) {
+            if (g_daemon.active_session) g_daemon.last_heartbeat_ms = now;
+        } else if (req.cmd == X2D_MTA_CMD_START_SCAN) {
+            g_daemon.active_session = 1;
+            g_daemon.want_scan = 1;
+            g_daemon.stop_requested = 0;
+            g_daemon.last_heartbeat_ms = now;
+            if (req.photo_ref[0]) {
+                snprintf(g_daemon.req_photo_ref, sizeof(g_daemon.req_photo_ref), "%.255s", req.photo_ref);
+            }
+        } else if (req.cmd == X2D_MTA_CMD_SEND) {
+            /* Single-shot: ignore if already transferring */
+            if (g_daemon.transfer_state != X2D_MTA_ST_PREPARING &&
+                g_daemon.transfer_state != X2D_MTA_ST_CONNECTING &&
+                g_daemon.transfer_state != X2D_MTA_ST_WAITING_ACCEPT &&
+                g_daemon.transfer_state != X2D_MTA_ST_TRANSFERRING) {
+                g_daemon.active_session = 1;
+                g_daemon.want_scan = 1;
+                g_daemon.stop_requested = 0;
+                g_daemon.last_heartbeat_ms = now;
+                memcpy(g_daemon.req_bda, req.target_bda, 6);
+                if (req.photo_ref[0]) {
+                    snprintf(g_daemon.req_photo_ref, sizeof(g_daemon.req_photo_ref), "%.255s", req.photo_ref);
+                }
+                g_daemon.req_prefer_raw = (req.flags & X2D_MTA_SEND_PREFER_RAW) ? 1 : 0;
+                g_daemon.send_pending = 1;
+            }
+        } else if (req.cmd == X2D_MTA_CMD_STOP) {
+            g_daemon.want_scan = 0;
+            g_daemon.send_pending = 0;
+            g_daemon.restore_ap_on_stop = (req.flags & X2D_MTA_STOP_RESTORE_AP) ? 1 : 0;
+            g_daemon.stop_requested = 1;
+            g_srv_stop = 1;
+        }
+        pthread_mutex_unlock(&g_daemon.mu);
+
+        struct X2dMtaIpcResp resp;
+        daemon_fill_resp(&g_daemon, req.seq, &resp);
+        (void)sendto(sock, &resp, sizeof(resp), 0, (struct sockaddr *)&peer_sa, peer_len);
+    }
+
+    g_srv_stop = 1;
+    pthread_join(wth, NULL);
+    close(sock);
+    return 0;
+}
+
+static int run_ipc_cli(int argc, char **argv) {
+    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock < 0) { perror("socket"); return 1; }
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons(X2D_MTA_IPC_PORT);
+
+    struct X2dMtaIpcReq req;
+    struct X2dMtaIpcResp resp;
+    uint32_t seq = 1u;
+
+    if (strcmp(argv[1], "ipc-scan") == 0) {
+        int sec = (argc >= 3) ? atoi(argv[2]) : 5;
+        if (sec < 1) sec = 1;
+        if (sec > 20) sec = 20;
+        memset(&req, 0, sizeof(req));
+        req.magic = X2D_MTA_IPC_MAGIC;
+        req.seq = seq++;
+        req.cmd = X2D_MTA_CMD_START_SCAN;
+        (void)sendto(sock, &req, sizeof(req), 0, (struct sockaddr *)&sa, sizeof(sa));
+        struct pollfd pfd = { .fd = sock, .events = POLLIN };
+        if (poll(&pfd, 1, 1000) > 0) (void)recv(sock, &resp, sizeof(resp), 0);
+
+        for (int i = 0; i < sec * 2; ++i) {
+            sleep_ms(500);
+            memset(&req, 0, sizeof(req));
+            req.magic = X2D_MTA_IPC_MAGIC;
+            req.seq = seq++;
+            req.cmd = X2D_MTA_CMD_STATUS;
+            (void)sendto(sock, &req, sizeof(req), 0, (struct sockaddr *)&sa, sizeof(sa));
+            if (poll(&pfd, 1, 1000) > 0 && recv(sock, &resp, sizeof(resp), 0) == (ssize_t)sizeof(resp)) {
+                printf("[ipc] t=%dms peers=%u wifi=%u st=%u\n", (i + 1) * 500,
+                       (unsigned)resp.peer_count, (unsigned)resp.wifi_ready, (unsigned)resp.transfer_state);
+                for (unsigned k = 0; k < resp.peer_count; ++k) {
+                    const struct X2dMtaIpcPeer *p = &resp.peers[k];
+                    printf("  #%u %02X:%02X:%02X:%02X:%02X:%02X brand=0x%02X(%s) 5G=%u id=0x%04X rssi=%d name=\"%s\"\n",
+                           k, p->bd_addr[0], p->bd_addr[1], p->bd_addr[2],
+                           p->bd_addr[3], p->bd_addr[4], p->bd_addr[5],
+                           (unsigned)p->brand_id, x2d_mta_brand_name(p->brand_id),
+                           (unsigned)p->supports_5ghz, (unsigned)p->sender_id, (int)p->rssi, p->name);
+                }
+                fflush(stdout);
+            }
+        }
+        memset(&req, 0, sizeof(req));
+        req.magic = X2D_MTA_IPC_MAGIC;
+        req.seq = seq++;
+        req.cmd = X2D_MTA_CMD_STOP;
+        req.flags = X2D_MTA_STOP_RESTORE_AP;
+        (void)sendto(sock, &req, sizeof(req), 0, (struct sockaddr *)&sa, sizeof(sa));
+        if (poll(&pfd, 1, 1000) > 0) (void)recv(sock, &resp, sizeof(resp), 0);
+        close(sock);
+        return 0;
+    }
+
+    if (strcmp(argv[1], "ipc-send") == 0 && argc >= 3) {
+        uint8_t bda[6];
+        if (parse_bd_addr(argv[2], bda) != 0) {
+            fprintf(stderr, "Bad BDA: %s\n", argv[2]);
+            close(sock);
+            return 1;
+        }
+        const char *ref = (argc >= 4) ? argv[3] : "";
+        int prefer_raw = (argc >= 5 && strcmp(argv[4], "--raw") == 0) ? 1 : 0;
+        memset(&req, 0, sizeof(req));
+        req.magic = X2D_MTA_IPC_MAGIC;
+        req.seq = seq++;
+        req.cmd = X2D_MTA_CMD_SEND;
+        if (prefer_raw) req.flags = X2D_MTA_SEND_PREFER_RAW;
+        memcpy(req.target_bda, bda, 6);
+        snprintf(req.photo_ref, sizeof(req.photo_ref), "%s", ref);
+        (void)sendto(sock, &req, sizeof(req), 0, (struct sockaddr *)&sa, sizeof(sa));
+        struct pollfd pfd = { .fd = sock, .events = POLLIN };
+        if (poll(&pfd, 1, 1000) > 0) (void)recv(sock, &resp, sizeof(resp), 0);
+
+        for (int i = 0; i < 120; ++i) {
+            sleep_ms(500);
+            memset(&req, 0, sizeof(req));
+            req.magic = X2D_MTA_IPC_MAGIC;
+            req.seq = seq++;
+            req.cmd = X2D_MTA_CMD_STATUS;
+            (void)sendto(sock, &req, sizeof(req), 0, (struct sockaddr *)&sa, sizeof(sa));
+            if (poll(&pfd, 1, 1000) > 0 && recv(sock, &resp, sizeof(resp), 0) == (ssize_t)sizeof(resp)) {
+                printf("[ipc-send] st=%u pct=%u err=%u file=\"%s\"\n",
+                       (unsigned)resp.transfer_state, (unsigned)resp.progress_pct,
+                       (unsigned)resp.last_err, resp.resolved_name);
+                fflush(stdout);
+                if (resp.transfer_state == X2D_MTA_ST_DONE ||
+                    resp.transfer_state == X2D_MTA_ST_ERROR) {
+                    break;
+                }
+            }
+        }
+        memset(&req, 0, sizeof(req));
+        req.magic = X2D_MTA_IPC_MAGIC;
+        req.seq = seq++;
+        req.cmd = X2D_MTA_CMD_STOP;
+        req.flags = X2D_MTA_STOP_RESTORE_AP;
+        (void)sendto(sock, &req, sizeof(req), 0, (struct sockaddr *)&sa, sizeof(sa));
+        if (poll(&pfd, 1, 1000) > 0) (void)recv(sock, &resp, sizeof(resp), 0);
+        close(sock);
+        return (resp.transfer_state == X2D_MTA_ST_DONE) ? 0 : 1;
+    }
+
+    close(sock);
+    return 1;
+}
+
 int main(int argc, char **argv) {
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
+
+    if (argc >= 2 && strcmp(argv[1], "daemon") == 0) {
+        return run_daemon();
+    }
+    if (argc >= 2 && (strcmp(argv[1], "ipc-scan") == 0 || strcmp(argv[1], "ipc-send") == 0)) {
+        return run_ipc_cli(argc, argv);
+    }
 
     if (argc >= 3 && strcmp(argv[1], "--from-file") == 0) {
         const char *cmd_path = argv[2];
