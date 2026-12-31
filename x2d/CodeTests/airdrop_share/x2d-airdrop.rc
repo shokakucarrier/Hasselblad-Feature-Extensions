@@ -1,0 +1,10 @@
+# X2D 100C: On-demand Apple AirDrop BLE Wake beacon helper (oneshot, disabled at boot).
+# Runs in u:r:shell:s0 so it can access /data/misc/bluetooth/bt-daemon-socket (bsa_server)
+# without starting at boot or affecting camera startup.
+service x2d-airdrop-ble /system/bin/x2d-airdrop ble-wake --duration 25 --log /data/local/tmp/x2d_ble.log
+    class main
+    user root
+    group root
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
