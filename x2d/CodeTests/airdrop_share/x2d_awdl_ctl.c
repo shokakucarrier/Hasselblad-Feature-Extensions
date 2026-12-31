@@ -8,7 +8,6 @@
  *   x2d_awdl_ctl <ifname> sniff <seconds> [mode]
  *   x2d_awdl_ctl <ifname> discover <seconds> [ch]
  */
-#define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
 #include <linux/if_ether.h>
@@ -99,9 +98,6 @@ typedef struct {
     uint8_t  batch_buf[7900];
     size_t   batch_len;
     uint32_t batch_cnt;
-    uint8_t  mmsg_frames[16][1520];
-    size_t   mmsg_lens[16];
-    uint32_t mmsg_cnt;
     uint64_t last_mgmt_reply_ms;
     uint8_t  awdl_profile;
 } discover_state_t;
@@ -138,46 +134,9 @@ static void disc_init_tx_opts(discover_state_t *ds, int pfd, const char *ifname)
     if (pr && pr[0]) ds->awdl_profile = (uint8_t)strtoul(pr, NULL, 0);
 }
 
-static void disc_net6_flush_mmsg(discover_state_t *ds) {
-    if (!ds || ds->mmsg_cnt == 0) return;
-    struct sockaddr_ll sll;
-    memset(&sll, 0, sizeof(sll));
-    sll.sll_family = AF_PACKET;
-    sll.sll_protocol = htons(X2D_AWDL_TX_ETHERTYPE);
-    sll.sll_ifindex = ds->ifindex;
-    sll.sll_halen = 6;
-    memset(sll.sll_addr, 0xFF, 6);
-    struct iovec iov[16];
-    struct mmsghdr msgs[16];
-    uint32_t total = ds->mmsg_cnt;
-    for (uint32_t i = 0; i < total; ++i) {
-        iov[i].iov_base = ds->mmsg_frames[i];
-        iov[i].iov_len = ds->mmsg_lens[i];
-        memset(&msgs[i], 0, sizeof(msgs[i]));
-        msgs[i].msg_hdr.msg_name = &sll;
-        msgs[i].msg_hdr.msg_namelen = sizeof(sll);
-        msgs[i].msg_hdr.msg_iov = &iov[i];
-        msgs[i].msg_hdr.msg_iovlen = 1;
-    }
-    uint32_t off = 0;
-    for (int tries = 0; tries < 4 && off < total; ++tries) {
-        int sent = sendmmsg(ds->pfd, msgs + off, total - off, MSG_DONTWAIT);
-        if (sent > 0) {
-            off += (uint32_t)sent;
-            continue;
-        }
-        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOBUFS) break;
-        usleep(200);
-    }
-    if (off < total) ds->tx_err_cnt += (total - off);
-    ds->mmsg_cnt = 0;
-}
-
 static void disc_net6_flush(void *user) {
     discover_state_t *ds = (discover_state_t *)user;
-    if (!ds) return;
-    if (ds->mmsg_cnt > 0) disc_net6_flush_mmsg(ds);
-    if (ds->batch_cnt == 0) return;
+    if (!ds || ds->batch_cnt == 0) return;
     x2d_ad2x_stats_t st;
     memset(&st, 0, sizeof(st));
     int rc = x2d_awdl_tx_batch(ds->ctl_fd, ds->ifname, ds->data_rspec,
@@ -201,24 +160,32 @@ static int disc_net6_tx(void *user, const uint8_t dst_mac[6], const uint8_t *ipv
     uint8_t dot11[1600];
     size_t flen = x2d_awdl_encap_ipv6(&ds->awdl, dst_mac, ipv6_pkt, ipv6_len, dot11, sizeof(dot11));
     if (flen == 0) return -1;
-    int is_bulk = (!(dst_mac[0] & 1U) && ipv6_len > 500U);
+    int is_bulk = (!(dst_mac[0] & 1U) && ipv6_len > 1000U);
     uint32_t rspec = is_bulk ? ds->data_rspec : X2D_AWDL_RSPEC_6M;
 
     /* Fast Data-Plane path: AF_PACKET EtherType 0x88B6 -> bcmdhd SDIO TX Glom -> wlc_sendpkt hook */
     if (ds->tx_mode == 0 && ds->pfd >= 0 && ds->ifindex > 0) {
-        if (ds->mmsg_cnt >= 16U) disc_net6_flush_mmsg(ds);
-        size_t elen = x2d_awdl_pack_tx88b6(ds->awdl.self_mac, rspec, dot11, flen,
-                                           ds->mmsg_frames[ds->mmsg_cnt],
-                                           sizeof(ds->mmsg_frames[0]));
+        uint8_t eth[1520];
+        size_t elen = x2d_awdl_pack_tx88b6(ds->awdl.self_mac, rspec, dot11, flen, eth, sizeof(eth));
         if (elen == 0) { ds->tx_err_cnt++; return -1; }
-        ds->mmsg_lens[ds->mmsg_cnt] = elen;
-        ds->mmsg_cnt++;
-        ds->tx_data_cnt++;
-        if (!is_bulk || ds->tx_pace_us > 0U || ds->mmsg_cnt >= 16U) {
-            disc_net6_flush_mmsg(ds);
-            if (is_bulk && ds->tx_pace_us > 0U) usleep(ds->tx_pace_us);
+        struct sockaddr_ll sll;
+        memset(&sll, 0, sizeof(sll));
+        sll.sll_family = AF_PACKET;
+        sll.sll_protocol = htons(X2D_AWDL_TX_ETHERTYPE);
+        sll.sll_ifindex = ds->ifindex;
+        sll.sll_halen = 6;
+        memset(sll.sll_addr, 0xFF, 6);
+        ssize_t n = -1;
+        for (int tries = 0; tries < 4; ++tries) {
+            n = sendto(ds->pfd, eth, elen, MSG_DONTWAIT, (struct sockaddr *)&sll, sizeof(sll));
+            if (n >= 0) break;
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOBUFS) break;
+            usleep(200);
         }
-        return (int)ipv6_len;
+        if (n < 0) ds->tx_err_cnt++;
+        ds->tx_data_cnt++;
+        if (is_bulk && ds->tx_pace_us > 0U) usleep(ds->tx_pace_us);
+        return n >= 0 ? (int)ipv6_len : -1;
     }
 
     if (ds->batch_max > 1U && is_bulk) {

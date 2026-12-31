@@ -117,7 +117,7 @@ static inline uint64_t x2d_tls6_now_ms(void) {
 static inline size_t x2d_tls6_win_cap_bytes(void) {
     static size_t s_cap = 0;
     if (s_cap == 0) {
-        s_cap = 262144U; /* 256 KB window for high-speed 0x88B6 SDIO TX Glom */
+        s_cap = 131072U; /* 128 KB sweet spot for BCM43752 raw TX lbuf ring */
         const char *env = getenv("X2D_AWDL_WIN_KB");
         if (env && env[0]) {
             unsigned long kb = strtoul(env, NULL, 0);
@@ -158,6 +158,7 @@ static inline void x2d_tls6_pump(x2d_tls6_t *t6, int wait_ms) {
         x2d_net6_tcp_send(t6->n6, tmp, (size_t)n);
         t6->tls_tx_bytes += (size_t)n;
         if (t6->last_rtx_ms == 0ULL) t6->last_rtx_ms = now;
+        break;
     }
     /* 1b. Retransmit unacked TCP window only when snd_una stalls without ACK progress */
     if (t6->n6 && t6->n6->tcp.tx_len > 0) {
