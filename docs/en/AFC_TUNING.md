@@ -1,6 +1,6 @@
-# AF-C Rev 21 Architecture, Revision History & Tuning Reference
+# AF-C Rev 28 Architecture, Revision History & Tuning Reference
 
-This document details the empirical findings, revision history (Rev 16 → Rev 21), control architecture, and 3-mode **Fast / Medium / Steady** tuning matrix behind the **Hasselblad X2D 100C (Firmware 4.2.0)** AF-C continuous servo engine, 60Hz 3D-Tracking system, and on-camera YOLO11n subject detection.
+This document details the empirical findings, revision history (Rev 16 → Rev 28), control architecture, and 3-mode **Fast / Medium / Steady** tuning matrix behind the **Hasselblad X2D 100C (Firmware 4.2.0)** AF-C continuous servo engine, 60Hz 3D-Tracking system, and on-camera YOLO11n subject detection.
 
 ---
 
@@ -15,16 +15,18 @@ All low-level hooks were verified through read-only disassembly of stock 4.2.0 b
 
 ---
 
-## 2. Revision History (Rev 16 → Rev 21)
+## 2. Revision History (Rev 16 → Rev 28)
 
 | Revision | Key Upgrades & Fixes |
 | --- | --- |
 | **Rev 16** | Landed 7-hook `libaaa.so` continuous servo: `_goto_peak_stage_refine_peak` in-flight motor retargeting, 60Hz sliding-window + $\alpha$-$\beta$ Z-axis velocity prediction with Lock-On coasting, high-confidence out-of-range 80% fast-jump, 1944×1248 zero-lens-motion passive ROI sharpness gating, APEX EV-neutral LiveView shutter floor, and motion-blur soft-gating; 60Hz 3D-Tracking gained 1D ego-motion pan pre-alignment and ROI lead. |
 | **Rev 17** | Added two-scale compact single-ROI expansion (≥ 8%×10%) for sparse IMX461 phase pixels on Face/Eye AF with unified PDAF-primary thresholds, auto-hid the redundant AF-C box on face lock/half-press, and enabled 3D-Tracking by default. |
 | **YOLO11n Subject Det** | Added on-camera NCNN FP16 YOLO11n (`libx2d_subject_det.so` + `subject_tracker_core.h`) for pets/birds and vehicles/aircraft: 2-scale SAHI-lite (Full-Frame + dynamic telephoto ROI crop), NEON bilinear letterbox, 1-thread `SCHED_IDLE` + cached 640×480 frame grab achieving **locked 60 FPS LiveView (0 dropped vsync)**, Face/Eye AF yield, and automatic RAM unload during MultiShot 400MP/1600MP. |
-| **Rev 18** | (1) Landed production on-camera **DFD (Depth-from-Defocus) blind-PDAF assist** ([afc_dfd.h](../../x2d/CodeTests/afc_observer/afc_dfd.h)) with `steps_per_fdelta`-adaptive prior, online $\kappa^2$ self-calibration, and auto lens-change reset; (2) Eliminated post-lock micro-twitching via quiet reversal deadband, `post_lock_ms` enforcement on stationary final lock, near-landing retarget suppression (`≤ 1.5 F-delta`), and full-sensor ISP `cur_fv` trust. |
+| **Rev 18** | (1) Landed production on-camera **DFD (Depth-from-Defocus) blind-PDAF assist** ([afc_dfd.h](../../x2d/src/afc_observer/afc_dfd.h)) with `steps_per_fdelta`-adaptive prior, online $\kappa^2$ self-calibration, and auto lens-change reset; (2) Eliminated post-lock micro-twitching via quiet reversal deadband, `post_lock_ms` enforcement on stationary final lock, near-landing retarget suppression (`≤ 1.5 F-delta`), and full-sensor ISP `cur_fv` trust. |
 | **Rev 19 / 20** | Root-caused and eliminated post-lock unidirectional PDAF drift: (1) Disabled unsupported 5-zone `pdaf_type3_append_roi`, restoring clean single-ROI + sparse Eye/Face compact expansion; (2) Added **anchor-based cumulative drift guard**, **frozen-PDAF detector** (`>= 6` identical non-zero defocus frames after lens motion → 1-shot CDAF rescue), stricter `hot_tracking` renewal, and tightened `isp_fv_sharp` veto (real ≥22% LiveView HF/LF drops are no longer masked by lagging ISP FV). |
 | **Rev 21** | **Redesigned 3-Mode AF-C Response (`Fast / Medium / Steady`)**: (1) Unified all core AF focus-drive parameters, settle frames, and LiveView shutter floor across all 3 modes (eliminating old Fast-mode wandering); (2) Differentiated Fast / Medium / Steady exclusively on **AF-C 3D-Tracking** and **YOLO Subject Detection confidence & anti-hijack hysteresis**, raising YOLO confidence floors and adding AF-acquire gating + primary-target stickiness. |
+| **Rev 22–27** | Added zero-lag shared-memory bus (`afc_bus.h`) direct PDAF ROI override (eliminating 2–3 frame IPC lag), continuous in-flight servo retargeting, smart Lock-On separating monotonic depth motion from sudden background jumps, and a 2-second per-frame trace blackbox (`afc_trace.h` → `/tmp/x2d-afc-trace.csv`). |
+| **Rev 28** | Organic hardware-coupled pipeline: 60Hz Kalman Z-axis tracker (`afc_kalman_z.h`), `alg_set_peak_range` CDAF coarse-scan firewall (`afc_servo_gate.h`), subject-core ROI clamping (`afc_spatial_roi.h`, removing legacy `libx2d_afc_roi.so`), and a host closed-loop virtual focus simulator (`x2d/src/afc_observer/sim/`). |
 
 ---
 
@@ -39,7 +41,7 @@ To eliminate Fast-mode post-lock wandering while preserving responsive PDAF-prim
 - **PDAF Confidence Gates**: `raw_conf >= 15` direct drive, `raw_conf >= 42` urgent fast-lane (2-frame confirmation removes single-frame cold-start noise triggers)
 - **Z-Axis Lead & In-Flight Servo**: `65 ms` 1st-order velocity feedforward (capped at `4.0 F-delta`), up to `3` in-flight retargets per run (`≥ 42 ms` gap, `≥ 2.2 F-delta` shift)
 
-### 3.2 Differentiated AF-C 3D-Tracking ([afc_tracker_core.h](../../x2d/CodeTests/afc_observer/afc_tracker_core.h))
+### 3.2 Differentiated AF-C 3D-Tracking ([afc_tracker_core.h](../../x2d/src/afc_observer/afc_tracker_core.h))
 
 | Parameter | Fast (0) | Medium (1) | Steady (2) | Practical Effect |
 | --- | --- | --- | --- | --- |
@@ -55,7 +57,7 @@ To eliminate Fast-mode post-lock wandering while preserving responsive PDAF-prim
 | Kinematic lead `lead_gain` | 0.80 | 0.65 | 0.40 | Fast leads aggressively; Steady minimizes turnaround overshoot |
 | YOLO re-anchor (hard / soft pull) | >3.2% / 50% | >3.8% / 38% | >4.6% / 25% | Fast snaps tightly to YOLO; Steady blends smoothly |
 
-### 3.3 Differentiated YOLO Subject Detection Confidence & Anti-Hijack ([subject_tracker_core.h](../../x2d/CodeTests/subject_det/subject_tracker_core.h))
+### 3.3 Differentiated YOLO Subject Detection Confidence & Anti-Hijack ([subject_tracker_core.h](../../x2d/src/subject_det/subject_tracker_core.h))
 
 | Parameter | Fast (0) | Medium (1) | Steady (2) | Practical Effect |
 | --- | --- | --- | --- | --- |
@@ -72,11 +74,11 @@ To eliminate Fast-mode post-lock wandering while preserving responsive PDAF-prim
 
 ## 4. Custom C11 / C++ Core Algorithms
 
-- **3D Visual Subject Tracker ([afc_tracker_core.h](../../x2d/CodeTests/afc_observer/afc_tracker_core.h))**: Staple/DAT 3D YCbCr foreground/background color posterior histograms + $O(1)$ integral-image lookup + chroma-separability weighting; Hann-windowed multi-channel (luma + Sobel gradient) Wiener-regularized ZNCC with anchor/adaptive blending; $\alpha$-$\beta$ velocity prediction, One-Euro smoothing, 1D projection ego-motion pan pre-alignment, and stride-3 branch-and-bound pruning.
-- **On-Camera YOLO11n Subject Detection ([x2d_subject_det.cpp](../../x2d/CodeTests/subject_det/x2d_subject_det.cpp), [subject_tracker_core.h](../../x2d/CodeTests/subject_det/subject_tracker_core.h))**: Single-threaded NCNN FP16 worker under Linux `SCHED_IDLE` + `nice +19`, NEON bilinear letterbox, adaptive 288px idle / 256px AF-C input, 2-scale SAHI-lite distant zoom, fused into the 60Hz 3D tracker; zero-overhead yield when Face/Eye AF is active and automatic RAM unload during MultiShot.
-- **On-Camera DFD Assist ([afc_dfd.h](../../x2d/CodeTests/afc_observer/afc_dfd.h))**: Uses two-frame sharpness delta with `steps_per_fdelta`-adaptive prior and online $\kappa^2$ self-calibration to estimate focus direction/step in blind-PDAF regions, auto-resetting on lens swaps.
-- **Zero-Lens-Motion Passive Sharpness & Anti-Drift Guards ([afc_roi_sharpness.h](../../x2d/CodeTests/afc_observer/afc_roi_sharpness.h), [afc_phase_policy.h](../../x2d/CodeTests/afc_observer/afc_phase_policy.h))**: Exposure-invariant HF/LF ratio + luma-normalized SML + motion-blur soft-gating, paired with anchor cumulative drift and frozen-PDAF detection.
-- **APEX Exposure-Conserving LiveView Shutter Floor ([afc_ae_policy.h](../../x2d/CodeTests/afc_observer/afc_ae_policy.h))**: Equal-and-opposite LiveView shutter speed increase and pure analog gain compensation ($B_v = A_v + T_v - S_v$) quantized to 50Hz/60Hz anti-flicker harmonics; still capture exposure and EVF brightness remain 100% untouched.
+- **3D Visual Subject Tracker ([afc_tracker_core.h](../../x2d/src/afc_observer/afc_tracker_core.h))**: Staple/DAT 3D YCbCr foreground/background color posterior histograms + $O(1)$ integral-image lookup + chroma-separability weighting; Hann-windowed multi-channel (luma + Sobel gradient) Wiener-regularized ZNCC with anchor/adaptive blending; $\alpha$-$\beta$ velocity prediction, One-Euro smoothing, 1D projection ego-motion pan pre-alignment, and stride-3 branch-and-bound pruning.
+- **On-Camera YOLO11n Subject Detection ([x2d_subject_det.cpp](../../x2d/src/subject_det/x2d_subject_det.cpp), [subject_tracker_core.h](../../x2d/src/subject_det/subject_tracker_core.h))**: Single-threaded NCNN FP16 worker under Linux `SCHED_IDLE` + `nice +19`, NEON bilinear letterbox, adaptive 288px idle / 256px AF-C input, 2-scale SAHI-lite distant zoom, fused into the 60Hz 3D tracker; zero-overhead yield when Face/Eye AF is active and automatic RAM unload during MultiShot.
+- **On-Camera DFD Assist ([afc_dfd.h](../../x2d/src/afc_observer/afc_dfd.h))**: Uses two-frame sharpness delta with `steps_per_fdelta`-adaptive prior and online $\kappa^2$ self-calibration to estimate focus direction/step in blind-PDAF regions, auto-resetting on lens swaps.
+- **Zero-Lens-Motion Passive Sharpness & Anti-Drift Guards ([afc_roi_sharpness.h](../../x2d/src/afc_observer/afc_roi_sharpness.h), [afc_phase_policy.h](../../x2d/src/afc_observer/afc_phase_policy.h))**: Exposure-invariant HF/LF ratio + luma-normalized SML + motion-blur soft-gating, paired with anchor cumulative drift and frozen-PDAF detection.
+- **APEX Exposure-Conserving LiveView Shutter Floor ([afc_ae_policy.h](../../x2d/src/afc_observer/afc_ae_policy.h))**: Equal-and-opposite LiveView shutter speed increase and pure analog gain compensation ($B_v = A_v + T_v - S_v$) quantized to 50Hz/60Hz anti-flicker harmonics; still capture exposure and EVF brightness remain 100% untouched.
 
 ---
 
@@ -98,9 +100,9 @@ Informed by 191 real AF-C HAF runs in `cam.log` and `libaaa.so` disassembly, Rev
 2. **27 Unwanted CDAF Coarse Scans (`TRACE B`, 14.1% of runs)**: Hooks `alg_set_peak_range` (GOT `0x1dda00`) to force `range_conf = 0` whenever genuine CDAF rescue is inactive, eliminating spurious `+148`-step coarse scans.
 3. **Handheld `bg_jump_risk` Deadlock (`TRACE C`)**: Tightens `pan_recent` to `imu_level >= 2 || gmv_level >= 2 || xy_pan_active || frame_motion >= 95` and tracks candidate confirmation via continuous 60 Hz `kz.cand_streak` (never reset by `haf_idle`).
 4. **Legacy `libx2d_afc_roi.so` 4x Background Inflation**: Removes `libx2d_afc_roi.so` from `camera-service.rc` preload; `afc_spatial_roi.h` drives zero-lag bus-direct PDAF ROIs capped at `0.11 x 0.13` (`77.1%` area reduction).
-5. **0.22-Frame Slew Skew & ISP Pipeline Lag**: Modularizes freestanding zero-`libm` headers [afc_spatial_roi.h](../../x2d/CodeTests/afc_observer/afc_spatial_roi.h), [afc_kalman_z.h](../../x2d/CodeTests/afc_observer/afc_kalman_z.h), and [afc_servo_gate.h](../../x2d/CodeTests/afc_observer/afc_servo_gate.h), paired with bounded 28 ms ISP-lag predictive zero-crossing triggers and CDAF-scoped bias recording.
+5. **0.22-Frame Slew Skew & ISP Pipeline Lag**: Modularizes freestanding zero-`libm` headers [afc_spatial_roi.h](../../x2d/src/afc_observer/afc_spatial_roi.h), [afc_kalman_z.h](../../x2d/src/afc_observer/afc_kalman_z.h), and [afc_servo_gate.h](../../x2d/src/afc_observer/afc_servo_gate.h), paired with bounded 28 ms ISP-lag predictive zero-crossing triggers and CDAF-scoped bias recording.
 
-**Closed-Loop Virtual Focus Simulator ([run_afc_benchmark.py](../../x2d/CodeTests/afc_observer/sim/run_afc_benchmark.py))**: Calibrated to XCD STM physics (`spf = 6.3168`, `36 ms` deadtime, 2-frame exposure lag, `0.22`-frame slew skew) and runs 8 automated scenarios (`AFC_SIM_BENCHMARK_PASS`, `cdaf=0` across all scenarios) during every `scripts/build_x2d_payload.py` build.
+**Closed-Loop Virtual Focus Simulator ([run_afc_benchmark.py](../../x2d/src/afc_observer/sim/run_afc_benchmark.py))**: Calibrated to XCD STM physics (`spf = 6.3168`, `36 ms` deadtime, 2-frame exposure lag, `0.22`-frame slew skew) and runs 8 automated scenarios (`AFC_SIM_BENCHMARK_PASS`, `cdaf=0` across all scenarios) during every `scripts/build_x2d_payload.py` build.
 
 ---
 

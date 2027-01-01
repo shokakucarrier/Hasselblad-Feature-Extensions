@@ -90,6 +90,7 @@ KNOWN_PAYLOAD_FILES: Dict[str, Tuple[str, str]] = {
     "libx2d_quarter_native.so": ("/system/lib64/libx2d_quarter_native.so", "644"),
     "x2d-native-flow": ("/system/bin/x2d-native-flow", "755"),
     "x2d-esflash": ("/system/bin/x2d-esflash", "755"),
+    "x2d-mta": ("/system/bin/x2d-mta", "755"),
     "inputs_pixel": ("/system/bin/x2d-pixel-overclock/inputs", "755"),
     "inputs_disk400": ("/system/bin/x2d-native-disk400/inputs", "755"),
     "merge16": ("/system/bin/x2d-multi-resolution/merge16", "755"),
@@ -126,10 +127,24 @@ service x2d-esflash /system/bin/x2d-esflash
     oneshot
 """
 
+X2D_MTA_RC = """# X2D 100C: Mutual Transmission Alliance (MTA) + Apple AirDrop unified sender daemon.
+# Runs in u:r:shell:s0 so it can access /data/misc/bluetooth/bt-daemon-socket (bsa_server)
+# while staying completely idle (0% CPU) until camera-gui opens the Playback Share page.
+service x2d-mta /system/bin/x2d-mta daemon
+    class main
+    user root
+    group root
+    seclabel u:r:shell:s0
+"""
+
 UI_SVG_ASSETS: Dict[str, str] = {
     "stack.svg": "/system/etc/x2d-pixel-overclock/stack.svg",
     "stack-disabled.svg": "/system/etc/x2d-pixel-overclock/stack-disabled.svg",
     "multishot.svg": "/system/etc/x2d-pixel-overclock/multishot.svg",
+    "ic_mta_share.svg": "/system/etc/x2d-pixel-overclock/ic_mta_share.svg",
+    "ic_mta_phone.svg": "/system/etc/x2d-pixel-overclock/ic_mta_phone.svg",
+    "ic_mta_tablet.svg": "/system/etc/x2d-pixel-overclock/ic_mta_tablet.svg",
+    "ic_mta_laptop.svg": "/system/etc/x2d-pixel-overclock/ic_mta_laptop.svg",
 }
 
 
@@ -1657,6 +1672,9 @@ def plan_install_operations(
         if "/system/bin/x2d-esflash" in installed_remotes or "/system/bin/x2d-esflash" in existing_files:
             add_virtual("/system/etc/init/x2d-esflash.rc", "644", X2D_ESFLASH_RC.encode("utf-8"))
 
+        if "/system/bin/x2d-mta" in installed_remotes or "/system/bin/x2d-mta" in existing_files:
+            add_virtual("/system/etc/init/x2d-mta.rc", "644", X2D_MTA_RC.encode("utf-8"))
+
     legacy_all = set(LEGACY_SHUTTER_FILES)
     try:
         legacy_all |= set(load_stock_manifest().get("legacy_removed_files", ()))
@@ -1685,6 +1703,86 @@ def plan_install_operations(
             "REMOVE": len(removals),
         },
     }
+
+
+def apply_awdl_fw_patch(stock_bytes: bytes, patch_doc: Dict[str, object]) -> bytes:
+    """Apply deterministic JSON byte-delta patch to stock BCM43752A2 firmware (zero blob redistribution)."""
+    exp_size = int(patch_doc["file_size"])
+    if len(stock_bytes) != exp_size:
+        raise RuntimeError(f"原厂 Wi-Fi 固件大小不匹配: {len(stock_bytes)} != {exp_size}")
+    stock_sha = _sha256_bytes(stock_bytes)
+    if stock_sha != patch_doc["stock_sha256"]:
+        raise RuntimeError(f"原厂 Wi-Fi 固件 SHA-256 不匹配: {stock_sha[:16]} != {str(patch_doc['stock_sha256'])[:16]}")
+    buf = bytearray(stock_bytes)
+    for ch in patch_doc["chunks"]:
+        off = int(ch["offset"])
+        orig = bytes.fromhex(ch["orig_hex"])
+        repl = bytes.fromhex(ch["patch_hex"])
+        if len(orig) != len(repl) or bytes(buf[off:off + len(orig)]) != orig:
+            raise RuntimeError(f"Wi-Fi 固件偏移 0x{off:x} 原厂字节校验失败")
+        buf[off:off + len(repl)] = repl
+    out = bytes(buf)
+    out_sha = _sha256_bytes(out)
+    if out_sha != patch_doc["patched_sha256"]:
+        raise RuntimeError(f"补丁后 Wi-Fi 固件 SHA-256 校验失败: {out_sha[:16]}")
+    return out
+
+
+def _find_awdl_fw_patch_file(payload_dir: Path) -> Optional[Path]:
+    for cand in (
+        payload_dir / "assets" / "fw_bcm43752a2_awdl.patch.json",
+        ROOT / "x2d" / "assets" / "fw_bcm43752a2_awdl.patch.json",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def install_awdl_hotload_fw(adb: AdbClient, payload_dir: Path, dry_run: bool = False) -> bool:
+    """
+    Generate & install Route 2 AWDL Wi-Fi hot-load firmware into /data/misc/wifi/fw_bcm43752a2_ag.bin
+    by patching the camera's own read-only /vendor/firmware/fw_bcm43752a2_ag.bin on host.
+    Never touches /vendor or /system; fully reversible on reboot or uninstall.
+    """
+    patch_path = _find_awdl_fw_patch_file(payload_dir)
+    if not patch_path:
+        return True
+    patch_doc = json.loads(patch_path.read_text(encoding="utf-8"))
+    stock_remote = str(patch_doc["target_stock_path"])
+    dst_remote = str(patch_doc["install_hotload_path"])
+    want_sha = str(patch_doc["patched_sha256"])
+
+    _, out_lines = run_priv_cmds(adb, [f"sha256sum {dst_remote} 2>/dev/null || echo MISSING"])
+    cur_line = out_lines[0].strip() if out_lines else ""
+    if want_sha in cur_line:
+        print(green(f"  ✓ AirDrop Route 2 热加载 Wi-Fi 固件已是最新 ({dst_remote})"))
+        return True
+    if dry_run:
+        act = "CREATE" if "MISSING" in cur_line else "UPDATE"
+        print(f"    [{green(act) if act == 'CREATE' else yellow(act)}] {dst_remote} (Route 2 AWDL 热加载固件, 从原厂 {stock_remote} 本地实时生成)")
+        return True
+
+    with tempfile.TemporaryDirectory(prefix="x2d_awdl_fw_") as td:
+        td_p = Path(td)
+        local_stock = td_p / "stock_fw.bin"
+        local_patched = td_p / "patched_fw.bin"
+        tmp_remote = "/data/local/tmp/x2d_stock_fw.bin"
+        run_priv_cmds(adb, [f"cp {stock_remote} {tmp_remote} && chmod 644 {tmp_remote}"])
+        ok_pull = adb.pull(tmp_remote, local_stock)
+        run_priv_cmds(adb, [f"rm -f {tmp_remote}; true"])
+        if not ok_pull or not local_stock.is_file():
+            print(yellow(f"  ! 提示: 未能读取原厂 Wi-Fi 固件 {stock_remote}，跳过 AirDrop Route 2 热加载固件安装"))
+            return False
+        patched_bytes = apply_awdl_fw_patch(local_stock.read_bytes(), patch_doc)
+        local_patched.write_bytes(patched_bytes)
+        staged = "/data/local/tmp/x2d_awdl_fw.bin"
+        adb.push(local_patched, staged)
+        run_priv_cmds(adb, [
+            f"mkdir -p /data/misc/wifi && cp {staged} {dst_remote}.tmp && chmod 644 {dst_remote}.tmp && mv -f {dst_remote}.tmp {dst_remote} && rm -f {staged} && sync",
+            f"sha256sum {dst_remote}",
+        ])
+    print(green(f"  ✓ 已生成并安装 AirDrop Route 2 热加载 Wi-Fi 固件 -> {dst_remote} (原厂 /vendor 零改动)"))
+    return True
 
 
 def op_simulate_stock_dry_run(payload_dir: Path) -> bool:
@@ -1850,6 +1948,7 @@ def op_install(
         ({it["remote"] for it in items} | set(UI_SVG_ASSETS.values()) | {
             "/system/etc/x2d-feature-mask",
             "/system/etc/init/x2d-esflash.rc",
+            "/system/etc/init/x2d-mta.rc",
             "/system/etc/init/camera-service.rc",
             "/system/etc/init/camera-gui.rc",
             "/system/etc/init/camera-storage.rc",
@@ -1901,12 +2000,16 @@ def op_install(
         print(f"    [{tag}] {w['remote']} (mode={w['mode']}, {w['size']} B, sha256={str(w['sha256'])[:12]}...)")
     for rem in removals:
         print(f"    [{red('REMOVE')}] {rem}")
-    if not writes_to_apply and not removals:
-        print(green("    ✓ 相机当前软件状态已与目标补丁完全一致，无需写入任何文件！"))
+    if dry_run:
+        if "/system/bin/x2d-mta" in plan["projected_files"]:
+            install_awdl_hotload_fw(adb, payload_dir, dry_run=True)
+        print(green("\n  ✓ [DRY-RUN 完成] 以上为完整预演结果：未挂载 /system 为读写、未修改相机任何文件、未重启服务。"))
         return True
 
-    if dry_run:
-        print(green("\n  ✓ [DRY-RUN 完成] 以上为完整预演结果：未挂载 /system 为读写、未修改相机任何文件、未重启服务。"))
+    if not writes_to_apply and not removals:
+        if "/system/bin/x2d-mta" in plan["projected_files"]:
+            install_awdl_hotload_fw(adb, payload_dir, dry_run=False)
+        print(green("    ✓ 相机当前软件状态已与目标补丁完全一致，无需写入 /system 文件！"))
         return True
 
     if not assume_yes and sys.stdin.isatty():
@@ -1941,7 +2044,7 @@ def op_install(
 
     # Build short (<160 char) atomic privileged install commands compatible with both USB IF3 and ADB
     priv_cmds: List[str] = [
-        "stop camera-gui; stop camera-service; stop x2d-shutter-audio; sleep 2; true",
+        "stop camera-gui; stop camera-service; stop x2d-mta; stop x2d-shutter-audio; sleep 2; true",
         "mount -o remount,rw /system",
     ]
     for rem in removals:
@@ -2002,7 +2105,9 @@ def op_install(
             print(red(f"    ✗ SELinux 标签异常: {remote_p} -> {out_line.strip()}"))
             return False
 
-    run_priv_cmds(adb, ["start camera-service; sleep 3; start camera-gui; echo STARTED"])
+    if "/system/bin/x2d-mta" in plan["projected_files"]:
+        install_awdl_hotload_fw(adb, payload_dir, dry_run=False)
+    run_priv_cmds(adb, ["start camera-service; sleep 3; start camera-gui; start x2d-mta 2>/dev/null; echo STARTED"])
     print("  已重启相机服务，等待 UI 就绪 (约 15 秒)...")
     time.sleep(15)
     ui_ready_ok = False
@@ -2083,16 +2188,17 @@ def op_uninstall(adb: AdbClient, assume_yes: bool = False, dry_run: bool = False
         adb.push(local_rc, staged_rc)
 
     cmds = [
-        "stop camera-gui; stop camera-service; stop camera-storage; stop x2d-esflash; stop x2d-shutter-audio; sleep 2; true",
+        "stop camera-gui; stop camera-service; stop camera-storage; stop x2d-esflash; stop x2d-mta; stop x2d-shutter-audio; sleep 2; true",
         "mount -o remount,rw /system",
     ]
     for remote_rc, staged_rc, _ in rc_stage_map:
         cmds.extend(atomic_install_cmds(staged_rc, remote_rc, "644"))
 
     cmds.extend([
-        "rm -f /system/lib64/libx2d_*.so /system/bin/x2d-native-flow /system/bin/x2d-native-setup /system/bin/x2d-esflash /system/bin/x2d-quarter-native-check",
+        "rm -f /system/lib64/libx2d_*.so /system/bin/x2d-native-flow /system/bin/x2d-native-setup /system/bin/x2d-esflash /system/bin/x2d-mta /system/bin/x2d-quarter-native-check",
         "rm -f /system/etc/x2d-feature-mask /system/etc/x2d-ciallo.wav /system/etc/X2dShutterAnimation.qml /system/etc/X2dShutterAnimationHost.qml",
-        "rm -f /system/etc/init/x2d-shutter-audio.rc /system/etc/init/x2d-esflash.rc",
+        "rm -f /system/etc/init/x2d-shutter-audio.rc /system/etc/init/x2d-esflash.rc /system/etc/init/x2d-mta.rc",
+        "rm -f /data/misc/wifi/fw_bcm43752a2_ag.bin",
         "rm -rf /system/bin/x2d-pixel-overclock /system/bin/x2d-native-disk400 /system/bin/x2d-multi-resolution /system/bin/x2d-raw-stack /system/bin/x2d-memory-manual-r17",
         "rm -rf /system/etc/x2d-pixel-overclock /system/etc/x2d-multi-resolution /system/etc/x2d-raw-stack /system/etc/x2d-models",
         "rm -rf /tmp/x2d-* /blackbox/x2d-* /data/local/tmp/x2d_*; true",
@@ -2437,6 +2543,7 @@ def run_self_test() -> int:
         "/system/etc/init/camera-gui.rc",
         "/system/etc/init/camera-storage.rc",
         "/system/etc/init/x2d-esflash.rc",
+        "/system/etc/init/x2d-mta.rc",
     })
     for rp in longest_paths:
         for c in atomic_install_cmds("/data/local/tmp/x2d_s/f_99", rp, "755"):
@@ -2458,6 +2565,17 @@ def run_self_test() -> int:
             zf.writestr("outputs/deploy/libx2d_afc_track.so", b"\x7fELF" + b"\x00" * 60)
         with resolve_payload_source(zp) as rdir:
             assert (rdir / "libx2d_afc_track.so").is_file()
+
+    # 10. AWDL Wi-Fi firmware JSON delta patch engine check
+    dummy_stock = b"\x00" * 16 + b"\x11\x22\x33\x44" + b"\x00" * 12
+    dummy_patched = b"\x00" * 16 + b"\xaa\xbb\xcc\xdd" + b"\x00" * 12
+    dummy_doc = {
+        "file_size": len(dummy_stock),
+        "stock_sha256": _sha256_bytes(dummy_stock),
+        "patched_sha256": _sha256_bytes(dummy_patched),
+        "chunks": [{"offset": 16, "orig_hex": "11223344", "patch_hex": "aabbccdd"}],
+    }
+    assert apply_awdl_fw_patch(dummy_stock, dummy_doc) == dummy_patched
 
     print("X2D_ADB_TUI_SELF_TEST_PASS")
     return 0

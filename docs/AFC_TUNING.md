@@ -1,6 +1,6 @@
-# AF-C Rev 21 技术架构、演进记录与三档调参参考
+# AF-C Rev 28 技术架构、演进记录与三档调参参考
 
-本文档整理了 **Hasselblad X2D 100C（固件 4.2.0）** 从 Rev 16 到 Rev 21 的 AF-C 连续伺服引擎、60Hz 3D 追踪系统、机内 YOLO11n 主体识别以及「快速 / 中等 / 稳健」三档响应设计的实证来源、控制架构与参数对照。
+本文档整理了 **Hasselblad X2D 100C（固件 4.2.0）** 从 Rev 16 到 Rev 28 的 AF-C 连续伺服引擎、60Hz 3D 追踪系统、机内 YOLO11n 主体识别以及「快速 / 中等 / 稳健」三档响应设计的实证来源、控制架构与参数对照。
 
 ---
 
@@ -15,16 +15,18 @@
 
 ---
 
-## 2. Rev 16 → Rev 21 架构演进记录
+## 2. Rev 16 → Rev 28 架构演进记录
 
 | 修订 | 核心升级与问题修复 |
 | --- | --- |
 | **Rev 16** | 落地 7 路 `libaaa.so` 连续伺服钩子：`_goto_peak_stage_refine_peak` 飞行中实时改道、60Hz 滑动窗口 + $\alpha$-$\beta$ Z 轴速度预测与 Lock-On 遮挡滑行、高置信度超界 80% 快跳、1944×1248 零镜组移动被动锐度门控、APEX EV 中性取景快门下限与动态模糊软降权；60Hz 3D 追踪新增 1D 全局摇拍预对齐与 ROI 提前量。 |
 | **Rev 17** | 针对 IMX461 稀疏片上相位点，引入人脸/人眼双尺度单 ROI 紧凑扩展（≥ 8%×10%）并统一 PDAF 主导阈值；人脸锁定/半按时自动隐藏冗余 AF-C 框；3D 追踪改为默认开启。 |
 | **YOLO11n 主体识别** | 新增机内 NCNN FP16 YOLO11n（`libx2d_subject_det.so` + `subject_tracker_core.h`）支持宠物/鸟类与车辆/飞机识别；引入双尺度 SAHI-lite（全图 + 动态长焦 ROI 裁切）、NEON 双线性 letterbox、单线程 `SCHED_IDLE` + 640×480 缓存取帧，彻底消除未缓存大图拷贝掉帧，实现 **LiveView 稳锁 60 FPS（0 掉帧）**，并在 MultiShot 400MP/1600MP 时自动卸载模型释放内存。 |
-| **Rev 18** | ① 落地机内 **DFD（Depth-from-Defocus）离焦深度盲区辅助引擎**（[afc_dfd.h](../x2d/CodeTests/afc_observer/afc_dfd.h)），支持按镜头 `steps_per_fdelta` 自适应先验、在线 $\kappa^2$ 自标定与换镜头自动重置；② 修复合焦后微抽动：引入反向静默死区、静态合焦严格遵守 `post_lock_ms`、着陆前 `≤ 1.5 F-delta` 抑制微改道，并结合全传感器 ISP `cur_fv` 防误判。 |
+| **Rev 18** | ① 落地机内 **DFD（Depth-from-Defocus）离焦深度盲区辅助引擎**（[afc_dfd.h](../x2d/src/afc_observer/afc_dfd.h)），支持按镜头 `steps_per_fdelta` 自适应先验、在线 $\kappa^2$ 自标定与换镜头自动重置；② 修复合焦后微抽动：引入反向静默死区、静态合焦严格遵守 `post_lock_ms`、着陆前 `≤ 1.5 F-delta` 抑制微改道，并结合全传感器 ISP `cur_fv` 防误判。 |
 | **Rev 19 / 20** | 定位并彻底修复合焦后单向微步漂移失焦：① 禁用触发原厂单 ROI 报错的 5 区 `pdaf_type3_append_roi`，恢复单 ROI + 人眼/人脸紧凑扩展；② 在 `afc_phase_policy.h` 新增**锚点累积漂移守护**（跨多次微步追踪距合焦锚点累计偏移与锐度衰减）、**冻结 PDAF 检测器**（镜组移动后连续 ≥6 帧相同非零失焦自动判定失真并触发 1-shot CDAF 兜底）、收紧 `hot_tracking` 续期条件及 `isp_fv_sharp` 否决门槛（LiveView HF/LF 实跌 ≥22% 时不再被滞后 ISP FV 掩盖）。 |
 | **Rev 21** | **重构「快速 / 中等 / 稳健」三档 AF-C 响应**：① 彻底统一三档底层对焦驱动、稳定等待帧数与取景快门策略，消除旧版快速档乱飘；② 将三档差异点精准收束到 **AF-C 3D 物体跟踪** 与 **YOLO 主体识别置信度 / 防跳框粘性**，大幅抬高 YOLO 低置信度底限并新增 AF 接管置信度门限与目标切换粘性。 |
+| **Rev 22–27** | 落地零延迟共享内存总线（`afc_bus.h`）直连硬件 PDAF ROI（绕过 2–3 帧 IPC 延迟）、连续飞行中伺服改道（放宽重瞄次数与间隔）、区分真实纵深运动与背景突变的智能 Lock-On，以及 2 秒逐帧黑匣子（`afc_trace.h` → `/tmp/x2d-afc-trace.csv`）。 |
+| **Rev 28** | 有机硬件耦合重构：引入 60Hz Kalman Z 轴跟踪（`afc_kalman_z.h`）、`alg_set_peak_range` CDAF 粗扫防火墙（`afc_servo_gate.h`）、主体内核 ROI 限幅（`afc_spatial_roi.h`，移除旧版 `libx2d_afc_roi.so`），并配套主机端闭环虚拟对焦模拟器（`x2d/src/afc_observer/sim/`）。 |
 
 ---
 
@@ -39,7 +41,7 @@
 - **PDAF 置信度门限**：直驱最低 `raw_conf >= 15`，紧急快车道 `raw_conf >= 42`（需 2 帧一致，消除单帧噪点冷启动）
 - **Z 轴预测与飞行改道**：一阶速度前馈 `65 ms`（上限 `4.0 F-delta`），单次飞行最多 `3` 次改道（间隔 ≥ `42 ms`，最小改道 `2.2 F-delta`）
 
-### 3.2 AF-C 3D 物体跟踪三档差异化（[afc_tracker_core.h](../x2d/CodeTests/afc_observer/afc_tracker_core.h)）
+### 3.2 AF-C 3D 物体跟踪三档差异化（[afc_tracker_core.h](../x2d/src/afc_observer/afc_tracker_core.h)）
 
 | 参数 | 快速 (Fast, 0) | 中等 (Medium, 1) | 稳健 (Steady, 2) | 作用说明 |
 | --- | --- | --- | --- | --- |
@@ -55,7 +57,7 @@
 | 运动超前量 `lead_gain` | 0.80 | 0.65 | 0.40 | 快速预判更积极，稳健减少折返超调 |
 | YOLO 纠偏拉回（硬重锚 / 软拉回） | >3.2% / 50% | >3.8% / 38% | >4.6% / 25% | 快速紧跟 YOLO，稳健柔和纠偏防突跳 |
 
-### 3.3 YOLO 主体识别置信度与防跳框三档差异化（[subject_tracker_core.h](../x2d/CodeTests/subject_det/subject_tracker_core.h)）
+### 3.3 YOLO 主体识别置信度与防跳框三档差异化（[subject_tracker_core.h](../x2d/src/subject_det/subject_tracker_core.h)）
 
 | 参数 | 快速 (Fast, 0) | 中等 (Medium, 1) | 稳健 (Steady, 2) | 作用说明 |
 | --- | --- | --- | --- | --- |
@@ -72,11 +74,11 @@
 
 ## 4. 核心自研 C11 / C++ 算法模块
 
-- **3D 视觉目标追踪（[afc_tracker_core.h](../x2d/CodeTests/afc_observer/afc_tracker_core.h)）**：Staple / DAT 3D YCbCr 前景/背景颜色后验直方图 + 积分图 $O(1)$ 查表 + 色度分离度自适应加权；升余弦窗加权多通道（亮度 + Sobel 梯度）Wiener 正则化 ZNCC 与初始锚点/自适应模板混合；$\alpha$-$\beta$ 速度预测、One-Euro 风格自适应平滑、1D 投影全局摇拍（Ego-Motion）预对齐与 stride-3 分支定界剪枝。
-- **机内 YOLO11n 主体识别（[x2d_subject_det.cpp](../x2d/CodeTests/subject_det/x2d_subject_det.cpp)、[subject_tracker_core.h](../x2d/CodeTests/subject_det/subject_tracker_core.h)）**：NCNN FP16 单线程 `SCHED_IDLE` + `nice +19` 后台推理，NEON 双线性 letterbox，待机 288px / 追焦 256px 自适应分辨率，双尺度 SAHI-lite 远距放大，与 60Hz 3D 追踪融合纠偏；人脸/人眼模式开启时零开销让权，MultiShot 拍摄期间自动卸载释放 RAM。
-- **DFD 离焦深度辅助（[afc_dfd.h](../x2d/CodeTests/afc_observer/afc_dfd.h)）**：在 PDAF 盲区利用连续两帧微步的清晰度变化与镜头 `steps_per_fdelta` 自适应先验估算合焦方向与步长，在线自标定 $\kappa^2$ 并在换镜头时自动清零。
-- **零镜组移动被动锐度与防漂移守护（[afc_roi_sharpness.h](../x2d/CodeTests/afc_observer/afc_roi_sharpness.h)、[afc_phase_policy.h](../x2d/CodeTests/afc_observer/afc_phase_policy.h)）**：曝光不变 HF/LF 梯度比 + 亮度归一化 SML + 动态模糊软降权；配合锚点累积漂移与冻结 PDAF 检测器，确保单 ROI 模式下锁焦稳固、绝不持续跑焦。
-- **APEX 曝光守恒取景快门下限（[afc_ae_policy.h](../x2d/CodeTests/afc_observer/afc_ae_policy.h)）**：依据 $B_v = A_v + T_v - S_v$ 等量反向调节取景快门与纯模拟增益，并严格对齐 50Hz/60Hz 抗频闪谐波，静态成片曝光与 EVF 亮度 100% 不变。
+- **3D 视觉目标追踪（[afc_tracker_core.h](../x2d/src/afc_observer/afc_tracker_core.h)）**：Staple / DAT 3D YCbCr 前景/背景颜色后验直方图 + 积分图 $O(1)$ 查表 + 色度分离度自适应加权；升余弦窗加权多通道（亮度 + Sobel 梯度）Wiener 正则化 ZNCC 与初始锚点/自适应模板混合；$\alpha$-$\beta$ 速度预测、One-Euro 风格自适应平滑、1D 投影全局摇拍（Ego-Motion）预对齐与 stride-3 分支定界剪枝。
+- **机内 YOLO11n 主体识别（[x2d_subject_det.cpp](../x2d/src/subject_det/x2d_subject_det.cpp)、[subject_tracker_core.h](../x2d/src/subject_det/subject_tracker_core.h)）**：NCNN FP16 单线程 `SCHED_IDLE` + `nice +19` 后台推理，NEON 双线性 letterbox，待机 288px / 追焦 256px 自适应分辨率，双尺度 SAHI-lite 远距放大，与 60Hz 3D 追踪融合纠偏；人脸/人眼模式开启时零开销让权，MultiShot 拍摄期间自动卸载释放 RAM。
+- **DFD 离焦深度辅助（[afc_dfd.h](../x2d/src/afc_observer/afc_dfd.h)）**：在 PDAF 盲区利用连续两帧微步的清晰度变化与镜头 `steps_per_fdelta` 自适应先验估算合焦方向与步长，在线自标定 $\kappa^2$ 并在换镜头时自动清零。
+- **零镜组移动被动锐度与防漂移守护（[afc_roi_sharpness.h](../x2d/src/afc_observer/afc_roi_sharpness.h)、[afc_phase_policy.h](../x2d/src/afc_observer/afc_phase_policy.h)）**：曝光不变 HF/LF 梯度比 + 亮度归一化 SML + 动态模糊软降权；配合锚点累积漂移与冻结 PDAF 检测器，确保单 ROI 模式下锁焦稳固、绝不持续跑焦。
+- **APEX 曝光守恒取景快门下限（[afc_ae_policy.h](../x2d/src/afc_observer/afc_ae_policy.h)）**：依据 $B_v = A_v + T_v - S_v$ 等量反向调节取景快门与纯模拟增益，并严格对齐 50Hz/60Hz 抗频闪谐波，静态成片曝光与 EVF 亮度 100% 不变。
 
 ---
 
@@ -98,9 +100,9 @@
 2. **27 次误触发 CDAF 粗扫（`TRACE B`，占 14.1%）**：拦截 `alg_set_peak_range`（GOT `0x1dda00`），在非真实 CDAF 救援期间硬性返回 `range_conf = 0`，消除无关 `+148` 步粗扫。
 3. **手持微抖 `bg_jump_risk` 永久死锁（`TRACE C`）**：`pan_recent` 收紧为 `imu_level >= 2 || gmv_level >= 2 || xy_pan_active || frame_motion >= 95`，并将确认计数迁移至不受 `haf_idle` 清零影响的 60 Hz `kz.cand_streak`。
 4. **旧版 `libx2d_afc_roi.so` 4 倍背景膨胀**：从 `camera-service.rc` 预加载链移除 `libx2d_afc_roi.so`，统一由 `afc_spatial_roi.h` 执行零延迟总线直连与主体内核尺寸上限（`0.11 × 0.13`，面积缩减 `77.1%`）。
-5. **0.22 帧马达偏斜与 ISP 流水线滞后**：模块化引入零 `libm` 的 [afc_spatial_roi.h](../x2d/CodeTests/afc_observer/afc_spatial_roi.h)、[afc_kalman_z.h](../x2d/CodeTests/afc_observer/afc_kalman_z.h)（2 状态运动学卡尔曼 + 偏斜去滞后 + 60 Hz 连续候选计数）、[afc_servo_gate.h](../x2d/CodeTests/afc_observer/afc_servo_gate.h)（粗扫防火墙），配合 28 ms ISP 滞后预测过零触发与作用域收紧的 CDAF 偏置记录，消除追焦启停滞后与过冲后的误锁死。
+5. **0.22 帧马达偏斜与 ISP 流水线滞后**：模块化引入零 `libm` 的 [afc_spatial_roi.h](../x2d/src/afc_observer/afc_spatial_roi.h)、[afc_kalman_z.h](../x2d/src/afc_observer/afc_kalman_z.h)（2 状态运动学卡尔曼 + 偏斜去滞后 + 60 Hz 连续候选计数）、[afc_servo_gate.h](../x2d/src/afc_observer/afc_servo_gate.h)（粗扫防火墙），配合 28 ms ISP 滞后预测过零触发与作用域收紧的 CDAF 偏置记录，消除追焦启停滞后与过冲后的误锁死。
 
-**闭环虚拟对焦模拟器（[run_afc_benchmark.py](../x2d/CodeTests/afc_observer/sim/run_afc_benchmark.py)）**：标定 XCD STM 物理参数（`spf = 6.3168`、`36 ms` 启动死区、2 帧曝光延迟、`0.22` 帧偏斜），在 8 组场景下自动回归验证（`AFC_SIM_BENCHMARK_PASS`，全场景 `cdaf=0`），并已集成进 `scripts/build_x2d_payload.py` 主机构建测试阶段。
+**闭环虚拟对焦模拟器（[run_afc_benchmark.py](../x2d/src/afc_observer/sim/run_afc_benchmark.py)）**：标定 XCD STM 物理参数（`spf = 6.3168`、`36 ms` 启动死区、2 帧曝光延迟、`0.22` 帧偏斜），在 8 组场景下自动回归验证（`AFC_SIM_BENCHMARK_PASS`，全场景 `cdaf=0`），并已集成进 `scripts/build_x2d_payload.py` 主机构建测试阶段。
 
 ---
 

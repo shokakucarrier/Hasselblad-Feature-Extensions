@@ -27,7 +27,7 @@ Single-file ADB installation and source-build guide for the first-generation **H
 # 2) Recommended read-only dry-run: zero writes, checks 4.2.0 baseline and lists exact planned changes
 ./install.sh --dry-run
 
-# 3) Direct CLI install of the full Rev 21 suite
+# 3) Direct CLI install of the full Rev 28 suite
 ./install.sh --install
 
 # 4) Offline verification (no camera needed): simulates patching a pure stock 4.2.0 camera
@@ -49,15 +49,15 @@ Only required if you modify C/C++ sources (requires Android NDK r25–r30 and `g
 
 ```bash
 # Option A: Extract read-only 4.2.0 sysroot automatically from official X2D_100C_v4_2_0.cim
-python3 scripts/build_x2d_payload.py --cim /path/to/X2D_100C_v4_2_0.cim
+make build CIM=/path/to/X2D_100C_v4_2_0.cim
+# Equivalent: python3 scripts/build_x2d_payload.py --cim /path/to/X2D_100C_v4_2_0.cim
 
-# Option B: Pull stock read-only libraries directly from a connected X2D 100C (4.2.0)
-./install.sh --enable-adb
-python3 scripts/build_x2d_payload.py --pull-sysroot
+# Option B: Pull stock read-only libraries directly from a connected X2D 100C (4.2.0) and build
+make build-sysroot
+# Equivalent: ./install.sh --enable-adb && python3 scripts/build_x2d_payload.py --pull-sysroot
 
-# Option C: Run standalone AF-C servo / 3D-Tracking / YOLO tracker host unit tests
-cc -O2 -Wall -Wextra -Werror -Ix2d/CodeTests/afc_observer -Ix2d/CodeTests/subject_det \
-   x2d/CodeTests/afc_observer/test_afc_tracking.c -lm -o /tmp/test_afc_tracking && /tmp/test_afc_tracking
+# Option C: Run offline checks & standalone host C unit tests (no camera or NDK needed; use `make simulate` for stock simulation)
+make test
 ```
 
-The build script runs host C/C++ regression suites, then cross-compiles and ELF-verifies all custom AArch64 binaries into `outputs/deploy/` (standalone release bundles such as `outputs/Hasselblad-Feature-Extensions-v2.1.bundle.zip` also package all unmodified companion components, YOLO11n model weights, and UI SVG icons so any stock 4.2.0 camera can be patched in one shot).
+The build script runs host C/C++ regression suites, then cross-compiles and ELF-verifies all custom AArch64 binaries into `outputs/deploy/` (standalone release bundles such as `outputs/Hasselblad-Feature-Extensions-v3.0.bundle.zip` also package all unmodified companion components, YOLO11n model weights, and UI SVG icons so any stock 4.2.0 camera can be patched in one shot).

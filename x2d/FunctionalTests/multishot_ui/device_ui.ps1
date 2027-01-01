@@ -7,7 +7,7 @@ if($DiagnosticUi){
  # 仅本 UI 工具：错误页返回及截图不依赖拍摄引擎 running=true。
  # 固件和协议校验保留；不提供快门、DBus 设置或任意命令入口。
  $src=(Get-Content "$root/native/WinUsbReadOnly.cs" -Raw).Replace('namespace HasselbladDebug','namespace UiDiagnostic')
- $inc=(Get-Content "$root/x2d/CodeTests/temporary_wifi_button/ShellTransport.inc.cs" -Raw).Replace('TemporaryUiUsb','WinUsbReadOnly').Replace('if(rs!="i1")throw new UsbFailure("CAMERA_NOT_RUNNING");','if(rs!="i1"&&rs!="i0")throw new UsbFailure("CAMERA_STATE_UNKNOWN");')
+ $inc=(Get-Content "$root/x2d/src/temporary_wifi_button/ShellTransport.inc.cs" -Raw).Replace('TemporaryUiUsb','WinUsbReadOnly').Replace('if(rs!="i1")throw new UsbFailure("CAMERA_NOT_RUNNING");','if(rs!="i1"&&rs!="i0")throw new UsbFailure("CAMERA_STATE_UNKNOWN");')
  Add-Type -TypeDefinition $src.Replace('        public void Dispose() {',$inc+'        public void Dispose() {')
  function Read-ReviewedBatch([string[]]$Commands){[UiDiagnostic.WinUsbReadOnly]::RunReviewedBatch($Commands)}
 }

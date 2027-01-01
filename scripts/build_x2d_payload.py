@@ -27,7 +27,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 PYSHIM = REPO / "scripts/pyshim"
-PATCH_SPEC = REPO / "x2d/CodeTests/temporary_af_speed_probe/af_speed_patch_spec.json"
+PATCH_SPEC = REPO / "x2d/src/temporary_af_speed_probe/af_speed_patch_spec.json"
 OUT = REPO / "outputs/build_work"
 DEPLOY = REPO / "outputs/deploy"
 SYSROOT = REPO / "outputs/sysroot_420"
@@ -110,9 +110,9 @@ def run_host_tests():
     print("\n=== 1. Running Host Unit & Regression Tests ===")
     tdir = OUT / "host_tests"
     tdir.mkdir(parents=True, exist_ok=True)
-    native_ui = REPO / "x2d/CodeTests/installer_hardening/native_ui"
-    pixel_rgb = REPO / "x2d/CodeTests/pixel_shift_rgb"
-    af_dir = REPO / "x2d/CodeTests/subject_tracking/device_hybrid_test/af_probe"
+    native_ui = REPO / "x2d/src/installer_hardening/native_ui"
+    pixel_rgb = REPO / "x2d/src/pixel_shift_rgb"
+    af_dir = REPO / "x2d/src/subject_tracking/device_hybrid_test/af_probe"
 
     # 1a. Face backend v2 eye_test.c
     run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-variable",
@@ -478,7 +478,7 @@ int main(void) {
     print("  sixteen_disk_merge >38-tags & WhiteLevel-drift regression: PASS")
 
     # 1e. Plan A AF-C policy & config unit tests
-    afc_dir = REPO / "x2d/CodeTests/afc_observer"
+    afc_dir = REPO / "x2d/src/afc_observer"
     afc_test_src = tdir / "test_afc_plan_a.c"
     afc_test_src.write_text(r'''
 #define X2D_AFC_HOST_ONLY 1
@@ -1195,7 +1195,8 @@ int main(void) {
 
     # 1e-2. AF-C 3D-Tracking core + occlusion + rotation + Plan A cooperation host suite
     run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I", afc_dir,
-         REPO / "x2d/CodeTests/afc_observer/test_afc_tracking.c", "-lm", "-o", tdir / "test_afc_tracking"])
+         "-I", REPO / "x2d/src/subject_det",
+         REPO / "x2d/src/afc_observer/test_afc_tracking.c", "-lm", "-o", tdir / "test_afc_tracking"])
     print("  test_afc_tracking:", run([tdir / "test_afc_tracking"]).strip().splitlines()[-1])
 
     # 1e-3. Rev 28 Closed-Loop Virtual Focus Simulator Benchmark (8 hardware-calibrated scenarios)
@@ -1301,13 +1302,13 @@ int main() {
     print("  test_afc_ui:", run([tdir / "test_afc_ui"]).strip())
 
     # 1h. Godox Nikon CLS wireless TTL policy unit tests
-    godox_dir = REPO / "x2d/CodeTests/godox_ttl"
+    godox_dir = REPO / "x2d/src/godox_ttl"
     run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I", godox_dir,
          godox_dir / "test_godox_ttl.c", "-o", tdir / "test_godox_ttl"])
     print("  test_godox_ttl:", run([tdir / "test_godox_ttl"]).strip())
 
     # 1i. Pet & Vehicle/Aircraft Subject Detection tracker, overlay, and UI controls tests
-    subj_dir = REPO / "x2d/CodeTests/subject_det"
+    subj_dir = REPO / "x2d/src/subject_det"
     subj_test_src = tdir / "test_subject_det.cpp"
     subj_test_src.write_text(r'''
 #include <cassert>
@@ -1338,7 +1339,7 @@ int main() {
     assert(x2d_coco_enabled(4, X2D_SUBJ_MASK_VEHICLE) && !x2d_coco_enabled(15, X2D_SUBJ_MASK_VEHICLE));
 
     /* 2. Multi-object IoU + EMA tracker + nearest-to-AF selection + lock priority */
-    X2dSubjMultiTracker trk;
+    X2dSubjMultiTracker trk{};
     x2d_subj_tracker_reset(&trk);
     X2dSubjectDet dets[2]{};
     dets[0] = {1000, 2000, 3000, 5000, 2000, 3080, 820, 16, X2D_SUBJ_CAT_PET};
@@ -1386,17 +1387,17 @@ int main() {
     assert(subject_overlay_append(fs, msg, X2D_SUBJ_MASK_PET, fr2) && fr2.count == 0);
 
     /* 3b. 2-scale SAHI-lite crop remap, 2-frame low-conf confirmation, and dynamic telephoto zoom */
-    X2dSubjMultiTracker trk2;
+    X2dSubjMultiTracker trk2{};
     x2d_subj_tracker_reset(&trk2);
     /* Idle search alternates Full-Frame (even) and 44% ROI around AF point (odd) */
     X2dSubjCropBox c0 = x2d_subj_plan_next_crop(&trk2, 5000, 5000, 0, 0);
     X2dSubjCropBox c1 = x2d_subj_plan_next_crop(&trk2, 5000, 5000, 0, 1);
     assert(!c0.is_zoomed && c1.is_zoomed && c1.x1 == 2800 && c1.x2 == 7200);
-    /* Tiny distant bird (4.4% full-frame width) detected inside 44% crop at conf 0.24 */
-    X2dSubjectDet bird_crop[1] = {{4500, 4500, 5500, 5500, 5000, 4860, 240, 14, X2D_SUBJ_CAT_PET}};
+    /* Tiny distant bird (4.4% full-frame width) detected inside 44% crop at conf 0.48 (Rev 21 Fast: >=0.34, <0.58) */
+    X2dSubjectDet bird_crop[1] = {{4500, 4500, 5500, 5500, 5000, 4860, 480, 14, X2D_SUBJ_CAT_PET}};
     x2d_subj_remap_dets_from_crop(bird_crop, 1, &c1);
     assert(bird_crop[0].x1 == 4780 && bird_crop[0].x2 == 5220); /* 4.4% full-frame width! */
-    /* Frame 1 (conf 0.24 < 0.34): unconfirmed so no flicker yet, but planner zooms tightly to verify! */
+    /* Frame 1 (conf 0.48 < instant_conf 0.58): unconfirmed so no flicker yet, but planner zooms tightly to verify! */
     x2d_subj_tracker_update_roi(&trk2, bird_crop, 1, X2D_SUBJ_MASK_PET, &c1);
     assert(!x2d_subj_tracker_pick_primary(&trk2, 5000, 5000, &prim));
     X2dSubjCropBox c2 = x2d_subj_plan_next_crop(&trk2, 5000, 5000, 0, 2);
@@ -1458,7 +1459,7 @@ int main() {
 
 def build_native_menu() -> Path:
     print("\n=== 2. Building libx2d_native_menu.so (Production) ===")
-    HERE = REPO / "x2d/CodeTests/installer_hardening/native_ui"
+    HERE = REPO / "x2d/src/installer_hardening/native_ui"
     SRC = HERE / "arm_bridge"
     sys.path.insert(0, str(HERE))
     sys.path.insert(0, str(HERE.parent.parent / "temporary_af_speed_probe"))
@@ -1521,8 +1522,8 @@ def build_native_menu() -> Path:
         "mta_share_client.h","mta_share_client.c","share_attachment.hpp","share_attachment.cpp",
     ]:
         files[n] = (HERE / n).read_bytes()
-    files["x2d_subject_ipc.h"] = (REPO / "x2d/CodeTests/subject_det/x2d_subject_ipc.h").read_bytes()
-    files["x2d_mta_ipc.h"] = (REPO / "x2d/CodeTests/mta_share/x2d_mta_ipc.h").read_bytes()
+    files["x2d_subject_ipc.h"] = (REPO / "x2d/src/subject_det/x2d_subject_ipc.h").read_bytes()
+    files["x2d_mta_ipc.h"] = (REPO / "x2d/src/mta_share/x2d_mta_ipc.h").read_bytes()
 
     files["object_profile.hpp"], _ = generate(b)
     files["stock_profile.hpp"], _ = generate_stock(b, res_map)
@@ -1588,7 +1589,7 @@ def build_native_menu() -> Path:
 
 def build_face_lock() -> Path:
     print("\n=== 3. Building libx2d_face_lock.so ===")
-    src = REPO / "x2d/CodeTests/installer_hardening/native_ui/face_backend_v2"
+    src = REPO / "x2d/src/installer_hardening/native_ui/face_backend_v2"
     wdir = OUT / "face_lock"
     wdir.mkdir(parents=True, exist_ok=True)
     obj = wdir / "backend.o"
@@ -1609,14 +1610,14 @@ def build_face_lock() -> Path:
 
 def build_af_base0() -> Path:
     print("\n=== 4. Building libx2d_af_base0.so (AF Speed 1.6/2/2.8 + AFC 2.4 + Fixed Probe) ===")
-    D = REPO / "x2d/CodeTests/subject_tracking/device_hybrid_test/af_probe"
+    D = REPO / "x2d/src/subject_tracking/device_hybrid_test/af_probe"
     wdir = OUT / "af_base0"
     if wdir.exists():
         shutil.rmtree(wdir)
     wdir.mkdir(parents=True)
 
     b = system_elf("/lib64/libaaa.so", AAA_SHA)
-    spec = json.loads((REPO / "x2d/CodeTests/temporary_af_speed_probe/candidate.json").read_text())
+    spec = json.loads((REPO / "x2d/src/temporary_af_speed_probe/candidate.json").read_text())
     start, end = spec["entry"], spec["end"]
     code = bytearray(b.read(start, end - start))
     assert sha_bytes(bytes(code)) == spec["functionSha256"]
@@ -1788,7 +1789,7 @@ def build_af_base0() -> Path:
 
 def build_af_probe(af_base0: Path) -> Path:
     print("\n=== 5. Building libx2d_af_probe.so (Shutter Bridge + Render Route) ===")
-    HERE = REPO / "x2d/CodeTests/pixel_shift_rgb"
+    HERE = REPO / "x2d/src/pixel_shift_rgb"
     wdir = OUT / "af_probe"
     if wdir.exists():
         shutil.rmtree(wdir)
@@ -1830,7 +1831,7 @@ def build_af_probe(af_base0: Path) -> Path:
 
 def build_pixel_tools():
     print("\n=== 6. Building inputs (pixel & disk400), merge16, render16 ===")
-    HERE = REPO / "x2d/CodeTests/pixel_shift_rgb"
+    HERE = REPO / "x2d/src/pixel_shift_rgb"
     wdir = OUT / "pixel_tools"
     if wdir.exists():
         shutil.rmtree(wdir)
@@ -1912,7 +1913,7 @@ def build_pixel_tools():
 
 def update_runtime_tables_and_build_flow(native_menu: Path, inp_pixel: Path, merge16: Path, render16: Path) -> Path:
     print("\n=== 7. Updating native_runtime_tables.hpp & Building x2d-native-flow ===")
-    CN = REPO / "x2d/CodeTests/installer_hardening/camera_native"
+    CN = REPO / "x2d/src/installer_hardening/camera_native"
     tables_path = CN / "native_runtime_tables.hpp"
     inp_sha = sha_file(inp_pixel)
     m16_sha = sha_file(merge16)
@@ -1968,14 +1969,14 @@ def update_runtime_tables_and_build_flow(native_menu: Path, inp_pixel: Path, mer
         if n == "native_ui_contract.hpp":
             (src_dir / n).write_bytes(ui_header)
         elif n == "native_stack_runner.cpp":
-            (src_dir / n).write_bytes((REPO / "x2d/CodeTests/raw_stack_continuous" / n).read_bytes())
+            (src_dir / n).write_bytes((REPO / "x2d/src/raw_stack_continuous" / n).read_bytes())
         elif n in ("ui_receipt.h", "ui_receipt.c"):
             (src_dir / n).write_bytes((CN.parent / "native_ui" / n).read_bytes())
         elif n == "native_runtime_tables.hpp":
             (src_dir / n).write_text(txt, encoding="utf-8")
         else:
             (src_dir / n).write_bytes((CN / n).read_bytes())
-    shutil.copyfile(REPO / "x2d/CodeTests/pixel_shift_rgb/receipt_sha256.h", src_dir / "receipt_sha256.h")
+    shutil.copyfile(REPO / "x2d/src/pixel_shift_rgb/receipt_sha256.h", src_dir / "receipt_sha256.h")
 
     common = ["-Oz", "-Wall", "-Wextra", "-Werror", "-fvisibility=hidden", "-ffunction-sections", "-fdata-sections", "-fstack-protector-strong", "-fPIE"]
     objs = []
@@ -2002,7 +2003,7 @@ def update_runtime_tables_and_build_flow(native_menu: Path, inp_pixel: Path, mer
 
 def build_afc_settle_and_phase():
     print("\n=== 4b. Building libx2d_afc_settle.so & libx2d_afc_phase.so (Plan A) ===")
-    AFC_DIR = REPO / "x2d/CodeTests/afc_observer"
+    AFC_DIR = REPO / "x2d/src/afc_observer"
     b = system_elf("/lib64/libaaa.so", AAA_SHA)
     syms = {s.name: s for s in b.symbols if s["st_value"]}
     dyn = b.elf.get_section_by_name(".dynsym")
@@ -2151,8 +2152,8 @@ def build_afc_settle_and_phase():
 
 def build_afc_track():
     print("\n=== Building libx2d_afc_track.so (Nikon 3D-Tracking + Subject Det Backend) ===")
-    AFC_DIR = REPO / "x2d/CodeTests/afc_observer"
-    SUBJ_DIR = REPO / "x2d/CodeTests/subject_det"
+    AFC_DIR = REPO / "x2d/src/afc_observer"
+    SUBJ_DIR = REPO / "x2d/src/subject_det"
     libc = SYSROOT / "lib64/libc.so"
     libdl = SYSROOT / "lib64/libdl.so"
     libm = SYSROOT / "lib64/libm.so"
@@ -2178,7 +2179,7 @@ def build_afc_track():
 
 def build_subject_det():
     print("\n=== Building libx2d_subject_det.so (YOLO11n FP16 Pet/Vehicle Detector) ===")
-    SUBJ_DIR = REPO / "x2d/CodeTests/subject_det"
+    SUBJ_DIR = REPO / "x2d/src/subject_det"
     libc = SYSROOT / "lib64/libc.so"
     libdl = SYSROOT / "lib64/libdl.so"
     libm = SYSROOT / "lib64/libm.so"
@@ -2232,7 +2233,7 @@ def build_subject_det():
 
 def build_godox_ttl():
     print("\n=== Building libx2d_godox_ttl.so (Godox Nikon CLS Wireless TTL) ===")
-    GODOX_DIR = REPO / "x2d/CodeTests/godox_ttl"
+    GODOX_DIR = REPO / "x2d/src/godox_ttl"
     # Guard against mismatched sysroot librcam.so
     system_elf("/lib64/librcam.so", RCAM_SHA)
     libc = SYSROOT / "lib64/libc.so"

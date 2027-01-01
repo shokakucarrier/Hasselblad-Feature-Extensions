@@ -27,7 +27,7 @@
 # 2) 推荐先运行只读预演：不改任何文件，检查 4.2.0 基线并列出精确变更计划
 ./install.sh --dry-run
 
-# 3) 命令行一键安装全部 Rev 21 补丁
+# 3) 命令行一键安装全部 Rev 28 补丁
 ./install.sh --install
 
 # 4) 离线验证（无需连接相机）：在虚拟纯净原厂 4.2.0 上模拟安装，确认可完整复刻目标状态
@@ -49,15 +49,15 @@
 
 ```bash
 # 方式 A：提供官方固件 X2D_100C_v4_2_0.cim 自动提取只读 sysroot 并构建
-python3 scripts/build_x2d_payload.py --cim /path/to/X2D_100C_v4_2_0.cim
+make build CIM=/path/to/X2D_100C_v4_2_0.cim
+# 等价于：python3 scripts/build_x2d_payload.py --cim /path/to/X2D_100C_v4_2_0.cim
 
-# 方式 B：从已开启 ADB 的 X2D 100C (4.2.0) 直接只读拉取原厂库作为 sysroot
-./install.sh --enable-adb
-python3 scripts/build_x2d_payload.py --pull-sysroot
+# 方式 B：从已开启 ADB 的 X2D 100C (4.2.0) 直接只读拉取原厂库作为 sysroot 并构建
+make build-sysroot
+# 等价于：./install.sh --enable-adb && python3 scripts/build_x2d_payload.py --pull-sysroot
 
-# 方式 C：仅单独运行 AF-C 连续伺服 / 3D 追踪 / YOLO 跟踪主机单元测试
-cc -O2 -Wall -Wextra -Werror -Ix2d/CodeTests/afc_observer -Ix2d/CodeTests/subject_det \
-   x2d/CodeTests/afc_observer/test_afc_tracking.c -lm -o /tmp/test_afc_tracking && /tmp/test_afc_tracking
+# 方式 C：仅运行离线自检与主机 C 单元测试（无需相机与 NDK；离线原厂模拟请用 make simulate）
+make test
 ```
 
-构建脚本会先执行主机 C/C++ 回归测试，再交叉编译并 ELF 校验全部自研 AArch64 产物输出到 `outputs/deploy/`（独立发布包如 `outputs/Hasselblad-Feature-Extensions-v2.1.bundle.zip` 额外包含全部伴随组件、YOLO11n 模型文件与 UI SVG 图标，供全新原厂 4.2.0 机器一次性完整复刻）。
+构建脚本会先执行主机 C/C++ 回归测试，再交叉编译并 ELF 校验全部自研 AArch64 产物输出到 `outputs/deploy/`（独立发布包如 `outputs/Hasselblad-Feature-Extensions-v3.0.bundle.zip` 额外包含全部伴随组件、YOLO11n 模型文件与 UI SVG 图标，供全新原厂 4.2.0 机器一次性完整复刻）。
