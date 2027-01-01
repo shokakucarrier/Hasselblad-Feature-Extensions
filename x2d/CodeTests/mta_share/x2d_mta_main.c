@@ -9,7 +9,7 @@
  *
  * Runs as an Android init oneshot service with `seclabel u:r:shell:s0`
  * (co-resident with bsa_server on /data/misc/bluetooth/bt-daemon-socket). */
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <poll.h>
@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
@@ -28,6 +29,7 @@
 #include "x2d_mta_ipc.h"
 #include "x2d_mta_proto.h"
 #include "x2d_mta_server.h"
+#include "../airdrop_share/x2d_airdrop_engine.h"
 
 /* Verified MTA GATT 16-bit UUIDs (under Bluetooth SIG base 0000XXXX-0000-1000-8000-00805f9b34fb) */
 #define X2D_MTA_GATT_SVC_UUID16    0x9955u
@@ -948,6 +950,34 @@ static int resolve_photo_path(const char *ref_in, int prefer_raw, char out[512])
     return scan_all_media_volumes(rel, stem, prefer_cfe, prefer_raw, out);
 }
 
+static void backup_stock_hostapd_once(void) {
+    if (access("/tmp/x2d_hostapd_orig.conf", R_OK) == 0) return;
+    FILE *in = fopen("/data/misc/wifi/hostapd.conf", "r");
+    if (!in) return;
+    static char orig[4096];
+    size_t n = fread(orig, 1, sizeof(orig) - 1u, in);
+    fclose(in);
+    orig[n] = '\0';
+    if (strstr(orig, "ssid=DIRECT-") == NULL && n > 0) {
+        FILE *bk = fopen("/tmp/x2d_hostapd_orig.conf", "w");
+        if (bk) { fwrite(orig, 1, n, bk); fclose(bk); }
+    }
+}
+
+static int wlan0_iface_ready_up(void) {
+    FILE *fp = fopen("/sys/class/net/wlan0/flags", "r");
+    if (!fp) return 0;
+    unsigned fl = 0;
+    int up = (fscanf(fp, "%x", &fl) == 1 && (fl & 1u) != 0u);
+    fclose(fp);
+    if (!up) return 0;
+    char mac[24] = "";
+    if (read_wlan0_mac(mac) != 0) return 0;
+    /* Before camera-system powers on WL_REG_ON, bcmdhd exposes placeholder MAC 00:90:4c:11:22:33 */
+    if (strncmp(mac, "00:90:4c:11:22:33", 17) == 0) return 0;
+    return 1;
+}
+
 static int wlan0_ap_ready(void) {
     char s[64] = "", p[64] = "";
     int ch = read_stock_hostapd_creds(s, p);
@@ -960,6 +990,12 @@ static int wlan0_ap_ready(void) {
     return ok;
 }
 
+enum DaemonRadioMode {
+    RADIO_STOCK = 0,
+    RADIO_MTA   = 1,
+    RADIO_AWDL  = 2
+};
+
 struct DaemonPeerEntry {
     struct X2dMtaIpcPeer peer;
     uint64_t             last_seen_ms;
@@ -970,6 +1006,9 @@ struct DaemonState {
     pthread_mutex_t        mu;
     int                    active_session;
     int                    want_scan;
+    uint8_t                want_proto;   /* enum X2dShareProto requested by UI */
+    uint8_t                active_proto; /* enum X2dShareProto currently running in worker */
+    uint8_t                req_proto;
     int                    send_pending;
     int                    req_prefer_raw;
     int                    stop_requested;
@@ -997,6 +1036,10 @@ static void daemon_on_progress(void *ctx, uint8_t stage, uint8_t pct) {
 
 static void daemon_upsert_peer(struct DaemonState *st, const struct X2dMtaPeer *p, uint64_t now) {
     pthread_mutex_lock(&st->mu);
+    if (st->want_proto != X2D_SHARE_PROTO_MTA) {
+        pthread_mutex_unlock(&st->mu);
+        return;
+    }
     int idx = -1, empty = -1;
     uint64_t oldest_t = UINT64_MAX;
     int oldest_i = 0;
@@ -1042,6 +1085,32 @@ static void daemon_upsert_peer(struct DaemonState *st, const struct X2dMtaPeer *
     pthread_mutex_unlock(&st->mu);
 }
 
+static void daemon_sync_airdrop_peers(struct DaemonState *st, const x2d_ad_engine_t *eng) {
+    pthread_mutex_lock(&st->mu);
+    if (st->want_proto != X2D_SHARE_PROTO_AIRDROP) {
+        pthread_mutex_unlock(&st->mu);
+        return;
+    }
+    memset(st->peers, 0, sizeof(st->peers));
+    int w = 0;
+    for (unsigned i = 0; i < X2D_AD_ENG_MAX_PEERS && w < 16; ++i) {
+        const x2d_ad_eng_peer_t *ap = &eng->peers[i];
+        /* Exclude Contacts-Only / unresolved Apple (xxxx) peers that did not return a real name */
+        if (!ap->used || !ap->name_resolved) continue;
+        struct DaemonPeerEntry *e = &st->peers[w++];
+        e->used = 1;
+        e->last_seen_ms = ap->last_seen_ms;
+        memcpy(e->peer.bd_addr, ap->mac, 6);
+        e->peer.brand_id = 0u;
+        e->peer.device_kind = ap->device_kind;
+        e->peer.rssi = ap->rssi;
+        e->peer.supports_5ghz = 1u;
+        e->peer.sender_id = ap->port;
+        snprintf(e->peer.name, sizeof(e->peer.name), "%s", ap->name);
+    }
+    pthread_mutex_unlock(&st->mu);
+}
+
 static void daemon_prune_peers(struct DaemonState *st, uint64_t now) {
     pthread_mutex_lock(&st->mu);
     for (int i = 0; i < 16; ++i) {
@@ -1066,7 +1135,8 @@ static int daemon_scan_cycle(struct DaemonState *st, const char *sock_path, int 
     int elapsed = 0;
     while (!g_stop && elapsed < max_ms) {
         pthread_mutex_lock(&st->mu);
-        int abort_now = (!st->want_scan || st->send_pending || st->stop_requested);
+        int abort_now = (!st->want_scan || st->want_proto != X2D_SHARE_PROTO_MTA ||
+                         st->send_pending || st->stop_requested);
         pthread_mutex_unlock(&st->mu);
         if (abort_now) break;
 
@@ -1107,7 +1177,7 @@ static int daemon_scan_cycle(struct DaemonState *st, const char *sock_path, int 
         }
     }
     (void)bsa_send_cmd(fd, X2D_BSA_OP_DISC_ABORT, NULL, 0u);
-    sleep_ms(250);
+    sleep_ms(180);
     close(fd);
     return 0;
 }
@@ -1118,25 +1188,158 @@ static int daemon_ensure_ble_owner(int *paused_bt_out) {
         printf("[x2d-mta-d] Yielding bt_bsa_app for Share session\n");
         fflush(stdout);
         (void)system("kill $(pidof bt_bsa_app) 2>/dev/null; true");
-        if (paused_bt_out) *paused_bt_out = 1;
         sleep_ms(500);
-        int fd = bsa_connect(X2D_BSA_SOCKET_PATH);
-        if (fd >= 0) {
-            uint8_t cfm[64];
-            uint16_t clen = 0;
-            g_bsa_rx_len = 0;
-            (void)bsa_send_cmd(fd, X2D_BSA_OP_BLE_ENABLE, NULL, 0u);
-            (void)bsa_wait_msg(fd, (uint16_t)(X2D_BSA_CFM_FLAG | X2D_BSA_OP_BLE_ENABLE),
-                               cfm, sizeof(cfm), &clen, 3000);
-            close(fd);
-        }
+    }
+    if (paused_bt_out) *paused_bt_out = 1;
+    int fd = bsa_connect(X2D_BSA_SOCKET_PATH);
+    if (fd >= 0) {
+        uint8_t cfm[64];
+        uint16_t clen = 0;
+        g_bsa_rx_len = 0;
+        (void)bsa_send_cmd(fd, X2D_BSA_OP_BLE_ENABLE, NULL, 0u);
+        (void)bsa_wait_msg(fd, (uint16_t)(X2D_BSA_CFM_FLAG | X2D_BSA_OP_BLE_ENABLE),
+                           cfm, sizeof(cfm), &clen, 3000);
+        close(fd);
     }
     return 0;
 }
 
+/* Unified radio/BLE transition state machine (RADIO_STOCK <-> RADIO_MTA <-> RADIO_AWDL).
+ * Guarantees strict mutual exclusion between hostapd/MTA BLE scan and AWDL/AirDrop BLE wake. */
+static int daemon_transition_radio(struct DaemonState *st,
+                                   enum DaemonRadioMode *cur_mode,
+                                   x2d_ad_engine_t *ad_eng,
+                                   int *ap_switched,
+                                   int *paused_bt,
+                                   int *wifi_seen_ready,
+                                   enum DaemonRadioMode target_mode,
+                                   int restore_ap_on_stock) {
+    if (*cur_mode == target_mode) return 0;
+
+    printf("[x2d-mta-d] Radio transition: %d -> %d (restore_ap=%d)\n",
+           (int)*cur_mode, (int)target_mode, restore_ap_on_stock);
+    fflush(stdout);
+
+    /* Step 1: Cleanly leave previous radio mode */
+    if (*cur_mode == RADIO_AWDL) {
+        x2d_ad_engine_leave(ad_eng);
+        *cur_mode = RADIO_STOCK;
+    }
+
+    if (target_mode == RADIO_STOCK) {
+        if (*ap_switched) {
+            restore_stock_ap_ex(restore_ap_on_stock);
+            *ap_switched = 0;
+        } else if (restore_ap_on_stock) {
+            /* Coming from RADIO_AWDL: cleanly reset wlan0 with AP IP before restoring stock hostapd */
+            (void)x2d_ad_eng_reset_wlan0_clean("wlan0", 1);
+            if (access("/tmp/x2d_hostapd_orig.conf", R_OK) == 0) {
+                restore_stock_ap_ex(1);
+            } else {
+                (void)restart_hostapd_with_recovery();
+            }
+        } else {
+            x2d_ad_eng_stop_hostapd_sync();
+        }
+        *wifi_seen_ready = 0;
+        if (*paused_bt) {
+            restore_bt_bsa_app();
+            *paused_bt = 0;
+        }
+        *cur_mode = RADIO_STOCK;
+        return 0;
+    }
+
+    /* Step 2: Wait passively (pure sysfs, zero wl/ip ioctls!) for camera-system to finish
+     * powering on WL_REG_ON, booting bcmdhd, and launching hostapd whenever Wi-Fi was OFF.
+     * Touching wlan0 concurrently with camera-system's dhd_open/hostapd init panics bcmdhd. */
+    if (!wlan0_iface_ready_up()) {
+        printf("[x2d-mta-d] Waiting for camera-system to power on wlan0...\n");
+        fflush(stdout);
+        for (int w = 0; w < 50 && !g_stop; ++w) {
+            pthread_mutex_lock(&st->mu);
+            int abort_w = st->stop_requested;
+            pthread_mutex_unlock(&st->mu);
+            if (abort_w) return -1;
+            sleep_ms(200);
+            if (wlan0_iface_ready_up()) break;
+        }
+        if (!wlan0_iface_ready_up()) return -2;
+        /* Wait for camera-system to finish starting hostapd (up to 3.6s) so it never
+         * overwrites our AWDL chanspec or races bcmdhd after we take over wlan0. */
+        for (int w = 0; w < 18 && !g_stop; ++w) {
+            pthread_mutex_lock(&st->mu);
+            int abort_w = st->stop_requested;
+            pthread_mutex_unlock(&st->mu);
+            if (abort_w) return -1;
+            if (system("pidof hostapd >/dev/null 2>&1") == 0) break;
+            sleep_ms(200);
+        }
+        sleep_ms(400);
+        printf("[x2d-mta-d] wlan0 ready and camera-system Wi-Fi init settled\n");
+        fflush(stdout);
+    }
+
+    backup_stock_hostapd_once();
+    daemon_ensure_ble_owner(paused_bt);
+
+    /* Step 3: Enter target radio mode (each entry path starts from a clean wlan0 reset) */
+    if (target_mode == RADIO_MTA) {
+        if (!*ap_switched) {
+            (void)x2d_ad_eng_reset_wlan0_clean("wlan0", 1);
+            char mac[24];
+            read_wlan0_mac(mac);
+            if (switch_stock_ap_to_direct("DIRECT-X2-Hasselblad", mac)) {
+                *ap_switched = 1;
+                printf("[x2d-mta-d] Switched hostapd to DIRECT-X2-Hasselblad\n");
+                fflush(stdout);
+            }
+        }
+        *cur_mode = RADIO_MTA;
+        return 0;
+    }
+
+    if (target_mode == RADIO_AWDL) {
+        if (*ap_switched) {
+            /* Keep /tmp/x2d_hostapd_orig.conf intact for final exit restore */
+            *ap_switched = 0;
+        }
+        /* Re-assert BLE_ENABLE cleanly when switching from MTA (especially after a GATT transfer) */
+        if (*cur_mode == RADIO_MTA) {
+            int bfd = bsa_connect(X2D_BSA_SOCKET_PATH);
+            if (bfd >= 0) {
+                uint8_t cfm[64];
+                uint16_t clen = 0;
+                g_bsa_rx_len = 0;
+                (void)bsa_send_cmd(bfd, X2D_BSA_OP_BLE_ENABLE, NULL, 0u);
+                (void)bsa_wait_msg(bfd, (uint16_t)(X2D_BSA_CFM_FLAG | X2D_BSA_OP_BLE_ENABLE),
+                                   cfm, sizeof(cfm), &clen, 2000);
+                close(bfd);
+            }
+        }
+        /* x2d_ad_engine_enter() performs x2d_ad_eng_reset_wlan0_clean("wlan0", 0) internally */
+        int rc = x2d_ad_engine_enter(ad_eng, "wlan0", X2D_AD_ENG_DEFAULT_CH);
+        if (rc != 0) {
+            fprintf(stderr, "[x2d-mta-d] x2d_ad_engine_enter failed (rc=%d)\n", rc);
+            return -3;
+        }
+        *cur_mode = RADIO_AWDL;
+        return 0;
+    }
+
+    return 0;
+}
+
+/* Keep the ~620 KB AirDrop engine (TCP ring buffers + AWDL state) in BSS,
+ * never on the 1 MB Android Bionic pthread stack, to prevent SIGSEGV stack overflow. */
+static x2d_ad_engine_t g_ad_eng;
+
 static void *daemon_worker_fn(void *arg) {
     (void)arg;
     struct DaemonState *st = &g_daemon;
+    enum DaemonRadioMode radio_mode = RADIO_STOCK;
+    x2d_ad_engine_t *ad_eng_ptr = &g_ad_eng;
+    memset(ad_eng_ptr, 0, sizeof(*ad_eng_ptr));
     int ap_switched = 0;
     int paused_bt = 0;
     int wifi_seen_ready = 0;
@@ -1148,6 +1351,8 @@ static void *daemon_worker_fn(void *arg) {
         int do_send = st->send_pending;
         int prefer_raw = st->req_prefer_raw;
         int do_scan = st->want_scan;
+        uint8_t want_proto = st->want_proto;
+        uint8_t req_proto = st->req_proto;
         int active = st->active_session;
         uint64_t hb = st->last_heartbeat_ms;
         uint8_t target_bda[6];
@@ -1159,7 +1364,7 @@ static void *daemon_worker_fn(void *arg) {
             memcpy(st->active_bda, target_bda, 6);
             st->transfer_state = X2D_MTA_ST_PREPARING;
             st->progress_pct = 0u;
-            st->last_err = 0u;
+            st->last_err = X2D_SHARE_ERR_NONE;
         }
         pthread_mutex_unlock(&st->mu);
 
@@ -1170,18 +1375,14 @@ static void *daemon_worker_fn(void *arg) {
         }
 
         if (do_stop) {
-            if (ap_switched) {
-                restore_stock_ap_ex(restore_ap);
-                ap_switched = 0;
-            }
-            wifi_seen_ready = 0;
-            if (paused_bt) {
-                restore_bt_bsa_app();
-                paused_bt = 0;
-            }
+            (void)daemon_transition_radio(st, &radio_mode, ad_eng_ptr, &ap_switched,
+                                          &paused_bt, &wifi_seen_ready,
+                                          RADIO_STOCK, restore_ap);
             pthread_mutex_lock(&st->mu);
             st->active_session = 0;
             st->want_scan = 0;
+            st->want_proto = X2D_SHARE_PROTO_NONE;
+            st->active_proto = X2D_SHARE_PROTO_NONE;
             st->send_pending = 0;
             st->stop_requested = 0;
             st->transfer_state = X2D_MTA_ST_IDLE;
@@ -1192,17 +1393,20 @@ static void *daemon_worker_fn(void *arg) {
         }
 
         if (do_send) {
+            uint8_t send_proto = (req_proto != X2D_SHARE_PROTO_NONE) ? req_proto : want_proto;
+            if (send_proto == X2D_SHARE_PROTO_NONE) send_proto = X2D_SHARE_PROTO_MTA;
+
             char resolved[512];
-            printf("[x2d-mta-d] SEND ref=\"%s\" raw=%d target=%02X:%02X:%02X:%02X:%02X:%02X\n",
-                   photo_ref, prefer_raw, target_bda[0], target_bda[1], target_bda[2],
-                   target_bda[3], target_bda[4], target_bda[5]);
+            printf("[x2d-mta-d] SEND proto=%u ref=\"%s\" raw=%d target=%02X:%02X:%02X:%02X:%02X:%02X\n",
+                   (unsigned)send_proto, photo_ref, prefer_raw, target_bda[0], target_bda[1],
+                   target_bda[2], target_bda[3], target_bda[4], target_bda[5]);
             fflush(stdout);
             if (resolve_photo_path(photo_ref, prefer_raw, resolved) != 0) {
                 fprintf(stderr, "[x2d-mta-d] resolve_photo_path failed for \"%s\" (raw=%d)\n",
                         photo_ref, prefer_raw);
                 pthread_mutex_lock(&st->mu);
                 st->transfer_state = X2D_MTA_ST_ERROR;
-                st->last_err = prefer_raw ? 7u : 1u; /* 7=no 3FR, 1=file not found */
+                st->last_err = prefer_raw ? X2D_SHARE_ERR_NO_RAW : X2D_SHARE_ERR_NO_PHOTO;
                 pthread_mutex_unlock(&st->mu);
                 continue;
             }
@@ -1213,27 +1417,80 @@ static void *daemon_worker_fn(void *arg) {
             snprintf(st->resolved_name, sizeof(st->resolved_name), "%s", bname);
             pthread_mutex_unlock(&st->mu);
 
-            /* Wait up to 8s for X2D stock Wi-Fi AP to come up if just enabled by UI */
-            int wifi_ok = wlan0_ap_ready();
-            int waited_wifi = 0;
-            for (int w = 0; !wifi_ok && w < 40 && !g_stop; ++w) {
+            /* ---- AirDrop Send Path (Route B Hardware A-MPDU) ---- */
+            if (send_proto == X2D_SHARE_PROTO_AIRDROP) {
+                int trc = daemon_transition_radio(st, &radio_mode, ad_eng_ptr, &ap_switched,
+                                                  &paused_bt, &wifi_seen_ready, RADIO_AWDL, 0);
+                if (trc != 0) {
+                    pthread_mutex_lock(&st->mu);
+                    st->transfer_state = X2D_MTA_ST_ERROR;
+                    st->last_err = (trc == -2) ? X2D_SHARE_ERR_WIFI_NOT_READY
+                                               : X2D_SHARE_ERR_RADIO_SWITCH;
+                    pthread_mutex_unlock(&st->mu);
+                    continue;
+                }
                 pthread_mutex_lock(&st->mu);
-                int abort_w = st->stop_requested;
+                st->active_proto = X2D_SHARE_PROTO_AIRDROP;
                 pthread_mutex_unlock(&st->mu);
-                if (abort_w) break;
-                waited_wifi = 1;
-                sleep_ms(200);
-                wifi_ok = wlan0_ap_ready();
-            }
-            if (wifi_ok && waited_wifi) sleep_ms(500); /* allow wms post-init script to finish */
-            if (!wifi_ok) {
-                fprintf(stderr, "[x2d-mta-d] Wi-Fi AP not ready after wait\n");
+
+                g_srv_stop = 0;
+                int ad_rc = x2d_ad_engine_send_file(ad_eng_ptr, target_bda, resolved,
+                                                    daemon_on_progress, st, &g_srv_stop);
+                daemon_sync_airdrop_peers(st, ad_eng_ptr);
                 pthread_mutex_lock(&st->mu);
-                st->transfer_state = X2D_MTA_ST_ERROR;
-                st->last_err = 2u; /* wifi not ready */
+                if (ad_rc == 0) {
+                    st->transfer_state = X2D_MTA_ST_DONE;
+                    st->progress_pct = 100u;
+                    st->last_err = X2D_SHARE_ERR_NONE;
+                } else if (!st->stop_requested) {
+                    st->transfer_state = X2D_MTA_ST_ERROR;
+                    if (ad_rc == X2D_AD_ERR_REJECTED) {
+                        st->last_err = X2D_SHARE_ERR_REJECTED;
+                    } else if (ad_rc == -13 || ad_rc == -14 || ad_rc == -17) {
+                        st->last_err = X2D_SHARE_ERR_HANDSHAKE;
+                    } else {
+                        st->last_err = X2D_SHARE_ERR_TRANSFER;
+                    }
+                }
                 pthread_mutex_unlock(&st->mu);
                 continue;
             }
+
+            /* ---- MTA Send Path (5GHz DIRECT-X2 AP + BLE GATT) ---- */
+            if (radio_mode != RADIO_MTA) {
+                /* Wait up to 8s for stock Wi-Fi AP to come up if just enabled by UI */
+                int wifi_ok = wlan0_ap_ready();
+                int waited_wifi = 0;
+                for (int w = 0; !wifi_ok && w < 40 && !g_stop; ++w) {
+                    pthread_mutex_lock(&st->mu);
+                    int abort_w = st->stop_requested;
+                    pthread_mutex_unlock(&st->mu);
+                    if (abort_w) break;
+                    waited_wifi = 1;
+                    sleep_ms(200);
+                    wifi_ok = wlan0_ap_ready();
+                }
+                if (wifi_ok && waited_wifi) sleep_ms(500);
+                if (!wifi_ok && radio_mode == RADIO_STOCK) {
+                    fprintf(stderr, "[x2d-mta-d] Wi-Fi AP not ready after wait\n");
+                    pthread_mutex_lock(&st->mu);
+                    st->transfer_state = X2D_MTA_ST_ERROR;
+                    st->last_err = X2D_SHARE_ERR_WIFI_NOT_READY;
+                    pthread_mutex_unlock(&st->mu);
+                    continue;
+                }
+                if (daemon_transition_radio(st, &radio_mode, ad_eng_ptr, &ap_switched,
+                                            &paused_bt, &wifi_seen_ready, RADIO_MTA, 0) != 0) {
+                    pthread_mutex_lock(&st->mu);
+                    st->transfer_state = X2D_MTA_ST_ERROR;
+                    st->last_err = X2D_SHARE_ERR_RADIO_SWITCH;
+                    pthread_mutex_unlock(&st->mu);
+                    continue;
+                }
+            }
+            pthread_mutex_lock(&st->mu);
+            st->active_proto = X2D_SHARE_PROTO_MTA;
+            pthread_mutex_unlock(&st->mu);
 
             char mac[24];
             read_wlan0_mac(mac);
@@ -1246,7 +1503,7 @@ static void *daemon_worker_fn(void *arg) {
                     fprintf(stderr, "[x2d-mta-d] switch_stock_ap_to_direct failed\n");
                     pthread_mutex_lock(&st->mu);
                     st->transfer_state = X2D_MTA_ST_ERROR;
-                    st->last_err = 3u; /* hostapd switch failed */
+                    st->last_err = X2D_SHARE_ERR_RADIO_SWITCH;
                     pthread_mutex_unlock(&st->mu);
                     continue;
                 }
@@ -1274,7 +1531,7 @@ static void *daemon_worker_fn(void *arg) {
             if (pthread_create(&sth, NULL, server_thread_fn, &sargs) != 0) {
                 pthread_mutex_lock(&st->mu);
                 st->transfer_state = X2D_MTA_ST_ERROR;
-                st->last_err = 4u;
+                st->last_err = X2D_SHARE_ERR_INTERNAL;
                 pthread_mutex_unlock(&st->mu);
                 continue;
             }
@@ -1300,7 +1557,7 @@ static void *daemon_worker_fn(void *arg) {
                 pthread_join(sth, NULL);
                 pthread_mutex_lock(&st->mu);
                 st->transfer_state = X2D_MTA_ST_ERROR;
-                st->last_err = 5u; /* ble gatt failed */
+                st->last_err = X2D_SHARE_ERR_HANDSHAKE;
                 pthread_mutex_unlock(&st->mu);
                 continue;
             }
@@ -1309,43 +1566,91 @@ static void *daemon_worker_fn(void *arg) {
             if (sargs.rc == 0) {
                 st->transfer_state = X2D_MTA_ST_DONE;
                 st->progress_pct = 100u;
-                st->last_err = 0u;
+                st->last_err = X2D_SHARE_ERR_NONE;
             } else if (!st->stop_requested) {
                 st->transfer_state = X2D_MTA_ST_ERROR;
-                st->last_err = 6u; /* transfer timeout/abort */
+                st->last_err = X2D_SHARE_ERR_TRANSFER;
             }
             pthread_mutex_unlock(&st->mu);
             continue;
         }
 
-        if (do_scan) {
-            /* Prepare BLE owner + DIRECT-X2 AP ONCE at start of Share session (BEFORE scanning)
-             * so BCM43752 Wi-Fi/BT coex & bsa_server RPA cache are clean when user taps a phone. */
-            daemon_ensure_ble_owner(&paused_bt);
-            if (!ap_switched && wlan0_ap_ready()) {
-                if (!wifi_seen_ready) {
-                    wifi_seen_ready = 1;
-                    sleep_ms(600); /* allow wms post-init script to finish */
-                }
-                char mac[24];
-                read_wlan0_mac(mac);
-                if (switch_stock_ap_to_direct("DIRECT-X2-Hasselblad", mac)) {
-                    ap_switched = 1;
-                    printf("[x2d-mta-d] Pre-switched hostapd to DIRECT-X2-Hasselblad\n");
-                    fflush(stdout);
+        if (do_scan && want_proto == X2D_SHARE_PROTO_AIRDROP) {
+            int trc = daemon_transition_radio(st, &radio_mode, ad_eng_ptr, &ap_switched,
+                                              &paused_bt, &wifi_seen_ready, RADIO_AWDL, 0);
+            if (trc != 0) {
+                pthread_mutex_lock(&st->mu);
+                st->active_proto = X2D_SHARE_PROTO_AIRDROP;
+                st->transfer_state = X2D_MTA_ST_ERROR;
+                st->last_err = (trc == -2) ? X2D_SHARE_ERR_WIFI_NOT_READY
+                                           : X2D_SHARE_ERR_RADIO_SWITCH;
+                pthread_mutex_unlock(&st->mu);
+                sleep_ms(2500);
+                continue;
+            }
+            pthread_mutex_lock(&st->mu);
+            st->active_proto = X2D_SHARE_PROTO_AIRDROP;
+            if (st->transfer_state == X2D_MTA_ST_ERROR &&
+                (st->last_err == X2D_SHARE_ERR_RADIO_SWITCH ||
+                 st->last_err == X2D_SHARE_ERR_WIFI_NOT_READY)) {
+                st->transfer_state = X2D_MTA_ST_IDLE;
+                st->last_err = X2D_SHARE_ERR_NONE;
+            }
+            pthread_mutex_unlock(&st->mu);
+
+            volatile int scan_abort = 0;
+            pthread_mutex_lock(&st->mu);
+            if (!st->want_scan || st->want_proto != X2D_SHARE_PROTO_AIRDROP ||
+                st->send_pending || st->stop_requested) {
+                scan_abort = 1;
+            }
+            pthread_mutex_unlock(&st->mu);
+            if (!scan_abort) {
+                x2d_ad_engine_scan_step(ad_eng_ptr, 450, &scan_abort);
+                daemon_sync_airdrop_peers(st, ad_eng_ptr);
+            }
+            continue;
+        }
+
+        if (do_scan && want_proto == X2D_SHARE_PROTO_MTA) {
+            /* Prepare BLE owner + DIRECT-X2 AP ONCE when entering MTA mode */
+            if (radio_mode == RADIO_AWDL) {
+                (void)daemon_transition_radio(st, &radio_mode, ad_eng_ptr, &ap_switched,
+                                              &paused_bt, &wifi_seen_ready, RADIO_MTA, 0);
+            } else {
+                daemon_ensure_ble_owner(&paused_bt);
+                if (!ap_switched && wlan0_ap_ready()) {
+                    if (!wifi_seen_ready) {
+                        wifi_seen_ready = 1;
+                        sleep_ms(600);
+                    }
+                    char mac[24];
+                    read_wlan0_mac(mac);
+                    if (switch_stock_ap_to_direct("DIRECT-X2-Hasselblad", mac)) {
+                        ap_switched = 1;
+                        radio_mode = RADIO_MTA;
+                        printf("[x2d-mta-d] Pre-switched hostapd to DIRECT-X2-Hasselblad\n");
+                        fflush(stdout);
+                    }
+                } else if (ap_switched) {
+                    radio_mode = RADIO_MTA;
                 }
             }
+            pthread_mutex_lock(&st->mu);
+            st->active_proto = X2D_SHARE_PROTO_MTA;
+            pthread_mutex_unlock(&st->mu);
+
             daemon_prune_peers(st, mono_ms());
-            daemon_scan_cycle(st, X2D_BSA_SOCKET_PATH, 2400);
+            daemon_scan_cycle(st, X2D_BSA_SOCKET_PATH, 2000);
             daemon_prune_peers(st, mono_ms());
             continue;
         }
 
-        sleep_ms(120);
+        sleep_ms(100);
     }
 
-    if (ap_switched) restore_stock_ap_ex(1);
-    if (paused_bt) restore_bt_bsa_app();
+    (void)daemon_transition_radio(st, &radio_mode, ad_eng_ptr, &ap_switched,
+                                  &paused_bt, &wifi_seen_ready, RADIO_STOCK, 1);
     return NULL;
 }
 
@@ -1353,13 +1658,16 @@ static void daemon_fill_resp(struct DaemonState *st, uint32_t seq, struct X2dMta
     memset(resp, 0, sizeof(*resp));
     resp->magic = X2D_MTA_IPC_MAGIC;
     resp->seq = seq;
-    resp->wifi_ready = (uint8_t)(wlan0_ap_ready() ? 1u : 0u);
 
     pthread_mutex_lock(&st->mu);
     resp->scanning = (uint8_t)(st->want_scan ? 1u : 0u);
+    resp->active_proto = st->active_proto;
     resp->transfer_state = st->transfer_state;
     resp->progress_pct = st->progress_pct;
     resp->last_err = st->last_err;
+    resp->wifi_ready = (st->active_proto == X2D_SHARE_PROTO_AIRDROP)
+        ? (uint8_t)(wlan0_iface_ready_up() ? 1u : 0u)
+        : (uint8_t)(wlan0_ap_ready() ? 1u : 0u);
     memcpy(resp->active_bda, st->active_bda, 6);
     snprintf(resp->resolved_name, sizeof(resp->resolved_name), "%s", st->resolved_name);
 
@@ -1396,7 +1704,8 @@ static int run_daemon(void) {
         setvbuf(stdout, NULL, _IOLBF, 0);
         setvbuf(stderr, NULL, _IOLBF, 0);
     }
-    printf("[x2d-mta-d] daemon starting on 127.0.0.1:%u\n", (unsigned)X2D_MTA_IPC_PORT);
+    printf("[x2d-mta-d] unified share daemon (MTA + AirDrop) starting on 127.0.0.1:%u\n",
+           (unsigned)X2D_MTA_IPC_PORT);
     fflush(stdout);
     /* Recover stock hostapd.conf if a previous daemon exited unexpectedly mid-session */
     if (access("/tmp/x2d_hostapd_orig.conf", R_OK) == 0) {
@@ -1421,7 +1730,12 @@ static int run_daemon(void) {
     }
 
     pthread_t wth;
-    if (pthread_create(&wth, NULL, daemon_worker_fn, NULL) != 0) {
+    pthread_attr_t wattr;
+    pthread_attr_init(&wattr);
+    (void)pthread_attr_setstacksize(&wattr, 2u * 1024u * 1024u);
+    int wrc = pthread_create(&wth, &wattr, daemon_worker_fn, NULL);
+    pthread_attr_destroy(&wattr);
+    if (wrc != 0) {
         close(sock);
         return 1;
     }
@@ -1439,24 +1753,45 @@ static int run_daemon(void) {
 
         uint64_t now = mono_ms();
         pthread_mutex_lock(&g_daemon.mu);
+        int busy = (g_daemon.transfer_state == X2D_MTA_ST_PREPARING ||
+                    g_daemon.transfer_state == X2D_MTA_ST_CONNECTING ||
+                    g_daemon.transfer_state == X2D_MTA_ST_WAITING_ACCEPT ||
+                    g_daemon.transfer_state == X2D_MTA_ST_TRANSFERRING);
+
         if (req.cmd == X2D_MTA_CMD_STATUS) {
             if (g_daemon.active_session) g_daemon.last_heartbeat_ms = now;
         } else if (req.cmd == X2D_MTA_CMD_START_SCAN) {
-            g_daemon.active_session = 1;
-            g_daemon.want_scan = 1;
-            g_daemon.stop_requested = 0;
-            g_daemon.last_heartbeat_ms = now;
-            if (req.photo_ref[0]) {
-                snprintf(g_daemon.req_photo_ref, sizeof(g_daemon.req_photo_ref), "%.255s", req.photo_ref);
+            uint8_t want_p = (req.proto == X2D_SHARE_PROTO_AIRDROP)
+                ? X2D_SHARE_PROTO_AIRDROP : X2D_SHARE_PROTO_MTA;
+            if (!busy) {
+                if (g_daemon.want_proto != want_p) {
+                    /* Protocol switch: clear stale peer list & transfer state immediately */
+                    memset(g_daemon.peers, 0, sizeof(g_daemon.peers));
+                    g_daemon.transfer_state = X2D_MTA_ST_IDLE;
+                    g_daemon.progress_pct = 0u;
+                    g_daemon.last_err = X2D_SHARE_ERR_NONE;
+                    g_daemon.want_proto = want_p;
+                    g_srv_stop = 1; /* interrupt any ongoing scan step cleanly */
+                }
+                g_daemon.active_session = 1;
+                g_daemon.want_scan = 1;
+                g_daemon.stop_requested = 0;
+                g_daemon.last_heartbeat_ms = now;
+                g_srv_stop = 0;
+                if (req.photo_ref[0]) {
+                    snprintf(g_daemon.req_photo_ref, sizeof(g_daemon.req_photo_ref), "%.255s", req.photo_ref);
+                }
             }
         } else if (req.cmd == X2D_MTA_CMD_SEND) {
             /* Single-shot: ignore if already transferring */
-            if (g_daemon.transfer_state != X2D_MTA_ST_PREPARING &&
-                g_daemon.transfer_state != X2D_MTA_ST_CONNECTING &&
-                g_daemon.transfer_state != X2D_MTA_ST_WAITING_ACCEPT &&
-                g_daemon.transfer_state != X2D_MTA_ST_TRANSFERRING) {
+            if (!busy) {
+                uint8_t p = (req.proto == X2D_SHARE_PROTO_AIRDROP) ? X2D_SHARE_PROTO_AIRDROP
+                          : (req.proto == X2D_SHARE_PROTO_MTA) ? X2D_SHARE_PROTO_MTA
+                          : (g_daemon.want_proto != X2D_SHARE_PROTO_NONE ? g_daemon.want_proto : X2D_SHARE_PROTO_MTA);
                 g_daemon.active_session = 1;
                 g_daemon.want_scan = 1;
+                g_daemon.want_proto = p;
+                g_daemon.req_proto = p;
                 g_daemon.stop_requested = 0;
                 g_daemon.last_heartbeat_ms = now;
                 memcpy(g_daemon.req_bda, req.target_bda, 6);
@@ -1499,14 +1834,23 @@ static int run_ipc_cli(int argc, char **argv) {
     struct X2dMtaIpcResp resp;
     uint32_t seq = 1u;
 
+    uint8_t proto = X2D_SHARE_PROTO_MTA;
+    int prefer_raw = 0;
+    for (int a = 2; a < argc; ++a) {
+        if (strcmp(argv[a], "--airdrop") == 0) proto = X2D_SHARE_PROTO_AIRDROP;
+        else if (strcmp(argv[a], "--raw") == 0) prefer_raw = 1;
+    }
+
     if (strcmp(argv[1], "ipc-scan") == 0) {
-        int sec = (argc >= 3) ? atoi(argv[2]) : 5;
+        int sec = 5;
+        if (argc >= 3 && argv[2][0] != '-') sec = atoi(argv[2]);
         if (sec < 1) sec = 1;
         if (sec > 20) sec = 20;
         memset(&req, 0, sizeof(req));
         req.magic = X2D_MTA_IPC_MAGIC;
         req.seq = seq++;
         req.cmd = X2D_MTA_CMD_START_SCAN;
+        req.proto = proto;
         (void)sendto(sock, &req, sizeof(req), 0, (struct sockaddr *)&sa, sizeof(sa));
         struct pollfd pfd = { .fd = sock, .events = POLLIN };
         if (poll(&pfd, 1, 1000) > 0) (void)recv(sock, &resp, sizeof(resp), 0);
@@ -1517,17 +1861,18 @@ static int run_ipc_cli(int argc, char **argv) {
             req.magic = X2D_MTA_IPC_MAGIC;
             req.seq = seq++;
             req.cmd = X2D_MTA_CMD_STATUS;
+            req.proto = proto;
             (void)sendto(sock, &req, sizeof(req), 0, (struct sockaddr *)&sa, sizeof(sa));
             if (poll(&pfd, 1, 1000) > 0 && recv(sock, &resp, sizeof(resp), 0) == (ssize_t)sizeof(resp)) {
-                printf("[ipc] t=%dms peers=%u wifi=%u st=%u\n", (i + 1) * 500,
-                       (unsigned)resp.peer_count, (unsigned)resp.wifi_ready, (unsigned)resp.transfer_state);
+                printf("[ipc] t=%dms proto=%u peers=%u wifi=%u st=%u err=%u\n", (i + 1) * 500,
+                       (unsigned)resp.active_proto, (unsigned)resp.peer_count,
+                       (unsigned)resp.wifi_ready, (unsigned)resp.transfer_state, (unsigned)resp.last_err);
                 for (unsigned k = 0; k < resp.peer_count; ++k) {
                     const struct X2dMtaIpcPeer *p = &resp.peers[k];
-                    printf("  #%u %02X:%02X:%02X:%02X:%02X:%02X brand=0x%02X(%s) 5G=%u id=0x%04X rssi=%d name=\"%s\"\n",
+                    printf("  #%u %02X:%02X:%02X:%02X:%02X:%02X kind=%u id=%u rssi=%d name=\"%s\"\n",
                            k, p->bd_addr[0], p->bd_addr[1], p->bd_addr[2],
                            p->bd_addr[3], p->bd_addr[4], p->bd_addr[5],
-                           (unsigned)p->brand_id, x2d_mta_brand_name(p->brand_id),
-                           (unsigned)p->supports_5ghz, (unsigned)p->sender_id, (int)p->rssi, p->name);
+                           (unsigned)p->device_kind, (unsigned)p->sender_id, (int)p->rssi, p->name);
                 }
                 fflush(stdout);
             }
@@ -1550,12 +1895,12 @@ static int run_ipc_cli(int argc, char **argv) {
             close(sock);
             return 1;
         }
-        const char *ref = (argc >= 4) ? argv[3] : "";
-        int prefer_raw = (argc >= 5 && strcmp(argv[4], "--raw") == 0) ? 1 : 0;
+        const char *ref = (argc >= 4 && argv[3][0] != '-') ? argv[3] : "";
         memset(&req, 0, sizeof(req));
         req.magic = X2D_MTA_IPC_MAGIC;
         req.seq = seq++;
         req.cmd = X2D_MTA_CMD_SEND;
+        req.proto = proto;
         if (prefer_raw) req.flags = X2D_MTA_SEND_PREFER_RAW;
         memcpy(req.target_bda, bda, 6);
         snprintf(req.photo_ref, sizeof(req.photo_ref), "%s", ref);
@@ -1569,11 +1914,12 @@ static int run_ipc_cli(int argc, char **argv) {
             req.magic = X2D_MTA_IPC_MAGIC;
             req.seq = seq++;
             req.cmd = X2D_MTA_CMD_STATUS;
+            req.proto = proto;
             (void)sendto(sock, &req, sizeof(req), 0, (struct sockaddr *)&sa, sizeof(sa));
             if (poll(&pfd, 1, 1000) > 0 && recv(sock, &resp, sizeof(resp), 0) == (ssize_t)sizeof(resp)) {
-                printf("[ipc-send] st=%u pct=%u err=%u file=\"%s\"\n",
-                       (unsigned)resp.transfer_state, (unsigned)resp.progress_pct,
-                       (unsigned)resp.last_err, resp.resolved_name);
+                printf("[ipc-send] proto=%u st=%u pct=%u err=%u file=\"%s\"\n",
+                       (unsigned)resp.active_proto, (unsigned)resp.transfer_state,
+                       (unsigned)resp.progress_pct, (unsigned)resp.last_err, resp.resolved_name);
                 fflush(stdout);
                 if (resp.transfer_state == X2D_MTA_ST_DONE ||
                     resp.transfer_state == X2D_MTA_ST_ERROR) {

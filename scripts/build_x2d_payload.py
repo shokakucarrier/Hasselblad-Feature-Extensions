@@ -2362,7 +2362,7 @@ def extract_sysroot_from_cim(cim_path: Path, sysroot: Path, work_dir: Path) -> N
     fw_dir = work_dir / "fw_extract"
     fw_dir.mkdir(parents=True, exist_ok=True)
     libcrypto = None
-    for cand in ("libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.dylib"):
+    for cand in ("libcrypto.so.4", "libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so", "libcrypto.dylib"):
         try:
             libcrypto = ctypes.CDLL(cand)
             break

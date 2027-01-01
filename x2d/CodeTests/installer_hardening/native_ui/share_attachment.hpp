@@ -13,7 +13,8 @@
 namespace x2dui {
 
 class ShareAttachment {
- static constexpr unsigned kMaxTiles = 5;
+ static constexpr unsigned kMaxTiles = X2D_MTA_IPC_MAX_PEERS;
+ static constexpr unsigned kVisibleTiles = 4;
  struct Binding : LocalHeap {
   ShareAttachment* self;
   int id;
@@ -53,23 +54,38 @@ class ShareAttachment {
  void* rowMta_ = nullptr;
  void* rowMtaMouse_ = nullptr;
 
- // Expanded 互传联盟 device shelf
+ // Expanded device shelf (shared by 互传联盟 & AirDrop, supports horizontal scroll)
  void* shelfRoot_ = nullptr;
  void* shelfEmptyText_ = nullptr;
+ void* shelfMouse_ = nullptr;
+ void* shelfScrollTrack_ = nullptr;
+ void* shelfScrollThumb_ = nullptr;
  struct TileUi {
   void* root = nullptr;
   void* progTrack = nullptr;
   void* progFill = nullptr;
   void* icon = nullptr;
   void* label = nullptr;
-  void* touch = nullptr;
   uint8_t bda[6]{};
   uint8_t kind = 255;
   bool valid = false;
  } tiles_[kMaxTiles];
+ double shelfScrollX_ = 0.0;
+ double shelfMaxScroll_ = 0.0;
+ double shelfPressX_ = 0.0;
+ double shelfPressScrollX_ = 0.0;
+ double shelfTileW_ = 0.0;
+ double shelfRowW_ = 0.0;
+ double shelfH_ = 0.0;
+ double shelfSx_ = 1.0;
+ double shelfSy_ = 1.0;
+ unsigned shelfPeerCount_ = 0;
+ bool shelfPressed_ = false;
+ bool shelfDragging_ = false;
 
  void* div1_ = nullptr;
  void* rowAirDrop_ = nullptr;
+ void* rowAirDropMouse_ = nullptr;
  void* div2_ = nullptr;
  void* rowQuickShare_ = nullptr;
  void* div3_ = nullptr;
@@ -78,9 +94,14 @@ class ShareAttachment {
  void* rawNoteText_ = nullptr;
  void* rawNoteText2_ = nullptr;
 
- // State
+ // State (strictly mutually exclusive accordion: at most one protocol expanded)
+ enum class ExpandedProto : uint8_t {
+  None    = X2D_SHARE_PROTO_NONE,
+  Mta     = X2D_SHARE_PROTO_MTA,
+  AirDrop = X2D_SHARE_PROTO_AIRDROP,
+ };
  bool pageOpen_ = false;
- bool mtaExpanded_ = false;
+ ExpandedProto expanded_ = ExpandedProto::None;
  bool sendRaw_ = false;
  bool wifiWasOn_ = false;
  bool wifiTurnedOnByUs_ = false;
@@ -89,8 +110,12 @@ class ShareAttachment {
  uint64_t nowMs_ = 0;
  char currentPhotoRef_[256]{};
 
- // Track devices completed in this Share page session so their progress bar stays green
- uint8_t doneBdas_[8][6]{};
+ // Track devices completed in this Share page session per protocol so their progress bar stays green
+ struct DoneRecord {
+  uint8_t proto;
+  uint8_t bda[6];
+ };
+ DoneRecord doneList_[12]{};
  unsigned doneCount_ = 0;
 
  X2dMtaClient client_{};
@@ -109,11 +134,15 @@ class ShareAttachment {
  bool ensurePage(void* root);
  void openPage(void* root);
  void closePage();
- void toggleMtaExpand();
+ void toggleProtoExpand(ExpandedProto proto);
  void toggleSendRaw();
  void clickDeviceTile(unsigned idx);
- void markBdaDone(const uint8_t bda[6]);
- bool isBdaDone(const uint8_t bda[6]) const;
+ void applyShelfScroll();
+ void resetShelfScroll();
+ void markPeerDone(uint8_t proto, const uint8_t bda[6]);
+ bool isPeerDone(uint8_t proto, const uint8_t bda[6]) const;
+ void formatProtoStatus(ExpandedProto proto, char16_t out[48], unsigned& colorOut) const;
+ void layoutShelf(const StockMetricsSnapshot& m, double leftM, double rowW, double y, double shelfH);
  void layoutPage(const StockMetricsSnapshot& m, double w, double h);
  void capturePhotoRef(void* browseView, void* browseList, const char* albumDir);
  double locateFilenameRightEdge(void* browseList, const char* nameUtf8, double fallbackX) const;

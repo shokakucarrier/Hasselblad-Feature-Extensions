@@ -449,8 +449,94 @@ static inline int x2d_ad_chunked_write_cb(void *ctx, const uint8_t *data, size_t
     return rc;
 }
 
+#define X2D_AD_STAGE_CONNECTING     2u
+#define X2D_AD_STAGE_WAITING_ACCEPT 3u
+#define X2D_AD_STAGE_TRANSFERRING   4u
+#define X2D_AD_STAGE_DONE           5u
+
+#define X2D_AD_ERR_REJECTED         (-180)
+#define X2D_AD_ERR_ABORTED          (-190)
+
+typedef void (*x2d_ad_progress_fn)(void *ctx, uint8_t stage, uint8_t pct);
+
+struct X2dAdChunkedCtx {
+    struct X2dAirDropConn *conn;
+    uint64_t               total_bytes;
+    uint64_t               sent_bytes;
+    uint8_t                last_pct;
+    x2d_ad_progress_fn     on_progress;
+    void                  *progress_ctx;
+    volatile int          *stop_flag;
+};
+
+static inline int x2d_ad_chunked_progress_write_cb(void *ctx, const uint8_t *data, size_t len) {
+    struct X2dAdChunkedCtx *cc = (struct X2dAdChunkedCtx *)ctx;
+    if (cc->stop_flag && *cc->stop_flag) return -2;
+    if (len == 0u) return 0;
+    int rc = x2d_ad_chunked_write_cb(cc->conn, data, len);
+    if (rc != 0) return rc;
+    cc->sent_bytes += (uint64_t)len;
+    if (cc->on_progress && cc->total_bytes > 0u) {
+        /* DVZip for JPEG/HEIF/3FR is ~1:1 ratio; cap at 99% until HTTP 200 arrives */
+        uint64_t p = (cc->sent_bytes * 99u) / cc->total_bytes;
+        if (p > 99u) p = 99u;
+        if ((uint8_t)p != cc->last_pct) {
+            cc->last_pct = (uint8_t)p;
+            cc->on_progress(cc->progress_ctx, X2D_AD_STAGE_TRANSFERRING, (uint8_t)p);
+        }
+    }
+    return 0;
+}
+
+/* Lightweight /Discover-only probe (no user prompt on receiver) to resolve
+ * Apple ReceiverComputerName and ReceiverModelName for UI display.
+ * Returns HTTP status (200 on success) or <0 on connection/protocol error. */
+static inline int x2d_airdrop_discover_peer_with_opener(
+    x2d_ad_open_conn_fn open_fn, void *open_ctx, int timeout_sec,
+    char *name_out, size_t name_cap,
+    char *model_out, size_t model_cap) {
+    if (name_out && name_cap) name_out[0] = '\0';
+    if (model_out && model_cap) model_out[0] = '\0';
+    if (!open_fn) return -10;
+
+    struct X2dBpBuf req, resp;
+    x2d_bp_buf_init(&req);
+    x2d_bp_buf_init(&resp);
+    if (x2d_airdrop_build_discover_plist(&req) != 0) {
+        x2d_bp_buf_free(&req);
+        x2d_bp_buf_free(&resp);
+        return -12;
+    }
+
+    struct X2dAirDropConn c;
+    memset(&c, 0, sizeof(c));
+    if (open_fn(open_ctx, &c, timeout_sec > 0 ? timeout_sec : 6) != 0) {
+        x2d_bp_buf_free(&req);
+        x2d_bp_buf_free(&resp);
+        return -13;
+    }
+    int http = x2d_ad_http_post_bplist_ex(&c, "/Discover", req.data, req.len, 0, &resp);
+    x2d_ad_conn_close(&c);
+    x2d_bp_buf_free(&req);
+
+    if (http == 200 && resp.len >= 40u) {
+        struct X2dBpReader rd;
+        if (x2d_bp_reader_init(&rd, resp.data, resp.len) == 0) {
+            if (name_out && name_cap) {
+                x2d_bp_dict_get_string(&rd, "ReceiverComputerName", name_out, name_cap);
+            }
+            if (model_out && model_cap) {
+                x2d_bp_dict_get_string(&rd, "ReceiverModelName", model_out, model_cap);
+            }
+        }
+    }
+    x2d_bp_buf_free(&resp);
+    return http;
+}
+
 /* High-level 3-phase AirDrop send: /Discover -> /Ask -> /Upload (streaming DVZip).
- * Returns 0 on full success, or negative error code / HTTP failure status. */
+ * Returns 0 on full success, X2D_AD_ERR_REJECTED if receiver declined (/Ask 401),
+ * X2D_AD_ERR_ABORTED if cancelled via stop_flag, or negative error code. */
 struct X2dAirDropSendResult {
     int      discover_http;
     int      ask_http;
@@ -460,9 +546,10 @@ struct X2dAirDropSendResult {
     uint64_t uploaded_wire_bytes;
 };
 
-static inline int x2d_airdrop_send_files_with_opener(
+static inline int x2d_airdrop_send_files_with_opener_ex(
     x2d_ad_open_conn_fn open_fn, void *open_ctx,
     const char *sender_name, const char *const *file_paths, size_t num_files,
+    x2d_ad_progress_fn on_progress, void *progress_ctx, volatile int *stop_flag,
     struct X2dAirDropSendResult *res_out) {
     struct X2dAirDropSendResult res;
     memset(&res, 0, sizeof(res));
@@ -479,6 +566,8 @@ static inline int x2d_airdrop_send_files_with_opener(
     memset(&c, 0, sizeof(c));
     int conn_open = 0;
 
+    if (on_progress) on_progress(progress_ctx, X2D_AD_STAGE_CONNECTING, 0u);
+
     /* Phase 1: POST /Discover on Conn #1 */
     {
         struct X2dBpBuf req, resp;
@@ -488,7 +577,12 @@ static inline int x2d_airdrop_send_files_with_opener(
             rc = -12;
             goto done;
         }
-        if (open_fn(open_ctx, &c, 30) != 0) {
+        if (stop_flag && *stop_flag) {
+            x2d_bp_buf_free(&req);
+            rc = X2D_AD_ERR_ABORTED;
+            goto done;
+        }
+        if (open_fn(open_ctx, &c, 20) != 0) {
             x2d_bp_buf_free(&req);
             rc = -13;
             goto done;
@@ -516,6 +610,11 @@ static inline int x2d_airdrop_send_files_with_opener(
             rc = -14;
             goto done;
         }
+    }
+
+    if (stop_flag && *stop_flag) {
+        rc = X2D_AD_ERR_ABORTED;
+        goto done;
     }
 
     /* Generate a per-transfer UUID v4 shared between /Ask (TransferID: {id: UUID}) and /Upload (TransferID header) */
@@ -572,13 +671,14 @@ static inline int x2d_airdrop_send_files_with_opener(
             rc = -16;
             goto done;
         }
-        if (open_fn(open_ctx, &c, 120) != 0) {
+        if (open_fn(open_ctx, &c, 90) != 0) {
             x2d_bp_buf_free(&req);
             x2d_bp_buf_free(&resp);
             rc = -17;
             goto done;
         }
         conn_open = 1;
+        if (on_progress) on_progress(progress_ctx, X2D_AD_STAGE_WAITING_ACCEPT, 0u);
         fprintf(stderr, "[T+%llums] [AirDrop] Sending /Ask (%zu B, TransferID=%s) on Conn #2...\n",
                 (unsigned long long)(x2d_ad_now_ms() - t_start), req.len,
                 use_legacy_cpio ? "(legacy)" : transfer_id);
@@ -587,6 +687,14 @@ static inline int x2d_airdrop_send_files_with_opener(
                 (unsigned long long)(x2d_ad_now_ms() - t_start), res.ask_http, resp.len);
         x2d_bp_buf_free(&req);
         x2d_bp_buf_free(&resp);
+        if (stop_flag && *stop_flag) {
+            rc = X2D_AD_ERR_ABORTED;
+            goto done;
+        }
+        if (res.ask_http == 401 || res.ask_http == 403) {
+            rc = X2D_AD_ERR_REJECTED;
+            goto done;
+        }
         if (res.ask_http != 200) {
             rc = -18;
             goto done;
@@ -595,6 +703,7 @@ static inline int x2d_airdrop_send_files_with_opener(
 
     /* Phase 3: POST /Upload on SAME Conn #2 (DVZip default; legacy gzip-CPIO via X2D_AD_UPLOAD_MODE=cpio) */
     {
+        if (on_progress) on_progress(progress_ctx, X2D_AD_STAGE_TRANSFERRING, 1u);
         const char *ctype = use_legacy_cpio ? "application/x-cpio" : "application/x-dvzip";
         char hdr[640];
         int hlen = snprintf(hdr, sizeof(hdr),
@@ -616,13 +725,26 @@ static inline int x2d_airdrop_send_files_with_opener(
             rc = -20;
             goto done;
         }
+        struct X2dAdChunkedCtx cctx;
+        memset(&cctx, 0, sizeof(cctx));
+        cctx.conn = &c;
+        cctx.total_bytes = total_file_bytes;
+        cctx.last_pct = 1u;
+        cctx.on_progress = on_progress;
+        cctx.progress_ctx = progress_ctx;
+        cctx.stop_flag = stop_flag;
+
         int s_rc = use_legacy_cpio
             ? x2d_airdrop_stream_files_gzip_cpio(&zlib, file_paths, num_files,
-                                                 x2d_ad_chunked_write_cb, &c,
+                                                 x2d_ad_chunked_progress_write_cb, &cctx,
                                                  &res.uploaded_wire_bytes)
             : x2d_airdrop_stream_files_dvzip(&zlib, file_paths, num_files,
-                                             x2d_ad_chunked_write_cb, &c,
+                                             x2d_ad_chunked_progress_write_cb, &cctx,
                                              &res.uploaded_wire_bytes);
+        if (stop_flag && *stop_flag) {
+            rc = X2D_AD_ERR_ABORTED;
+            goto done;
+        }
         if (s_rc != 0) {
             rc = -21;
             goto done;
@@ -642,12 +764,22 @@ static inline int x2d_airdrop_send_files_with_opener(
             rc = -23;
             goto done;
         }
+        if (on_progress) on_progress(progress_ctx, X2D_AD_STAGE_DONE, 100u);
     }
 done:
     if (conn_open) { x2d_ad_conn_close(&c); conn_open = 0; }
     x2d_zlib_close(&zlib);
     if (res_out) *res_out = res;
     return rc;
+}
+
+static inline int x2d_airdrop_send_files_with_opener(
+    x2d_ad_open_conn_fn open_fn, void *open_ctx,
+    const char *sender_name, const char *const *file_paths, size_t num_files,
+    struct X2dAirDropSendResult *res_out) {
+    return x2d_airdrop_send_files_with_opener_ex(
+        open_fn, open_ctx, sender_name, file_paths, num_files,
+        NULL, NULL, NULL, res_out);
 }
 
 struct X2dAdSockOpenerCtx {

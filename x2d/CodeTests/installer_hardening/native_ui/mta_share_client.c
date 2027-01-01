@@ -18,6 +18,7 @@ void x2d_mta_client_close(X2dMtaClient* c) {
  c->fd = -1;
  c->active = 0;
  c->connected = 0;
+ c->desired_proto = X2D_SHARE_PROTO_NONE;
 }
 
 static int ensure_sock(X2dMtaClient* c) {
@@ -37,7 +38,7 @@ static int ensure_sock(X2dMtaClient* c) {
  return 0;
 }
 
-static int send_req(X2dMtaClient* c, uint32_t cmd, uint32_t flags,
+static int send_req(X2dMtaClient* c, uint32_t cmd, uint32_t flags, uint8_t proto,
                     const uint8_t bda[6], const char* photo_ref, uint64_t now_ms) {
  if (!c || ensure_sock(c) != 0) return 0;
  struct X2dMtaIpcReq req;
@@ -46,6 +47,7 @@ static int send_req(X2dMtaClient* c, uint32_t cmd, uint32_t flags,
  req.seq = ++c->seq;
  req.cmd = cmd;
  req.flags = flags;
+ req.proto = proto;
  if (bda) memcpy(req.target_bda, bda, 6);
  if (photo_ref && photo_ref[0]) {
   size_t n = strlen(photo_ref);
@@ -66,22 +68,32 @@ static int send_req(X2dMtaClient* c, uint32_t cmd, uint32_t flags,
  return 1;
 }
 
-int x2d_mta_client_start_scan(X2dMtaClient* c, const char* photo_ref, uint64_t now_ms) {
+int x2d_mta_client_start_scan(X2dMtaClient* c, uint8_t proto, const char* photo_ref, uint64_t now_ms) {
  if (!c) return 0;
+ if (c->desired_proto != proto) {
+  /* Clear cached peers/state immediately on protocol switch so UI shows "切换模式中…" cleanly */
+  memset(&c->resp, 0, sizeof(c->resp));
+  c->resp.active_proto = X2D_SHARE_PROTO_NONE;
+ }
+ c->desired_proto = proto;
  c->active = 1;
- return send_req(c, X2D_MTA_CMD_START_SCAN, 0u, NULL, photo_ref, now_ms);
+ return send_req(c, X2D_MTA_CMD_START_SCAN, 0u, proto, NULL, photo_ref, now_ms);
 }
 
-int x2d_mta_client_send(X2dMtaClient* c, const uint8_t bda[6], const char* photo_ref, int prefer_raw, uint64_t now_ms) {
+int x2d_mta_client_send(X2dMtaClient* c, uint8_t proto, const uint8_t bda[6], const char* photo_ref,
+                        int prefer_raw, uint64_t now_ms) {
  if (!c || !bda) return 0;
+ c->desired_proto = proto;
  c->active = 1;
- return send_req(c, X2D_MTA_CMD_SEND, prefer_raw ? X2D_MTA_SEND_PREFER_RAW : 0u, bda, photo_ref, now_ms);
+ return send_req(c, X2D_MTA_CMD_SEND, prefer_raw ? X2D_MTA_SEND_PREFER_RAW : 0u, proto, bda, photo_ref, now_ms);
 }
 
 int x2d_mta_client_stop(X2dMtaClient* c, int restore_ap, uint64_t now_ms) {
  if (!c) return 0;
  c->active = 0;
- int ok = send_req(c, X2D_MTA_CMD_STOP, restore_ap ? X2D_MTA_STOP_RESTORE_AP : 0u, NULL, NULL, now_ms);
+ c->desired_proto = X2D_SHARE_PROTO_NONE;
+ int ok = send_req(c, X2D_MTA_CMD_STOP, restore_ap ? X2D_MTA_STOP_RESTORE_AP : 0u,
+                   X2D_SHARE_PROTO_NONE, NULL, NULL, now_ms);
  memset(&c->resp, 0, sizeof(c->resp));
  return ok;
 }
@@ -93,9 +105,12 @@ void x2d_mta_client_poll(X2dMtaClient* c, uint64_t now_ms) {
    struct X2dMtaIpcResp r;
    ssize_t n = recv(c->fd, &r, sizeof(r), MSG_DONTWAIT);
    if (n == (ssize_t)sizeof(r) && r.magic == X2D_MTA_IPC_MAGIC) {
-    c->resp = r;
     c->connected = 1;
     c->last_rx_ms = now_ms;
+    /* Ignore stale in-flight packets belonging to the previous protocol during a switch */
+    if (c->desired_proto == X2D_SHARE_PROTO_NONE || r.active_proto == c->desired_proto) {
+     c->resp = r;
+    }
    } else {
     if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
      close(c->fd);
@@ -107,7 +122,7 @@ void x2d_mta_client_poll(X2dMtaClient* c, uint64_t now_ms) {
   }
  }
  if (now_ms >= c->last_send_ms + 250ULL) {
-  send_req(c, X2D_MTA_CMD_STATUS, 0u, NULL, NULL, now_ms);
+  send_req(c, X2D_MTA_CMD_STATUS, 0u, c->desired_proto, NULL, NULL, now_ms);
  }
  if (c->connected && now_ms > c->last_rx_ms + 3000ULL) {
   c->connected = 0;
