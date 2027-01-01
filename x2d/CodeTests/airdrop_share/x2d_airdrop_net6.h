@@ -15,6 +15,13 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <string.h>
+#include <time.h>
+
+static inline uint64_t x2d_net6_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
 
 #define X2D_IPV6_PROTO_TCP    6U
 #define X2D_IPV6_PROTO_UDP    17U
@@ -97,6 +104,7 @@ typedef struct {
     uint8_t self_ip[16];
     x2d_net6_tx_fn     tx_cb;
     x2d_net6_flush_fn  tx_flush_cb;
+    x2d_net6_flush_fn  pre_rtx_cb;
     x2d_net6_udp_rx_fn udp_cb;
     void              *user;
     x2d_tcp6_conn_t    tcp;
@@ -328,6 +336,7 @@ static inline size_t x2d_net6_eff_mss(const x2d_tcp6_conn_t *t) {
 
 static inline int x2d_net6_tcp_retransmit_n(x2d_net6_t *n6, size_t max_segs) {
     if (!n6 || n6->tcp.state != X2D_TCP_ESTABLISHED || n6->tcp.tx_len == 0) return 0;
+    if (n6->pre_rtx_cb) n6->pre_rtx_cb(n6->user);
     size_t eff_mss = x2d_net6_eff_mss(&n6->tcp);
     size_t off = 0, segs = 0;
     while (off < n6->tcp.tx_len && segs < max_segs) {
@@ -349,6 +358,54 @@ static inline int x2d_net6_tcp_retransmit_n(x2d_net6_t *n6, size_t max_segs) {
     }
     if (n6->tx_flush_cb) n6->tx_flush_cb(n6->user);
     return (int)off;
+}
+/* RFC 6675 SACK-bounded fast retransmit: only retransmit unsacked holes below max SACK edge */
+static inline int x2d_net6_tcp_retransmit_sack(x2d_net6_t *n6, size_t max_segs) {
+    if (!n6 || n6->tcp.state != X2D_TCP_ESTABLISHED || n6->tcp.tx_len == 0) return 0;
+    x2d_tcp6_conn_t *t = &n6->tcp;
+    size_t limit_bytes = 0;
+    if (t->sack_cnt > 0) {
+        uint32_t max_right = t->snd_una;
+        for (uint8_t i = 0; i < t->sack_cnt && i < 4U; ++i) {
+            if ((int32_t)(t->sack_right[i] - max_right) > 0) max_right = t->sack_right[i];
+        }
+        int32_t span = (int32_t)(max_right - t->snd_una);
+        if (span > 0) {
+            limit_bytes = (size_t)span;
+            if (limit_bytes > t->tx_len) limit_bytes = t->tx_len;
+        }
+    }
+    size_t eff_mss = x2d_net6_eff_mss(t);
+    if (limit_bytes == 0) {
+        /* No SACK info: conservatively retransmit only the single oldest segment */
+        limit_bytes = eff_mss < t->tx_len ? eff_mss : t->tx_len;
+        if (max_segs > 1U) max_segs = 1U;
+    }
+    size_t off = 0, segs = 0;
+    int did_bar = 0;
+    while (off < limit_bytes && segs < max_segs) {
+        size_t chunk = limit_bytes - off;
+        if (chunk > eff_mss) chunk = eff_mss;
+        uint32_t s_start = t->snd_una + (uint32_t)off;
+        uint32_t s_end   = s_start + (uint32_t)chunk;
+        if (x2d_net6_is_sacked(t, s_start, s_end)) {
+            off += chunk;
+            continue;
+        }
+        if (!did_bar) {
+            if (n6->pre_rtx_cb) n6->pre_rtx_cb(n6->user);
+            did_bar = 1;
+        }
+        int rc = x2d_net6_tcp_send_raw_seq(n6, s_start,
+                                           X2D_TCP_ACK | X2D_TCP_PSH,
+                                           t->tx_buf + t->tx_head + off, chunk);
+        if (rc < 0) { if (n6->tx_flush_cb) n6->tx_flush_cb(n6->user); return rc; }
+        off += chunk;
+        segs++;
+        t->rtx_cnt++;
+    }
+    if (segs > 0 && n6->tx_flush_cb) n6->tx_flush_cb(n6->user);
+    return (int)segs;
 }
 static inline int x2d_net6_tcp_retransmit(x2d_net6_t *n6) {
     return x2d_net6_tcp_retransmit_n(n6, 1U);
@@ -591,10 +648,19 @@ static inline void x2d_net6_handle_tcp(x2d_net6_t *n6, const uint8_t src_mac[6],
             t->dup_ack_cnt = 0;
         } else if (adv == 0 && dlen == 0 && t->tx_len > 0) {
             t->dup_ack_cnt++;
-            /* Fast Retransmit on 2 duplicate ACKs: retransmit up to 4 unsacked holes */
-            if (t->dup_ack_cnt == 2U && t->last_rtx_una != t->snd_una) {
-                t->last_rtx_una = t->snd_una;
-                x2d_net6_tcp_retransmit_n(n6, 4U);
+            /* RFC 6675 SACK-bounded Fast Retransmit with cooldown to prevent spurious dupack storms */
+            uint64_t now_r = x2d_net6_now_ms();
+            int first_fr = (t->last_rtx_una != t->snd_una) &&
+                           ((t->dup_ack_cnt == 2U && t->sack_cnt > 0) || t->dup_ack_cnt == 3U);
+            int repeat_fr = (t->dup_ack_cnt >= 3U) &&
+                            (now_r >= t->last_rtx_ms) &&
+                            ((now_r - t->last_rtx_ms) >= 15ULL);
+            if (first_fr || repeat_fr) {
+                int sent_segs = x2d_net6_tcp_retransmit_sack(n6, 16U);
+                if (sent_segs > 0) {
+                    t->last_rtx_una = t->snd_una;
+                    t->last_rtx_ms = now_r;
+                }
             }
         }
     }

@@ -117,55 +117,87 @@ static inline uint64_t x2d_tls6_now_ms(void) {
 static inline size_t x2d_tls6_win_cap_bytes(void) {
     static size_t s_cap = 0;
     if (s_cap == 0) {
-        s_cap = 131072U; /* 128 KB sweet spot for BCM43752 raw TX lbuf ring */
+        s_cap = 131072U; /* 128 KB: optimal BDP across Mac Studio, iPad, and iPhone X */
         const char *env = getenv("X2D_AWDL_WIN_KB");
         if (env && env[0]) {
             unsigned long kb = strtoul(env, NULL, 0);
-            if (kb >= 16UL && kb <= 480UL) s_cap = (size_t)kb * 1024U;
+            if (kb >= 16UL && kb <= 512UL) s_cap = (size_t)kb * 1024U;
         }
     }
     return s_cap;
 }
 
+static inline uint64_t x2d_tls6_rto_ms(void) {
+    static uint64_t s_rto = 0;
+    if (s_rto == 0) {
+        s_rto = 25ULL;
+        const char *env = getenv("X2D_AWDL_RTO_MS");
+        if (env && env[0]) {
+            unsigned long ms = strtoul(env, NULL, 0);
+            if (ms >= 15UL && ms <= 300UL) s_rto = (uint64_t)ms;
+        }
+    }
+    return s_rto;
+}
+
+static inline uint64_t x2d_tls6_awake_ms(void) {
+    static uint64_t s_awake = 0;
+    if (s_awake == 0) {
+        s_awake = 22ULL;
+        const char *env = getenv("X2D_AWDL_AWAKE_MS");
+        if (env && env[0]) {
+            unsigned long ms = strtoul(env, NULL, 0);
+            if (ms >= 8UL && ms <= 200UL) s_awake = (uint64_t)ms;
+        }
+    }
+    return s_awake;
+}
+
 /* Flush pending TLS ciphertext out to TCP/IPv6 and ingest incoming TCP bytes into net_bio */
 static inline void x2d_tls6_pump(x2d_tls6_t *t6, int wait_ms) {
-    uint8_t tmp[32768];
+    uint8_t tmp[65536];
     uint64_t now = x2d_tls6_now_ms();
     if (t6->n6 && t6->n6->tcp.snd_una != t6->last_seen_una) {
         t6->last_seen_una = t6->n6->tcp.snd_una;
         t6->last_rtx_ms = now;
     }
     /* Peer AW gate: if we track peer RX timestamps (wireless AWDL), avoid blasting
-     * large bursts while peer is off-channel (>35ms since last MGMT/DATA RX). */
+     * large bursts while peer is off-channel (>awake_ms since last MGMT/DATA RX). */
     int peer_awake = (t6->n6->tcp.last_peer_rx_ms == 0ULL) ||
-                     ((now - t6->n6->tcp.last_peer_rx_ms) <= 35ULL);
+                     ((now - t6->n6->tcp.last_peer_rx_ms) <= x2d_tls6_awake_ms());
 
     /* 1. Drain outbound ciphertext from net_bio -> TCP/IPv6 (bounded by peer_win & FW TX ring) */
     size_t max_win = x2d_tls6_win_cap_bytes();
     size_t win_cap = (t6->n6->tcp.last_rx_win > 0) ? (size_t)t6->n6->tcp.last_rx_win : max_win;
     if (win_cap > max_win) win_cap = max_win;
     if (win_cap > sizeof(t6->n6->tcp.tx_buf)) win_cap = sizeof(t6->n6->tcp.tx_buf);
+    size_t min_burst = (win_cap >= 98304U) ? (16U * X2D_NET6_TCP_MSS) : (win_cap / 4U);
+    size_t burst_sent = 0;
     while (t6->net_bio && t6->api->BIO_ctrl_pending(t6->net_bio) > 0) {
         if (t6->n6->tcp.state != X2D_TCP_ESTABLISHED) break;
         if (!peer_awake && t6->n6->tcp.tx_len >= 2U * X2D_NET6_TCP_MSS) break;
         if (t6->n6->tcp.tx_len >= win_cap) break;
         size_t avail = win_cap - t6->n6->tcp.tx_len;
         if (avail < X2D_NET6_TCP_MSS && t6->n6->tcp.tx_len > 0) break;
+        /* Avoid tiny A-MPDU fragments when the pipe already has plenty in flight */
+        size_t bio_pend = (size_t)t6->api->BIO_ctrl_pending(t6->net_bio);
+        if (peer_awake && t6->n6->tcp.tx_len >= 32768U && avail < min_burst && bio_pend >= min_burst) break;
         size_t want = avail > sizeof(tmp) ? sizeof(tmp) : avail;
-        if (want > 24U * X2D_NET6_TCP_MSS) want = 24U * X2D_NET6_TCP_MSS;
         int n = t6->api->BIO_read(t6->net_bio, tmp, (int)want);
         if (n <= 0) break;
         x2d_net6_tcp_send(t6->n6, tmp, (size_t)n);
         t6->tls_tx_bytes += (size_t)n;
+        burst_sent += (size_t)n;
         if (t6->last_rtx_ms == 0ULL) t6->last_rtx_ms = now;
-        break;
+        if (burst_sent >= 98304U) break; /* feed up to ~70 MPDUs per pump for full 64-MPDU A-MPDU */
     }
     /* 1b. Retransmit unacked TCP window only when snd_una stalls without ACK progress */
     if (t6->n6 && t6->n6->tcp.tx_len > 0) {
         uint64_t last_tx = t6->last_rtx_ms > t6->n6->tcp.last_rtx_ms ? t6->last_rtx_ms : t6->n6->tcp.last_rtx_ms;
-        uint64_t rtx_int = peer_awake ? 25ULL : 60ULL;
+        uint64_t rto_base = x2d_tls6_rto_ms();
+        uint64_t rtx_int = peer_awake ? rto_base : (rto_base > 50ULL ? rto_base : 50ULL);
         if (now - last_tx >= rtx_int) {
-            x2d_net6_tcp_retransmit_n(t6->n6, peer_awake ? 6U : 1U);
+            x2d_net6_tcp_retransmit_n(t6->n6, peer_awake ? 16U : 1U);
             t6->last_rtx_ms = now;
             t6->n6->tcp.last_rtx_ms = now;
             t6->n6->tcp.last_rtx_una = t6->n6->tcp.snd_una;
@@ -347,7 +379,7 @@ static inline int x2d_tls6_write(x2d_tls6_t *t6, const void *buf, size_t len) {
                             t6->n6->tcp.tx_len, t6->n6->tcp.rx_len, t6->tls_tx_bytes, t6->tls_rx_bytes);
                     return -1;
                 }
-                int wms = (t6->n6->tcp.tx_len >= wcap) ? 1 : 0;
+                int wms = (t6->n6->tcp.tx_len + (16U * X2D_NET6_TCP_MSS) > wcap) ? 1 : 0;
                 x2d_tls6_pump(t6, wms);
             }
             return r;

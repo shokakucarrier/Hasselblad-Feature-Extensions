@@ -34,7 +34,7 @@ import sys
 import tempfile
 
 RAM_BASE = 0x00170000
-HOOK_VA = 0x00180900
+HOOK_VA = 0x001808E0
 MEMCPY_VA = 0x0018329C
 WLC_MCTRL_VA = 0x0019C28E
 DOIOVAR_PATCH_VA = 0x0019C854
@@ -57,9 +57,27 @@ WLC_QUEUE_80211_FRAG_VA = 0x0008C0D0
 OSL_PKTFREE_VA = 0x00184824
 LBUF_TABLE_PTR_VA = 0x001701D0
 
+# Route B (SCB + ADDBA + A-MPDU TX) verified ROM/RAM functions
+WLC_SCBFIND_VA = 0x001D0D96
+WLC_SCB_CREATE_VA = 0x001BB078
+WLC_SCBFREE_VA = 0x001BAFA2
+WLC_SCB_SETSTATEBIT_VA = 0x001BB134
+WLC_AMPDU_TX_SCB_EN_VA = 0x0009912C
+WLC_AMPDU_TX_SCB_DIS_VA = 0x00099124
+WLC_AMPDU_SEND_ADDBA_VA = 0x0009803C
+WLC_AMPDU_RECV_ADDBA_VA = 0x0019FAD4
+WLC_SCB_RATESEL_INIT_VA = 0x001247C8
+WLC_SEND_Q_VA = 0x001D1DA0
+
 # 8 bytes of verified zero-padding between end of .data (0x1E0AD8) and .bss (0x1E0AE0)
 STATE_MODE_VA = 0x001E0AD8
 STATE_CNTS_VA = 0x001E0ADC
+
+# 8 bytes of verified zero-padding at the end of .bss (0x1E1CA8+13=0x1E1CB5..0x1E1CC0, RW)
+STATE_SCB_VA = 0x001E1CB8       # uint32_t awdl_peer_scb (0 when inactive)
+STATE_AMPDU_VA = 0x001E1CBC     # lo16 = ampdu_tx_cnt, hi16 = addba_resp_rx_cnt
+STATE_DIAG_VA = 0x001E1C60      # 8 bytes safe zero cave (0x1E1B50..0x1E1C80 unused .bss): txc_lo, txc_hi, txframeid, aqm|pktinfo
+HOOK_MAX_CODE_BYTES = 0x0720    # 1,824 bytes (0x1808E0..0x181000, RX MPU region)
 
 ASM_SRC = f"""
     .syntax unified
@@ -119,11 +137,13 @@ check_ad2x:
     beq     ad2x_tx_raw_rate
     cmp     r4, #5
     beq     ad2x_tx_batch
+    cmp     r4, #6
+    beq.w   ad2x_ampdu_ctrl
     b.w     restore_orig_iovar
 
 ad2x_tx_raw:
-    @ r6 = flen (24..1560), frame bytes at r7 + 13
-    cmp     r6, #24
+    @ r6 = flen (20..1560), frame bytes at r7 + 13 (20B allows 802.11 BAR)
+    cmp     r6, #20
     blo.w   ad2x_badlen
     cmp.w   r6, #1560
     bhi.w   ad2x_badlen
@@ -163,8 +183,8 @@ ad2x_tx_done:
     b       ad2x_get_stats
 
 ad2x_tx_raw_rate:
-    @ subcmd 4: r6 = flen (24..1560), rspec at r7+13, frame bytes at r7+17
-    cmp     r6, #24
+    @ subcmd 4: r6 = flen (20..1560), rspec at r7+13, frame bytes at r7+17
+    cmp     r6, #20
     blo.w   ad2x_badlen
     cmp.w   r6, #1560
     bhi.w   ad2x_badlen
@@ -300,6 +320,211 @@ ad2x_tx_nomem:
     mvn     r0, #11             @ -12 (BCME_NOMEM)
     pop     {{r4, r5, r6, r7, pc}}
 
+    @ =====================================================================
+    @ Route B helper: awdl_scb_teardown(wlc=r5)
+    @ Safely disables TXMOD_AMPDU and frees our temporary AWDL peer SCB.
+    @ =====================================================================
+awdl_scb_teardown:
+    push    {{r4, r6, lr}}
+    movw    r4, #{STATE_SCB_VA & 0xFFFF}
+    movt    r4, #{(STATE_SCB_VA >> 16) & 0xFFFF}
+    ldr     r6, [r4]            @ r6 = awdl_peer_scb
+    cmp     r6, #0
+    beq     awdl_td_done
+    movs    r0, #0
+    str     r0, [r4]            @ clear pointer first
+    str     r0, [r4, #4]        @ clear ampdu counters
+    ldr     r0, [r5, #0x78]     @ wlc->ampdu_tx
+    cmp     r0, #0
+    beq     awdl_td_free
+    mov     r1, r6
+    bl      fw_ampdu_tx_scb_dis @ wlc_ampdu_tx_scb_disable(ampdu_tx, scb)
+awdl_td_free:
+    mov     r0, r5
+    mov     r1, r6
+    bl      fw_wlc_scbfree      @ wlc_scbfree(wlc, scb)
+awdl_td_done:
+    pop     {{r4, r6, pc}}
+
+    @ =====================================================================
+    @ AD2X subcmd 6: AMPDU_PEER_SETUP (op in r6: 0=teardown, 1=setup, 2=query)
+    @   op=0: tears down temporary AWDL peer SCB -> out[20..23]=0
+    @   op=1: extra[0..5]=peer_mac -> creates SCB, enables TXMOD_AMPDU,
+    @         starts ADDBA (tid=0) -> out[20..23]=(seq0<<16)|ba_state
+    @   op=2: queries BA state -> out[20..23]=(tx<<24)|(rx<<16)|(wsize<<8)|state
+    @ =====================================================================
+ad2x_ampdu_ctrl:
+    cmp     r6, #0
+    bne     ad2x_ampdu_chk1
+    bl      awdl_scb_teardown
+    movs    r6, #0
+    b       ad2x_tx_done
+
+ad2x_ampdu_chk1:
+    cmp     r6, #2
+    beq     ad2x_ampdu_query
+    cmp     r6, #1
+    bne.w   ad2x_badlen
+    cmp     r3, #19             @ plen >= 13 + 6 (peer_mac)
+    blo.w   ad2x_badlen
+
+    bl      awdl_scb_teardown
+    ldr.w   r1, [r5, #0x1c0]    @ wlc->cfg
+    cmp     r1, #0
+    beq.w   ad2x_tx_nomem
+    ldr     r0, [r5, #0x78]     @ wlc->ampdu_tx
+    cmp     r0, #0
+    beq.w   ad2x_tx_nomem
+
+    @ Guard MTA/STA coexistence: never collide with an existing SCB
+    mov     r0, r5
+    add.w   r2, r7, #13         @ &peer_mac
+    bl      fw_wlc_scbfind
+    cmp     r0, #0
+    beq     ad2x_ampdu_create
+    mvn     r6, #15             @ -16 (-EBUSY)
+    b       ad2x_tx_done
+
+ad2x_ampdu_create:
+    mov     r0, r5
+    ldr.w   r1, [r5, #0x1c0]    @ wlc->cfg
+    add.w   r2, r7, #13         @ &peer_mac
+    ldr     r3, [r5, #0x30]     @ wlc->band
+    bl      fw_wlc_scb_create
+    cmp     r0, #0
+    beq.w   ad2x_tx_nomem
+    mov     r4, r0              @ r4 = scb
+
+    @ Mark SCB_WMECAP (0x40) | SCB_HTCAP (0x10000) | SCB_AMPDUCAP (0x40000) = 0x00050040
+    @ Without SCB_WMECAP|SCB_HTCAP (0x10040), wlc_queue_80211_frag rewrites TID 0 -> TID 7!
+    ldr     r1, [r4, #0]
+    movw    r2, #0x0040
+    movt    r2, #0x0005
+    orr     r1, r1, r2
+    str     r1, [r4, #0]
+
+    @ Mark SCB2_VHTCAP(0x0800)|HT_LDPC(0x80)|SGI20(1)|SGI40(2) = 0x0883 in scb->flags2
+    ldr     r1, [r4, #4]
+    movw    r2, #0x0883
+    orr     r1, r1, r2
+    str     r1, [r4, #4]
+
+    @ Mark AUTH | ASSOC | AUTHORIZED (0x13)
+    mov     r0, r5
+    mov     r1, r4
+    movs    r2, #0x13
+    bl      fw_wlc_scb_setstate
+
+    @ Populate HT MCS 0..15 ([scb+72..73]) + VHT 2SS MCS 0..9 ([scb_vht+2/4]) + init ratesel
+    movw    r1, #0xFFFF
+    strh.w  r1, [r4, #72]
+    ldr.w   r0, [r5, #1064]     @ wlc->vhti
+    cbz     r0, ad2x_ratesel_init
+    ldr     r3, [r0, #4]
+    ldr     r1, [r0, #8]
+    mov     r0, r4
+    blx     r3
+    ldr     r0, [r0]            @ scb_vht
+    cbz     r0, ad2x_ratesel_init
+    movs    r1, #3              @ VHT LDPC | SGI80
+    strh    r1, [r0, #2]
+    movw    r1, #0xFFFA         @ VHT 2SS MCS 0..9
+    strh    r1, [r0, #4]
+ad2x_ratesel_init:
+    mov     r0, r5
+    mov     r1, r4
+    bl      fw_scb_ratesel_init
+
+    @ Hook wlc_sendampdu into scb->tx_path ([scb+0x94])
+    ldr     r0, [r5, #0x78]     @ wlc->ampdu_tx
+    mov     r1, r4
+    bl      fw_ampdu_tx_scb_en
+
+    @ Fetch scb_ampdu cubby and initiate ADDBA (tid=0, force=1)
+    ldr     r6, [r5, #0x78]     @ r6 = ampdu_tx
+    ldr     r3, [r6, #4]        @ scb_cubby_fn
+    ldr     r1, [r6, #8]        @ scb_handle
+    mov     r0, r4              @ scb
+    blx     r3
+    ldr     r1, [r0]            @ r1 = scb_ampdu
+    cmp     r1, #0
+    beq     ad2x_ampdu_store
+    mov     r0, r6              @ ampdu_tx
+    movs    r2, #0              @ tid = 0
+    movs    r3, #1              @ force = 1
+    bl      fw_ampdu_send_addba
+
+ad2x_ampdu_store:
+    movw    r0, #{STATE_SCB_VA & 0xFFFF}
+    movt    r0, #{(STATE_SCB_VA >> 16) & 0xFFFF}
+    str     r4, [r0]
+    movs    r1, #0
+    str     r1, [r0, #4]
+
+    @ Return (scb->seqnum[0] << 16) | ba_state in out[20..23]
+    ldrh.w  r6, [r4, #0x72]
+    ubfx    r6, r6, #0, #12
+    lsls    r6, r6, #16
+    ldr     r0, [r5, #0x78]
+    ldr     r3, [r0, #4]
+    ldr     r1, [r0, #8]
+    mov     r0, r4
+    blx     r3
+    ldr     r0, [r0]
+    cmp     r0, #0
+    beq.w   ad2x_tx_done
+    @ Force full VHT A-MPDU aggregation limits on temporary AWDL SCB:
+    @   [+44]=7 (1MB max_rx_ampdu_bytes), [+45]=64 (max_pdu), [+46]=0 (density), [+47]=0xFF
+    movw    r1, #0x4007
+    movt    r1, #0xFF00
+    str     r1, [r0, #44]
+    ldr     r0, [r0, #8]        @ ini[0]
+    cmp     r0, #0
+    beq.w   ad2x_tx_done
+    ldrb    r1, [r0, #0]        @ ini->ba_state
+    orr     r6, r6, r1
+    b.w     ad2x_tx_done
+
+ad2x_ampdu_query:
+    movw    r7, #{STATE_SCB_VA & 0xFFFF}
+    movt    r7, #{(STATE_SCB_VA >> 16) & 0xFFFF}
+    ldr     r4, [r7]            @ r4 = awdl_peer_scb
+    movs    r6, #0
+    cmp     r4, #0
+    beq.w   ad2x_tx_done
+    ldr     r0, [r5, #0x78]
+    cmp     r0, #0
+    beq.w   ad2x_tx_done
+    ldr     r3, [r0, #4]
+    ldr     r1, [r0, #8]
+    mov     r0, r4
+    blx     r3
+    ldr     r0, [r0]
+    cmp     r0, #0
+    beq     ad2x_ampdu_qcnt
+    ldr     r0, [r0, #8]        @ ini[0]
+    cmp     r0, #0
+    beq     ad2x_ampdu_qcnt
+    ldrb    r1, [r0, #0]        @ ba_state
+    ldrb    r2, [r0, #1]        @ ba_wsize
+    orr.w   r6, r1, r2, lsl #8
+ad2x_ampdu_qcnt:
+    ldrh    r1, [r7, #6]        @ addba_resp_rx_cnt
+    uxtb    r1, r1
+    orr.w   r6, r6, r1, lsl #16
+    ldrh    r1, [r7, #4]        @ ampdu_tx_cnt
+    uxtb    r1, r1
+    orr.w   r6, r6, r1, lsl #24
+    ldr     r3, [sp, #20]
+    sub.w   r2, r7, #{STATE_SCB_VA - STATE_DIAG_VA}
+    ldr     r0, [r2, #0]        @ logged MacTxControlLow|High<<16
+    ldr     r1, [r2, #4]        @ logged diag45|pkt_flags_lo16<<16
+    str     r0, [r3, #0]
+    str     r1, [r3, #4]
+    str     r6, [r3, #20]
+    movs    r0, #0
+    pop     {{r4, r5, r6, r7, pc}}
+
 ad2x_set_monitor:
     movw    r0, #{STATE_MODE_VA & 0xFFFF}
     movt    r0, #{(STATE_MODE_VA >> 16) & 0xFFFF}
@@ -307,6 +532,12 @@ ad2x_set_monitor:
     movs    r1, #0
     str     r1, [r0, #4]        @ reset rx_total / rx_awdl counters
 
+    @ Always tear down temporary AWDL peer SCB when leaving monitor mode (MTA safety)
+    cmp     r6, #0
+    bne     ad2x_mon_mctrl
+    bl      awdl_scb_teardown
+
+ad2x_mon_mctrl:
     @ Call wlc_mctrl(wlc, 0x05800000, mode ? 0x05800000 : 0)
     mov     r0, r5
     mov.w   r1, #0x05800000
@@ -385,18 +616,12 @@ rx_sendup_common:
     strh    r0, [r4, #4]
 
     @ Ethernet src = 802.11 SA (hdr + 10)
-    ldrb    r0, [r7, #10]
-    strb    r0, [r4, #6]
-    ldrb    r0, [r7, #11]
-    strb    r0, [r4, #7]
-    ldrb    r0, [r7, #12]
-    strb    r0, [r4, #8]
-    ldrb    r0, [r7, #13]
-    strb    r0, [r4, #9]
-    ldrb    r0, [r7, #14]
-    strb    r0, [r4, #10]
-    ldrb    r0, [r7, #15]
-    strb    r0, [r4, #11]
+    ldrh    r0, [r7, #10]
+    strh    r0, [r4, #6]
+    ldrh    r0, [r7, #12]
+    strh    r0, [r4, #8]
+    ldrh    r0, [r7, #14]
+    strh    r0, [r4, #10]
 
     @ EtherType = 0x88B5
     movs    r0, #0x88
@@ -469,6 +694,8 @@ rx_mgmt_hook:
     cmp     r1, #0xD0
     bne     rx_mgmt_done
     ldrb    r1, [r7, #24]
+    cmp     r1, #0x03           @ BlockAck Action (ADDBA Response)?
+    beq     rx_mgmt_chk_addba
     cmp     r1, #0x7F
     bne     rx_mgmt_done
     ldrb    r1, [r7, #25]
@@ -480,6 +707,47 @@ rx_mgmt_hook:
     ldrb    r1, [r7, #27]
     cmp     r1, #0xF2
     bne     rx_mgmt_done
+    b       rx_mgmt_fwd
+
+rx_mgmt_chk_addba:
+    @ Route B: intercept AWDL ADDBA Response (cat=3, act=1, BSSID=00:25:00:FF:94:73)
+    cmp     r6, #33             @ 24B hdr + 9B ADDBA Resp body
+    blo     rx_mgmt_done
+    ldrb    r1, [r7, #25]
+    cmp     r1, #0x01           @ ADDBA Response
+    bne     rx_mgmt_done
+    ldrb    r1, [r7, #16]
+    cmp     r1, #0x00
+    bne     rx_mgmt_done
+    ldrb    r1, [r7, #17]
+    cmp     r1, #0x25
+    bne     rx_mgmt_done
+    ldrb    r1, [r7, #18]
+    cmp     r1, #0x00
+    bne     rx_mgmt_done
+    ldrb    r1, [r7, #19]
+    cmp     r1, #0xFF
+    bne     rx_mgmt_done
+    ldrb    r1, [r7, #20]
+    cmp     r1, #0x94
+    bne     rx_mgmt_done
+    ldrb    r1, [r7, #21]
+    cmp     r1, #0x73
+    bne     rx_mgmt_done
+    movw    r4, #{STATE_SCB_VA & 0xFFFF}
+    movt    r4, #{(STATE_SCB_VA >> 16) & 0xFFFF}
+    ldr     r1, [r4]            @ r1 = awdl_peer_scb
+    cmp     r1, #0
+    beq     rx_mgmt_fwd
+    ldr.w   r0, [r8, #0x78]     @ r0 = wlc->ampdu_tx
+    cmp     r0, #0
+    beq     rx_mgmt_fwd
+    add.w   r2, r7, #24         @ r2 = body
+    sub.w   r3, r6, #24         @ r3 = body_len
+    bl      fw_ampdu_recv_addba @ wlc_ampdu_recv_addba_resp(ampdu_tx, scb, body, len)
+    ldrh    r1, [r4, #6]        @ addba_resp_rx_cnt++
+    adds    r1, #1
+    strh    r1, [r4, #6]
 
 rx_mgmt_fwd:
     mov.w   r10, #1             @ flags = 1 (mgmt)
@@ -513,30 +781,20 @@ rx_data_hook:
     blo     rx_data_done
     ldr     r7, [r3, #8]
     adds    r7, #6              @ hdr = p->data + 6
-    subs    r6, #10             @ flen = p->len - 10
+    subs    r6, #6              @ flen = p->len - 6 (keep trailing FCS; userspace trims via A-MSDU/IPv6 len)
 
     @ mode == 2: forward ALL data frames for diagnostics
     cmp     r5, #2
     beq     rx_data_fwd
 
     @ Check Apple AWDL BSSID 00:25:00:FF:94:73 at hdr + 16..21
-    ldrb    r1, [r7, #16]
-    cmp     r1, #0x00
+    ldr     r1, [r7, #16]
+    ldr     r2, rx_bssid_lo
+    cmp     r1, r2
     bne     rx_data_done
-    ldrb    r1, [r7, #17]
-    cmp     r1, #0x25
-    bne     rx_data_done
-    ldrb    r1, [r7, #18]
-    cmp     r1, #0x00
-    bne     rx_data_done
-    ldrb    r1, [r7, #19]
-    cmp     r1, #0xFF
-    bne     rx_data_done
-    ldrb    r1, [r7, #20]
-    cmp     r1, #0x94
-    bne     rx_data_done
-    ldrb    r1, [r7, #21]
-    cmp     r1, #0x73
+    ldrh    r1, [r7, #20]
+    movw    r2, #0x7394
+    cmp     r1, r2
     bne     rx_data_done
 
 rx_data_fwd:
@@ -547,6 +805,9 @@ rx_data_done:
     pop.w   {{r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, lr}}
     push.w  {{r4, r5, r6, r7, r8, r9, r10, r11, lr}}
     b.w     fw_recv_data_cont
+    .balign 4
+rx_bssid_lo:
+    .word   0xFF002500
 
     @ =====================================================================
     @ Hook 4: wlc_sendpkt(wlc, sdu, wlcif) @ 0x1D232A (after ldr r3, [pc,#0x298])
@@ -587,6 +848,7 @@ sendpkt_hook:
     ldr     r7, [r6, #8]        @ r7 = sdu->data
     ldrh    r8, [r6, #12]       @ r8 = sdu->len
     sub.w   r8, r8, #20         @ r8 = flen
+    ldrh.w  r10, [r7, #14]      @ r10 = flags (bit 0 = AMPDU SCB TX)
     ldr.w   r9, [r7, #16]       @ r9 = rspec
     cmp.w   r9, #0
     bne     sendpkt_rate_ok
@@ -612,6 +874,33 @@ sendpkt_rate_ok:
     orr     r3, r3, #3
     strb.w  r3, [r4, #0x22]
 
+    @ Route B: if flags & 1 and awdl_peer_scb != 0, route via SCB + TID 0
+    movs    r3, #0              @ default scb = NULL (Route A)
+    tst.w   r10, #1
+    beq     sendpkt_queue
+    movw    r0, #{STATE_SCB_VA & 0xFFFF}
+    movt    r0, #{(STATE_SCB_VA >> 16) & 0xFFFF}
+    ldr     r2, [r0]
+    cmp     r2, #0
+    beq     sendpkt_queue
+    mov     r3, r2              @ scb = awdl_peer_scb (keep fixed rspec in r9)
+    ldr     r1, [r4, #0x10]     @ PKTPRIO(tx_pkt) = TID 0
+    bic     r1, r1, #7
+    str     r1, [r4, #0x10]
+    ldr     r1, [r4, #0x1c]     @ pkt->flags |= 0xc00 (WLF_AMPDU_MPDU | WLF_AMPDU_FIRST)
+    orr     r1, r1, #0xc00
+    str     r1, [r4, #0x1c]
+    ldrh    r1, [r7, #42]       @ dot11->seq at sdu->data + 20 + 22
+    lsrs    r1, r1, #4          @ 12-bit seqnum for wlc_ampdu_dotxstatus_aqm_complete
+    strh    r1, [r4, #0x20]
+    ldrh    r1, [r0, #4]        @ ampdu_tx_cnt++
+    adds    r1, #1
+    strh    r1, [r0, #4]
+
+sendpkt_queue:
+    ldr     r0, ampdu_diag_lit
+    and.w   r1, r10, #2         @ FLAG_MORE (bit 1): hold wlc_send_q across packets until FLUSH
+    str     r1, [r0, #12]
     sub     sp, #16
     ldr.w   r0, [r5, #0x1c0]    @ wlc->cfg
     movs    r1, #0
@@ -622,9 +911,11 @@ sendpkt_rate_ok:
     mov     r0, r5
     mov     r1, r4
     ldr.w   r2, [r5, #0x370]    @ wlc->active_queue
-    movs    r3, #0              @ scb = NULL
     bl      fw_queue_80211_frag
     add     sp, #16
+    ldr     r0, ampdu_diag_lit
+    movs    r1, #0
+    str     r1, [r0, #12]       @ always clear tx_hold on return so wlc_send_q can never deadlock
 
 sendpkt_free_sdu:
     movw    r7, #{LBUF_TABLE_PTR_VA & 0xFFFF}
@@ -649,6 +940,43 @@ sendpkt_pass:
     pop     {{r3, r4}}
     push.w  {{r4, r5, r6, r7, r8, r9, r10, r11, lr}}
     b.w     fw_wlc_sendpkt_cont
+
+    .global ampdu_txc_hook
+    .thumb_func
+ampdu_txc_hook:
+    ldr     r0, ampdu_diag_lit
+    ldr     r1, [r0, #{STATE_SCB_VA - STATE_DIAG_VA}]
+    cmp     r9, r1
+    bne     2f
+    ldrh    r1, [r7, #2]
+    tst.w   r1, #0x400
+    beq     2f
+    orr     r1, r1, #0x40
+    movs    r2, #0x00           @ clear RTS/CTS bits in MacTxControlHigh to avoid RTS stalls on AWDL
+    strh    r1, [r7, #2]
+    strh    r2, [r7, #4]
+    strh    r1, [r0, #0]
+    strh    r2, [r0, #2]
+    ldr     r1, [r7, #-4]
+    bic     r1, r1, #0x60000
+    str     r1, [r7, #-4]
+2:
+    ldrh    r3, [r7, #2]
+    str     r3, [sp, #0x1c]
+    b.w     fw_sendq_txh_cont
+
+    .global sendq_gate_hook
+    .thumb_func
+sendq_gate_hook:
+    ldr     r2, ampdu_diag_lit
+    ldr     r3, [r2, #12]
+    cbnz    r3, 3f
+    b.w     fw_wlc_send_q_all
+3:
+    bx      lr
+    .balign 4
+ampdu_diag_lit:
+    .word   {STATE_DIAG_VA}
 """
 
 LD_SCRIPT = f"""
@@ -668,6 +996,18 @@ PROVIDE(fw_osl_pktfree = {hex(OSL_PKTFREE_VA | 1)});
 PROVIDE(fw_recv_mgmtctl_cont = {hex(RECV_MGMTCTL_CONT_VA | 1)});
 PROVIDE(fw_recv_data_cont = {hex(RECV_DATA_CONT_VA | 1)});
 PROVIDE(fw_wlc_sendpkt_cont = {hex(WLC_SENDPKT_CONT_VA | 1)});
+PROVIDE(fw_wlc_scbfind = {hex(WLC_SCBFIND_VA | 1)});
+PROVIDE(fw_wlc_scb_create = {hex(WLC_SCB_CREATE_VA | 1)});
+PROVIDE(fw_wlc_scbfree = {hex(WLC_SCBFREE_VA | 1)});
+PROVIDE(fw_wlc_scb_setstate = {hex(WLC_SCB_SETSTATEBIT_VA | 1)});
+PROVIDE(fw_ampdu_tx_scb_en = {hex(WLC_AMPDU_TX_SCB_EN_VA | 1)});
+PROVIDE(fw_ampdu_tx_scb_dis = {hex(WLC_AMPDU_TX_SCB_DIS_VA | 1)});
+PROVIDE(fw_ampdu_send_addba = {hex(WLC_AMPDU_SEND_ADDBA_VA | 1)});
+PROVIDE(fw_ampdu_recv_addba = {hex(WLC_AMPDU_RECV_ADDBA_VA | 1)});
+PROVIDE(fw_scb_ratesel_init = {hex(WLC_SCB_RATESEL_INIT_VA | 1)});
+PROVIDE(fw_wlc_send_q = {hex(WLC_SEND_Q_VA | 1)});
+PROVIDE(fw_wlc_send_q_all = 0x1d1c75);
+PROVIDE(fw_sendq_txh_cont = 0x1d1aaf);
 """
 
 
@@ -685,6 +1025,23 @@ def encode_thumb2_bw(src_pc: int, dst_va: int) -> bytes:
     imm11 = (offset >> 1) & 0x7FF
     hw1 = 0xF000 | (S << 10) | imm10
     hw2 = 0x9000 | (J1 << 13) | (J2 << 11) | imm11
+    return struct.pack("<HH", hw1, hw2)
+
+
+def encode_thumb2_bl(src_pc: int, dst_va: int) -> bytes:
+    """Encode a 4-byte Thumb-2 BL from src_pc to dst_va."""
+    offset = dst_va - (src_pc + 4)
+    if offset < -(1 << 24) or offset >= (1 << 24) or (offset & 1):
+        raise ValueError(f"BL target out of range: {hex(src_pc)} -> {hex(dst_va)} (off={offset})")
+    S = (offset >> 24) & 1
+    I1 = (offset >> 23) & 1
+    I2 = (offset >> 22) & 1
+    J1 = (~(I1 ^ S)) & 1
+    J2 = (~(I2 ^ S)) & 1
+    imm10 = (offset >> 12) & 0x3FF
+    imm11 = (offset >> 1) & 0x7FF
+    hw1 = 0xF000 | (S << 10) | imm10
+    hw2 = 0xD000 | (J1 << 13) | (J2 << 11) | imm11
     return struct.pack("<HH", hw1, hw2)
 
 
@@ -759,8 +1116,8 @@ def main():
     print(f"Hook blob: {len(hook_bytes)} bytes @ {hex(HOOK_VA)} "
           f"(iovar={hex(iovar_va)}, rx_mgmt={hex(rx_mgmt_va)}, rx_data={hex(rx_data_va)}, sendpkt={hex(sendpkt_va)})")
 
-    if len(hook_bytes) > 1792:
-        raise RuntimeError(f"Hook blob too large: {len(hook_bytes)} > 1792")
+    if len(hook_bytes) > HOOK_MAX_CODE_BYTES:
+        raise RuntimeError(f"Hook blob too large: {len(hook_bytes)} > {HOOK_MAX_CODE_BYTES}")
 
     hook_off = HOOK_VA - RAM_BASE
     if any(b != 0 for b in fw[hook_off : hook_off + len(hook_bytes)]):
@@ -780,6 +1137,35 @@ def main():
     bw_sendpkt = encode_thumb2_bw(WLC_SENDPKT_HOOK_VA, sendpkt_va)
     fw[sendpkt_off : sendpkt_off + 4] = bw_sendpkt
     print(f"Patched {hex(WLC_SENDPKT_HOOK_VA)} (wlc_sendpkt)      -> b.w {hex(sendpkt_va)} ({bw_sendpkt.hex()})")
+
+    # Enable TXC_AMPDU + hardware AQM aggregation on pre-formatted 802.11 WLF_TXHDR|WLF_AMPDU_MPDU path:
+    #   0x1C93EA: movs r7, #1 (01 27) -> movs r7, #0 (00 27) so 0x1C9282 branches to 0x1C94AE (TXC_AMPDU)
+    #   0x1C9404: str r7, [sp,#28] (07 97) -> nop (00 bf) preserving [sp,#28]=1 (ba_state==1) for AQM
+    #   0x1D1AAA (wlc_send_q_fifo): b.w ampdu_txc_hook (universal pre-DMA TXH + pkt->flags capture for awdl_peer_scb)
+    off_r7 = 0x1C93EA - RAM_BASE
+    off_sp = 0x1C9404 - RAM_BASE
+    off_txc = 0x1D1AAA - RAM_BASE
+    if bytes(fw[off_r7:off_r7+2]) != b"\x01\x27" or bytes(fw[off_sp:off_sp+2]) != b"\x07\x97":
+        raise RuntimeError("Unexpected bytes in wlc_sendampdu WLF_TXHDR path")
+    if bytes(fw[off_txc:off_txc+4]) != b"\x7b\x88\x07\x93":
+        raise RuntimeError(f"Unexpected bytes at 0x1D1AAA: {bytes(fw[off_txc:off_txc+4]).hex()}")
+    fw[off_r7:off_r7+2] = b"\x00\x27"
+    fw[off_sp:off_sp+2] = b"\x00\xbf"
+    off_clz = 0x1C9462 - RAM_BASE
+    if bytes(fw[off_clz:off_clz+6]) != b"\xb7\xfa\x87\xf7\x7f\x09":
+        raise RuntimeError(f"Unexpected bytes at 0x1C9462: {bytes(fw[off_clz:off_clz+6]).hex()}")
+    # 0x1C9462: movs r7, #0 (00 27) + strh.w r9, [r5, #0xc] (a5 f8 0c 90) to keep ini->tx_seq synced on WLF_TXHDR path
+    fw[off_clz:off_clz+6] = b"\x00\x27\xa5\xf8\x0c\x90"
+    ampdu_txc_va = syms["ampdu_txc_hook"]
+    bw_txc = encode_thumb2_bw(0x1D1AAA, ampdu_txc_va)
+    fw[off_txc:off_txc+4] = bw_txc
+    off_sq = 0x1D1DC2 - RAM_BASE
+    if bytes(fw[off_sq:off_sq+4]) != b"\xff\xf7\x57\xbf":
+        raise RuntimeError(f"Unexpected bytes at 0x1D1DC2: {bytes(fw[off_sq:off_sq+4]).hex()}")
+    sendq_gate_va = syms["sendq_gate_hook"]
+    bw_sq = encode_thumb2_bw(0x1D1DC2, sendq_gate_va)
+    fw[off_sq:off_sq+4] = bw_sq
+    print(f"Patched 0x1c93ea/0x1c9404 + 0x1d1aaa -> b.w {hex(ampdu_txc_va)} + 0x1d1dc2 -> b.w {hex(sendq_gate_va)} ({bw_sq.hex()})")
 
     with open(out_path, "wb") as f:
         f.write(fw)

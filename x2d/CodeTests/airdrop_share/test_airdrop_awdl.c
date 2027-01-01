@@ -433,12 +433,77 @@ static void test_ipados27_compat_and_tx88b6(void) {
            elen, (unsigned)adv_mss);
 }
 
+static void test_route_b_ampdu_and_addba(void) {
+    uint8_t self_mac[6] = { 0x48, 0x1C, 0xB9, 0x70, 0x11, 0xD9 };
+    uint8_t peer_mac[6] = { 0x1E, 0x22, 0xBA, 0xA9, 0xCC, 0x7F };
+    x2d_awdl_ctx_t ctx;
+    x2d_awdl_init(&ctx, self_mac, "Hasselblad-X2D");
+
+    /* 1. Verify 0x88B6 AMPDU flag packing (flags = X2D_TX88B6_FLAG_AMPDU vs 0) */
+    uint8_t dummy_dot11[42];
+    memset(dummy_dot11, 0, sizeof(dummy_dot11));
+    dummy_dot11[0] = 0x88;
+    uint8_t eth[128];
+    size_t elen = x2d_awdl_pack_tx88b6_flags(self_mac, X2D_TX88B6_FLAG_AMPDU,
+                                             X2D_AWDL_RSPEC_VHT80_2S9_SGI,
+                                             dummy_dot11, sizeof(dummy_dot11),
+                                             eth, sizeof(eth));
+    assert(elen == 20U + sizeof(dummy_dot11));
+    assert(eth[12] == 0x88 && eth[13] == 0xB6);
+    assert(x2d_awdl_rd16(eth + 14) == X2D_TX88B6_FLAG_AMPDU);
+    assert(x2d_awdl_rd32(eth + 16) == X2D_AWDL_RSPEC_VHT80_2S9_SGI);
+
+    /* 2. Verify AWDL ADDBA Request builder (33 B, AWDL BSSID, immediate BA, TID=0, win=64, ssn) */
+    uint8_t addba_req[64];
+    size_t rlen = x2d_awdl_build_addba_req(&ctx, peer_mac, 7U, 0U, 64U, 0x123U,
+                                           addba_req, sizeof(addba_req));
+    assert(rlen == 33U);
+    assert(addba_req[0] == 0xD0 && addba_req[1] == 0x00);
+    assert(memcmp(addba_req + 4, peer_mac, 6) == 0);
+    assert(memcmp(addba_req + 10, self_mac, 6) == 0);
+    assert(memcmp(addba_req + 16, X2D_AWDL_BSSID, 6) == 0);
+    assert(addba_req[24] == 0x03 && addba_req[25] == 0x00 && addba_req[26] == 7U);
+    uint16_t param = x2d_awdl_rd16(addba_req + 27);
+    assert((param & 0x0002U) == 0x0002U);       /* Immediate BA */
+    assert(((param >> 2) & 0x0FU) == 0U);       /* TID 0 */
+    assert(((param >> 6) & 0x03FFU) == 64U);    /* Buffer size 64 */
+    assert(x2d_awdl_rd16(addba_req + 29) == 0U);
+    assert(x2d_awdl_rd16(addba_req + 31) == (uint16_t)(0x123U << 4));
+
+    /* 3. Verify AWDL ADDBA Response parser (valid + rejection of wrong BSSID / action) */
+    uint8_t addba_resp[33];
+    memset(addba_resp, 0, sizeof(addba_resp));
+    addba_resp[0] = 0xD0;
+    memcpy(addba_resp + 4, self_mac, 6);
+    memcpy(addba_resp + 10, peer_mac, 6);
+    memcpy(addba_resp + 16, X2D_AWDL_BSSID, 6);
+    addba_resp[24] = 0x03; /* BlockAck */
+    addba_resp[25] = 0x01; /* ADDBA Response */
+    addba_resp[26] = 7U;
+    x2d_awdl_wr16(addba_resp + 27, 0U); /* status = SUCCESS */
+    x2d_awdl_wr16(addba_resp + 29, (uint16_t)(0x0002U | (0U << 2) | (32U << 6)));
+
+    uint8_t src[6] = {0};
+    uint16_t st = 99, win = 0;
+    uint8_t tid = 99;
+    assert(x2d_awdl_parse_addba_resp(addba_resp, sizeof(addba_resp), src, &st, &tid, &win));
+    assert(memcmp(src, peer_mac, 6) == 0 && st == 0 && tid == 0 && win == 32);
+
+    /* Wrong BSSID must be rejected */
+    addba_resp[16] = 0xAA;
+    assert(!x2d_awdl_parse_addba_resp(addba_resp, sizeof(addba_resp), src, &st, &tid, &win));
+
+    printf("[PASS] test_route_b_ampdu_and_addba (flags=0x%04x, addba_req=%zu B, resp win=%u)\n",
+           (unsigned)X2D_TX88B6_FLAG_AMPDU, rlen, (unsigned)win);
+}
+
 int main(void) {
     test_awdl_action_roundtrip();
     test_mac_mini_golden_and_eaw_scheduler();
     test_awdl_data_and_udp_mdns();
     test_icmpv6_ndp_and_tcp6();
     test_ipados27_compat_and_tx88b6();
+    test_route_b_ampdu_and_addba();
     printf("ALL AWDL + IPv6 STACK TESTS PASSED!\n");
     return 0;
 }

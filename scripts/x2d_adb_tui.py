@@ -1950,7 +1950,7 @@ def op_install(
     for staged_p, remote_p, mode, _ in stage_entries:
         rdir = remote_p.rsplit("/", 1)[0]
         if rdir not in made_dirs and rdir not in ("/system/lib64", "/system/bin", "/system/etc", "/system/etc/init"):
-            priv_cmds.append(f"mkdir -p {rdir} && chmod 755 {rdir} && chcon u:object_r:system_file:s0 {rdir}")
+            priv_cmds.append(f"mkdir -p {rdir}")
             made_dirs.add(rdir)
         priv_cmds.extend(atomic_install_cmds(staged_p, remote_p, mode))
     priv_cmds.append(f"rm -rf {stage} && sync && mount -o remount,ro /system && echo INSTALL_OK")

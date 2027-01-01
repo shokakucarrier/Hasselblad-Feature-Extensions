@@ -36,6 +36,14 @@
 #define X2D_AD2X_TX_RAW_80211   3U
 #define X2D_AD2X_TX_RAW_RATE    4U
 #define X2D_AD2X_TX_BATCH       5U
+#define X2D_AD2X_AMPDU_CTRL     6U
+
+#define X2D_AMPDU_OP_TEARDOWN   0U
+#define X2D_AMPDU_OP_SETUP      1U
+#define X2D_AMPDU_OP_QUERY      2U
+
+#define X2D_TX88B6_FLAG_AMPDU   0x0001U /* Route B: TX via awdl_peer_scb + TID 0 */
+#define X2D_TX88B6_FLAG_MORE    0x0002U /* Batch hint: more frames follow before wlc_send_q */
 
 /* Broadcom D11 wl_ratespec_t v2 values (5 GHz) */
 #define X2D_AWDL_RSPEC_6M       0x0001000CU /* Legacy OFDM 6 Mbps 20MHz */
@@ -47,6 +55,10 @@
 #define X2D_AWDL_RSPEC_HT_MCS15 0x0101000FU /* 802.11n HT MCS15 2SS 20MHz 130 Mbps */
 #define X2D_AWDL_RSPEC_VHT_MCS7 0x02010017U /* 802.11ac VHT MCS7 1SS 20MHz 65 Mbps */
 #define X2D_AWDL_RSPEC_VHT_2S8  0x02010028U /* 802.11ac VHT MCS8 2SS 20MHz 173 Mbps */
+#define X2D_AWDL_RSPEC_VHT80_2S3 0x02030023U /* 802.11ac VHT MCS3 2SS 80MHz 234 Mbps */
+#define X2D_AWDL_RSPEC_VHT80_2S4 0x02030024U /* 802.11ac VHT MCS4 2SS 80MHz 351 Mbps */
+#define X2D_AWDL_RSPEC_VHT80_2S5 0x02030025U /* 802.11ac VHT MCS5 2SS 80MHz 468 Mbps */
+#define X2D_AWDL_RSPEC_VHT80_2S6 0x02030026U /* 802.11ac VHT MCS6 2SS 80MHz 526.5 Mbps */
 #define X2D_AWDL_RSPEC_VHT80_2S7 0x02030027U /* 802.11ac VHT MCS7 2SS 80MHz 585 Mbps */
 #define X2D_AWDL_RSPEC_VHT80_2S8 0x02030028U /* 802.11ac VHT MCS8 2SS 80MHz 702 Mbps */
 #define X2D_AWDL_RSPEC_VHT80_2S9 0x02030029U /* 802.11ac VHT MCS9 2SS 80MHz 780 Mbps */
@@ -190,20 +202,25 @@ static inline bool x2d_awdl_unpack_eth88b5(const uint8_t *eth, size_t eth_len, x
  *   [16..19] uint32_t rspec (little-endian)
  *   [20..]   raw 802.11 frame (24..1494 bytes)
  */
-static inline size_t x2d_awdl_pack_tx88b6(const uint8_t self_mac[6], uint32_t rspec,
-                                          const uint8_t *dot11, size_t dot11_len,
-                                          uint8_t *out, size_t out_cap) {
+static inline size_t x2d_awdl_pack_tx88b6_flags(const uint8_t self_mac[6], uint16_t flags,
+                                                uint32_t rspec, const uint8_t *dot11,
+                                                size_t dot11_len, uint8_t *out, size_t out_cap) {
     if (!self_mac || !dot11 || !out || dot11_len < 24U || dot11_len > 1494U) return 0;
     if (out_cap < 20U + dot11_len) return 0;
     memset(out, 0xFF, 6);
     memcpy(out + 6, self_mac, 6);
     out[12] = (uint8_t)((X2D_AWDL_TX_ETHERTYPE >> 8) & 0xFFU);
     out[13] = (uint8_t)(X2D_AWDL_TX_ETHERTYPE & 0xFFU);
-    out[14] = 0;
-    out[15] = 0;
+    x2d_awdl_wr16(out + 14, flags);
     x2d_awdl_wr32(out + 16, rspec);
     memcpy(out + 20, dot11, dot11_len);
     return 20U + dot11_len;
+}
+
+static inline size_t x2d_awdl_pack_tx88b6(const uint8_t self_mac[6], uint32_t rspec,
+                                          const uint8_t *dot11, size_t dot11_len,
+                                          uint8_t *out, size_t out_cap) {
+    return x2d_awdl_pack_tx88b6_flags(self_mac, 0U, rspec, dot11, dot11_len, out, out_cap);
 }
 
 /* Parse an Apple AWDL Action frame (PSF / MIF) and update peer sync state */
@@ -606,25 +623,142 @@ static inline size_t x2d_awdl_encap_ipv6(x2d_awdl_ctx_t *ctx, const uint8_t dst_
  * Decapsulate an incoming 802.11 AWDL Data frame -> extract src_mac & IPv6 payload.
  * Handles both standard Data (fc[0]==0x08, 24B hdr) and QoS Data (fc[0]==0x88, 26B hdr).
  */
-static inline bool x2d_awdl_decap_ipv6(const uint8_t *dot11, size_t flen,
-                                       uint8_t out_src_mac[6],
-                                       const uint8_t **out_ipv6, size_t *out_ipv6_len) {
-    if (!dot11 || flen < 40) return false;
+/*
+ * Iterative IPv6 decapsulation from an 802.11 Data / QoS Data / QoS A-MSDU frame.
+ * Initialize *cursor = 0 before the first call; returns true for each IPv6 payload
+ * (1 for normal MSDU, 1..N for A-MSDU subframes) and false when no more remain.
+ */
+static inline bool x2d_awdl_decap_ipv6_next(const uint8_t *dot11, size_t flen,
+                                            size_t *cursor,
+                                            uint8_t out_src_mac[6],
+                                            const uint8_t **out_ipv6, size_t *out_ipv6_len) {
+    if (!dot11 || !cursor || flen < 40) return false;
     uint8_t fc0 = dot11[0];
     if ((fc0 & 0x0CU) != 0x08U) return false; /* must be Data frame */
     if (memcmp(dot11 + 16, X2D_AWDL_BSSID, 6) != 0) return false;
 
-    size_t hdr_len = (fc0 & 0x80U) ? 26U : 24U; /* QoS Data has +2B QoS Control */
-    if (hdr_len + 16U > flen) return false;
+    bool is_qos = (fc0 & 0x80U) != 0;
+    size_t hdr_len = is_qos ? 26U : 24U;
+    if (is_qos && (dot11[24] & 0x80U)) {
+        /* 802.11 A-MSDU: sequence of [DA(6)][SA(6)][LenBE(2)][LLC+AWDL+IPv6][0..3 pad] */
+        size_t off = (*cursor == 0U) ? hdr_len : *cursor;
+        while (off + 14U <= flen) {
+            size_t sub_len = ((size_t)dot11[off + 12] << 8) | (size_t)dot11[off + 13];
+            if (sub_len == 0U || off + 14U + sub_len > flen) {
+                *cursor = flen;
+                return false;
+            }
+            size_t next_off = off + ((14U + sub_len + 3U) & ~3U);
+            const uint8_t *pl = dot11 + off + 14U;
+            *cursor = (next_off > flen) ? flen : next_off;
+            if (sub_len >= 16U &&
+                memcmp(pl, X2D_AWDL_SNAP_HDR, 8) == 0 &&
+                pl[14] == 0x86 && pl[15] == 0xDD) {
+                if (out_src_mac) memcpy(out_src_mac, dot11 + off + 6U, 6);
+                if (out_ipv6) *out_ipv6 = pl + 16U;
+                if (out_ipv6_len) *out_ipv6_len = sub_len - 16U;
+                return true;
+            }
+            off = *cursor;
+        }
+        *cursor = flen;
+        return false;
+    }
 
+    if (*cursor != 0U) return false;
+    *cursor = flen;
+    if (hdr_len + 16U > flen) return false;
     if (memcmp(dot11 + hdr_len, X2D_AWDL_SNAP_HDR, 8) != 0) return false;
     const uint8_t *awdl_hdr = dot11 + hdr_len + 8;
     if (awdl_hdr[6] != 0x86 || awdl_hdr[7] != 0xDD) return false; /* must be IPv6 */
 
     if (out_src_mac) memcpy(out_src_mac, dot11 + 10, 6);
-    if (out_ipv6) *out_ipv6 = dot11 + hdr_len + 16;
-    if (out_ipv6_len) *out_ipv6_len = flen - (hdr_len + 16);
+    const uint8_t *ip6 = dot11 + hdr_len + 16;
+    size_t avail = flen - (hdr_len + 16);
+    if (avail >= 40U && (ip6[0] >> 4) == 6U) {
+        size_t ip6_exact = 40U + (((size_t)ip6[4] << 8) | (size_t)ip6[5]);
+        if (ip6_exact <= avail) avail = ip6_exact;
+    }
+    if (out_ipv6) *out_ipv6 = ip6;
+    if (out_ipv6_len) *out_ipv6_len = avail;
     return true;
+}
+
+static inline bool x2d_awdl_decap_ipv6(const uint8_t *dot11, size_t flen,
+                                       uint8_t out_src_mac[6],
+                                       const uint8_t **out_ipv6, size_t *out_ipv6_len) {
+    size_t cursor = 0;
+    return x2d_awdl_decap_ipv6_next(dot11, flen, &cursor, out_src_mac, out_ipv6, out_ipv6_len);
+}
+
+/*
+ * Route B: Build an IEEE 802.11 BlockAck ADDBA Request Action frame with AWDL BSSID.
+ *   [0..23]  802.11 Action Header (fc=0x00D0, DA=dst_mac, SA=self_mac, BSSID=00:25:00:FF:94:73)
+ *   [24..32] ADDBA Request Body (cat=3, act=0, token, param_set, timeout=0, ssn)
+ */
+static inline size_t x2d_awdl_build_addba_req(x2d_awdl_ctx_t *ctx, const uint8_t dst_mac[6],
+                                              uint8_t dialog_token, uint8_t tid,
+                                              uint16_t win_size, uint16_t start_seq,
+                                              uint8_t *out, size_t cap) {
+    if (!ctx || !dst_mac || !out || cap < 33U) return 0;
+    memset(out, 0, 33U);
+    out[0] = 0xD0; /* Mgmt / Action */
+    out[1] = 0x00;
+    memcpy(out + 4,  dst_mac, 6);
+    memcpy(out + 10, ctx->self_mac, 6);
+    memcpy(out + 16, X2D_AWDL_BSSID, 6);
+    uint16_t seq = (uint16_t)((ctx->dot11_seq++ & 0x0FFFU) << 4);
+    x2d_awdl_wr16(out + 22, seq);
+
+    out[24] = 0x03; /* Category: BlockAck */
+    out[25] = 0x00; /* Action: ADDBA Request */
+    out[26] = dialog_token ? dialog_token : 1U;
+    /* BA Parameter Set: A-MSDU=0, BA Policy=1 (Immediate), TID, Buffer Size */
+    uint16_t param = (uint16_t)(0x0002U | (((uint16_t)(tid & 0x0FU)) << 2) |
+                                (((uint16_t)(win_size & 0x03FFU)) << 6));
+    x2d_awdl_wr16(out + 27, param);
+    x2d_awdl_wr16(out + 29, 0U); /* BA Timeout = 0 (disabled) */
+    x2d_awdl_wr16(out + 31, (uint16_t)((start_seq & 0x0FFFU) << 4));
+    return 33U;
+}
+
+/*
+ * Route B: Parse an incoming 802.11 BlockAck ADDBA Response carrying AWDL BSSID.
+ */
+static inline bool x2d_awdl_parse_addba_resp(const uint8_t *dot11, size_t flen,
+                                             uint8_t out_src_mac[6],
+                                             uint16_t *out_status, uint8_t *out_tid,
+                                             uint16_t *out_win_size) {
+    if (!dot11 || flen < 33U) return false;
+    if (dot11[0] != 0xD0) return false;
+    if (memcmp(dot11 + 16, X2D_AWDL_BSSID, 6) != 0) return false;
+    if (dot11[24] != 0x03 || dot11[25] != 0x01) return false;
+    uint16_t status = x2d_awdl_rd16(dot11 + 27);
+    uint16_t param  = x2d_awdl_rd16(dot11 + 29);
+    if (out_src_mac)  memcpy(out_src_mac, dot11 + 10, 6);
+    if (out_status)   *out_status   = status;
+    if (out_tid)      *out_tid      = (uint8_t)((param >> 2) & 0x0FU);
+    if (out_win_size) *out_win_size = (uint16_t)((param >> 6) & 0x03FFU);
+    return true;
+}
+
+/*
+ * Route B: Build a 20-byte IEEE 802.11 Compressed Block Ack Request (BAR) Control frame.
+ * Advances peer RX BA reordering window SSN immediately after hardware txlost.
+ */
+static inline size_t x2d_awdl_build_bar(const x2d_awdl_ctx_t *ctx, const uint8_t dst_mac[6],
+                                        uint8_t tid, uint16_t start_seq,
+                                        uint8_t *out, size_t cap) {
+    if (!ctx || !dst_mac || !out || cap < 20U) return 0;
+    memset(out, 0, 20U);
+    out[0] = 0x84; /* Control / BlockAckReq (type=1, subtype=8) */
+    out[1] = 0x00;
+    memcpy(out + 4,  dst_mac, 6);       /* RA */
+    memcpy(out + 10, ctx->self_mac, 6); /* TA */
+    uint16_t bar_ctrl = (uint16_t)(0x0004U | (((uint16_t)(tid & 0x0FU)) << 12));
+    x2d_awdl_wr16(out + 16, bar_ctrl);
+    x2d_awdl_wr16(out + 18, (uint16_t)((start_seq & 0x0FFFU) << 4));
+    return 20U;
 }
 
 #ifdef __linux__
@@ -683,13 +817,13 @@ static inline int x2d_ad2x_ioctl(int fd, const char *ifname, uint32_t subcmd,
 
 static inline int x2d_awdl_tx_raw(int fd, const char *ifname, const uint8_t *dot11,
                                   size_t flen, x2d_ad2x_stats_t *out) {
-    if (flen < 24 || flen > 1560) return -EINVAL;
+    if (flen < 20 || flen > 1560) return -EINVAL;
     return x2d_ad2x_ioctl(fd, ifname, X2D_AD2X_TX_RAW_80211, (uint32_t)flen, dot11, flen, out);
 }
 
 static inline int x2d_awdl_tx_raw_rate(int fd, const char *ifname, const uint8_t *dot11,
                                        size_t flen, uint32_t rspec, x2d_ad2x_stats_t *out) {
-    if (flen < 24 || flen > 1560) return -EINVAL;
+    if (flen < 20 || flen > 1560) return -EINVAL;
     if (rspec == 0U || rspec == X2D_AWDL_RSPEC_6M) {
         return x2d_awdl_tx_raw(fd, ifname, dot11, flen, out);
     }
@@ -708,6 +842,20 @@ static inline int x2d_awdl_tx_batch(int fd, const char *ifname, uint32_t rspec,
     x2d_awdl_wr32(tmp, rspec & 0x7FFFFFFFU);
     memcpy(tmp + 4, packed, packed_len);
     return x2d_ad2x_ioctl(fd, ifname, X2D_AD2X_TX_BATCH, count, tmp, 4U + packed_len, out);
+}
+
+static inline int x2d_awdl_ampdu_setup(int fd, const char *ifname, const uint8_t peer_mac[6],
+                                       x2d_ad2x_stats_t *out) {
+    if (!peer_mac) return -EINVAL;
+    return x2d_ad2x_ioctl(fd, ifname, X2D_AD2X_AMPDU_CTRL, X2D_AMPDU_OP_SETUP, peer_mac, 6U, out);
+}
+
+static inline int x2d_awdl_ampdu_teardown(int fd, const char *ifname, x2d_ad2x_stats_t *out) {
+    return x2d_ad2x_ioctl(fd, ifname, X2D_AD2X_AMPDU_CTRL, X2D_AMPDU_OP_TEARDOWN, NULL, 0U, out);
+}
+
+static inline int x2d_awdl_ampdu_query(int fd, const char *ifname, x2d_ad2x_stats_t *out) {
+    return x2d_ad2x_ioctl(fd, ifname, X2D_AD2X_AMPDU_CTRL, X2D_AMPDU_OP_QUERY, NULL, 0U, out);
 }
 #endif /* __linux__ */
 
