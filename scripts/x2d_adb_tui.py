@@ -1285,7 +1285,11 @@ def atomic_install_cmds(staged_p: str, remote_p: str, mode: str) -> List[str]:
 
 
 def _usb_batch(cmds: Sequence[str]) -> Optional[List[str]]:
-    """Run short (<230 char) privileged shell commands via X2D USB Interface 3 if available."""
+    """Run short (<=231 byte ASCII) privileged shell commands via X2D USB Interface 3 if available."""
+    for idx, c in enumerate(cmds, 1):
+        # Validate protocol framing up front so oversized/non-ASCII commands fail fast
+        # instead of being swallowed and falling back to unprivileged adb shell.
+        build_shell_request(c, idx)
     try:
         with open_x2d_usb_wire() as wire:
             proto = X2dUsbProtocol(wire)
@@ -1738,6 +1742,15 @@ def _find_awdl_fw_patch_file(payload_dir: Path) -> Optional[Path]:
     return None
 
 
+def awdl_fw_install_cmds(staged: str, dst_remote: str) -> List[str]:
+    """Generate short (<165 byte) ASCII commands safe for USB Interface 3 (231B limit)."""
+    return [
+        f"mkdir -p /data/misc/wifi && cp {staged} {dst_remote}.tmp && chmod 644 {dst_remote}.tmp",
+        f"mv -f {dst_remote}.tmp {dst_remote} && rm -f {staged} && sync",
+        f"sha256sum {dst_remote}",
+    ]
+
+
 def install_awdl_hotload_fw(adb: AdbClient, payload_dir: Path, dry_run: bool = False) -> bool:
     """
     Generate & install Route 2 AWDL Wi-Fi hot-load firmware into /data/misc/wifi/fw_bcm43752a2_ag.bin
@@ -1777,10 +1790,12 @@ def install_awdl_hotload_fw(adb: AdbClient, payload_dir: Path, dry_run: bool = F
         local_patched.write_bytes(patched_bytes)
         staged = "/data/local/tmp/x2d_awdl_fw.bin"
         adb.push(local_patched, staged)
-        run_priv_cmds(adb, [
-            f"mkdir -p /data/misc/wifi && cp {staged} {dst_remote}.tmp && chmod 644 {dst_remote}.tmp && mv -f {dst_remote}.tmp {dst_remote} && rm -f {staged} && sync",
-            f"sha256sum {dst_remote}",
-        ])
+        _, fw_res = run_priv_cmds(adb, awdl_fw_install_cmds(staged, dst_remote))
+        actual_line = fw_res[-1].strip() if fw_res else ""
+        if want_sha not in actual_line:
+            raise RuntimeError(
+                f"AirDrop Route 2 热加载 Wi-Fi 固件写入后 SHA-256 校验失败: 期望 {want_sha[:12]}..., 实际 {actual_line or '空'}"
+            )
     print(green(f"  ✓ 已生成并安装 AirDrop Route 2 热加载 Wi-Fi 固件 -> {dst_remote} (原厂 /vendor 零改动)"))
     return True
 
@@ -2059,55 +2074,58 @@ def op_install(
     priv_cmds.append(f"rm -rf {stage} && sync && mount -o remount,ro /system && echo INSTALL_OK")
 
     print(bold(f"  [4/5] 原子写入 {len(stage_entries)} 项文件、清理 {len(removals)} 项残留并强制重新挂载 /system 为只读 (ro)..."))
-    install_ok = False
+    services_started = False
     try:
         chan, res_list = run_priv_cmds(adb, priv_cmds)
         if "INSTALL_OK" not in res_list[-1]:
             print(red(f"  ✗ 写入未返回 INSTALL_OK ({chan}): {res_list[-1]}"))
             return False
-        install_ok = True
+
+        # Verify /system ro mount, all written SHA-256s, SELinux labels, and 5/5 stock binary guards
+        print(bold("  [5/5] 校验只读挂载、SHA-256、SELinux 标签、5/5 原厂核心守护并重启相机服务..."))
+        ver_cmds = [
+            "grep ' /system ' /proc/mounts",
+            "sha256sum /system/bin/camera-gui /system/bin/camera-service /system/bin/camera-storage /system/lib64/libaaa.so /system/lib64/librcam.so",
+        ]
+        for _, remote_p, _, _ in stage_entries:
+            ver_cmds.append(f"sha256sum {remote_p} && ls -Z {remote_p}")
+        _, ver_res = run_priv_cmds(adb, ver_cmds)
+        if " ro," not in ver_res[0] and "(ro," not in ver_res[0]:
+            print(red(f"  ✗ 警告: /system 未处于 ro 挂载状态: {ver_res[0]}"))
+            return False
+        for line in ver_res[1].strip().splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1] in STOCK_GUARDS and parts[0] != STOCK_GUARDS[parts[1]]:
+                print(red(f"  ✗ 原厂核心守护哈希异常: {parts[1]}"))
+                return False
+        for idx, (_, remote_p, _, exp_sha) in enumerate(stage_entries):
+            out_line = ver_res[2 + idx]
+            if exp_sha and exp_sha not in out_line:
+                print(red(f"    ✗ SHA-256 校验失败: {remote_p}"))
+                return False
+            if "u:object_r:system_file:s0" not in out_line:
+                print(red(f"    ✗ SELinux 标签异常: {remote_p} -> {out_line.strip()}"))
+                return False
+
+        if "/system/bin/x2d-mta" in plan["projected_files"]:
+            if not install_awdl_hotload_fw(adb, payload_dir, dry_run=False):
+                print(red("  ✗ AirDrop Route 2 热加载 Wi-Fi 固件安装失败"))
+                return False
+        run_priv_cmds(adb, ["start camera-service; sleep 3; start camera-gui; start x2d-mta 2>/dev/null; echo STARTED"])
+        services_started = True
     finally:
         # Unconditional safety net: always ensure /system is ro, staging dir removed,
-        # and if install aborted after stopping services, bring camera-service & camera-gui back up!
+        # and if install aborted or failed at ANY step after stopping services,
+        # bring camera-service & camera-gui back up so the camera never stalls on the H logo.
         cleanup_cmd = f"rm -rf {stage}; sync; mount -o remount,ro /system 2>/dev/null; true"
         recovery_cmds = [cleanup_cmd]
-        if not install_ok:
-            recovery_cmds.append("start camera-service; sleep 3; start camera-gui; true")
+        if not services_started:
+            recovery_cmds.append("start camera-service; sleep 3; start camera-gui; start x2d-mta 2>/dev/null; true")
         try:
             run_priv_cmds(adb, recovery_cmds)
         except Exception:
             for rc_cmd in recovery_cmds:
                 adb.shell(rc_cmd)
-
-    # Verify /system ro mount, all written SHA-256s, SELinux labels, and 5/5 stock binary guards
-    print(bold("  [5/5] 校验只读挂载、SHA-256、SELinux 标签、5/5 原厂核心守护并重启相机服务..."))
-    ver_cmds = [
-        "grep ' /system ' /proc/mounts",
-        "sha256sum /system/bin/camera-gui /system/bin/camera-service /system/bin/camera-storage /system/lib64/libaaa.so /system/lib64/librcam.so",
-    ]
-    for _, remote_p, _, _ in stage_entries:
-        ver_cmds.append(f"sha256sum {remote_p} && ls -Z {remote_p}")
-    _, ver_res = run_priv_cmds(adb, ver_cmds)
-    if " ro," not in ver_res[0] and "(ro," not in ver_res[0]:
-        print(red(f"  ✗ 警告: /system 未处于 ro 挂载状态: {ver_res[0]}"))
-        return False
-    for line in ver_res[1].strip().splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[1] in STOCK_GUARDS and parts[0] != STOCK_GUARDS[parts[1]]:
-            print(red(f"  ✗ 原厂核心守护哈希异常: {parts[1]}"))
-            return False
-    for idx, (_, remote_p, _, exp_sha) in enumerate(stage_entries):
-        out_line = ver_res[2 + idx]
-        if exp_sha and exp_sha not in out_line:
-            print(red(f"    ✗ SHA-256 校验失败: {remote_p}"))
-            return False
-        if "u:object_r:system_file:s0" not in out_line:
-            print(red(f"    ✗ SELinux 标签异常: {remote_p} -> {out_line.strip()}"))
-            return False
-
-    if "/system/bin/x2d-mta" in plan["projected_files"]:
-        install_awdl_hotload_fw(adb, payload_dir, dry_run=False)
-    run_priv_cmds(adb, ["start camera-service; sleep 3; start camera-gui; start x2d-mta 2>/dev/null; echo STARTED"])
     print("  已重启相机服务，等待 UI 就绪 (约 15 秒)...")
     time.sleep(15)
     ui_ready_ok = False
@@ -2566,7 +2584,7 @@ def run_self_test() -> int:
         with resolve_payload_source(zp) as rdir:
             assert (rdir / "libx2d_afc_track.so").is_file()
 
-    # 10. AWDL Wi-Fi firmware JSON delta patch engine check
+    # 10. AWDL Wi-Fi firmware JSON delta patch engine & USB IF3 command length check
     dummy_stock = b"\x00" * 16 + b"\x11\x22\x33\x44" + b"\x00" * 12
     dummy_patched = b"\x00" * 16 + b"\xaa\xbb\xcc\xdd" + b"\x00" * 12
     dummy_doc = {
@@ -2576,6 +2594,14 @@ def run_self_test() -> int:
         "chunks": [{"offset": 16, "orig_hex": "11223344", "patch_hex": "aabbccdd"}],
     }
     assert apply_awdl_fw_patch(dummy_stock, dummy_doc) == dummy_patched
+    for c in awdl_fw_install_cmds("/data/local/tmp/x2d_awdl_fw.bin", "/data/misc/wifi/fw_bcm43752a2_ag.bin"):
+        req_frame = build_shell_request(c, 9)
+        assert len(req_frame) == 257 and len(c) < 180, f"AWDL FW cmd too long ({len(c)}): {c}"
+    try:
+        _usb_batch(["a" * 232])
+        raise AssertionError("Expected UsbError(SHELL_REQUEST_LIMIT) for 232-byte command")
+    except UsbError as exc:
+        assert "SHELL_REQUEST_LIMIT" in str(exc)
 
     print("X2D_ADB_TUI_SELF_TEST_PASS")
     return 0

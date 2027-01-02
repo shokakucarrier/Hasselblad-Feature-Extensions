@@ -22,7 +22,7 @@
   "scripts/pyshim/elftools/elf/elffile.py": "86688b5cda8390cb0434ca5ff513d543745fd1e1d3bccaa99ff80a529a062ddb",
   "scripts/test_components.py": "f1acf7699dd6aa6bd3924d86769c971eb30f22850c6b7effb1d99f3768c9f0db",
   "scripts/x2d_420_stock_manifest.json": "9a9917fbd772ae437be6ef7aead2d9e5f89a5d67c8d94e798b9ea2d11c6679ce",
-  "scripts/x2d_adb_tui.py": "727d41a8425d958d441d6a67f633537d61553c2d83b8c7caa8aace0c46f43b70",
+  "scripts/x2d_adb_tui.py": "1a01b6337b37463101b2c15f522becfb1acb389ec0cfdad2dac29fe8fefa6d20",
   "x2d/FunctionalTests/multishot_ui/device_input.c": "ada7a52c1628b856deb67fe7e49c5a158eed54f78107f07aeab300a0b92ec791",
   "x2d/FunctionalTests/multishot_ui/device_ui.ps1": "d10a86387ca2ebc3f25d02bc60acf19ccf6de0ecff4e016ea9366d9d860034e5",
   "x2d/FunctionalTests/multishot_ui/finish_when_count.ps1": "e3575e1200dbb600b4cf724eb2c71c1323b17e8d2375de41252334db519b40e8",
